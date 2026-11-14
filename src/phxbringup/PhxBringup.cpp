@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 51u
+#define PHX_KEXT_BUILD 52u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -628,13 +628,13 @@ static void fltInit(uint64_t carvePhys) {
                      static_cast<unsigned long long>(s->thread), static_cast<unsigned long long>(s->count));
         }
         static const char *const kType[] = {"?", "open", "close", "submit", "kill", "vmfault", "power", "adopt", "smu",
-                                            "bind", "hang", "wdt"};
+                                            "bind", "hang", "wdt", "cc6"};
         const uint64_t first = n > 40 ? n - 40 : 0;
         for (uint64_t i = first; i < n; i++) {
             const volatile FltEvt *e = reinterpret_cast<const volatile FltEvt *>(p + 0x900) + (i % kFltEvts);
             FPUT("+%llu.%03llus cpu%u %s a=0x%x b=0x%llx c=0x%llx\n", static_cast<unsigned long long>(e->ns / 1000000000ull),
                  static_cast<unsigned long long>(e->ns / 1000000ull % 1000), e->cpu,
-                 e->type <= kFltEvHang + 1 ? kType[e->type] : "?", e->a, static_cast<unsigned long long>(e->b),
+                 e->type <= kFltEvHang + 2 ? kType[e->type] : "?", e->a, static_cast<unsigned long long>(e->b),
                  static_cast<unsigned long long>(e->c));
         }
         // the hang watchdog (+0x60 last user-space alive, +0x68 state)
@@ -685,6 +685,91 @@ static void fltInit(uint64_t carvePhys) {
     if (!gFltSysctlUp) { sysctl_register_oid(&sysctl__debug_phx_flight_prev); gFltSysctlUp = true; }
     IOLog("PhxBringup: flight record at carve-out +0x%llx; previous: %.200s\n", static_cast<unsigned long long>(kFltOff), gFltPrev);
 }
+
+// ---- core C6 / package C6 (debug.phx_cc6, debug.phx_cstate) ---------------------------------------------------
+// Several panics here share one signature: a core woken from idle (processor_idle, LAPIC timer vector 0xDD) faults on
+// an instruction that cannot fault, and half the cores no longer answer an NMI. That is the shape of a core that came
+// back from CC6 broken. Family 19h: MSR C001_0296 CStateCfg, CCR0/1/2_CC6EN = bits 6, 14, 22; MSR C001_0292 PMGT_MISC,
+// PC6En = bit 32 (the bits ZenStates clears for "disable C6"). Read only on demand, never at boot.
+// debug.phx_cc6: 1 = as the firmware set it, 0 = core and package C6 off on every CPU (back to the saved values on 1).
+extern "C" void mp_rendezvous_no_intrs(void (*action)(void *), void *arg);
+static constexpr uint32_t kMsrCStateCfg = 0xC0010296u, kMsrPmgtMisc = 0xC0010292u;
+static constexpr uint64_t kCc6Bits = (1ull << 6) | (1ull << 14) | (1ull << 22), kPc6Bit = 1ull << 32;
+static inline uint64_t phxRdmsr(uint32_t m) {
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m));
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+static inline void phxWrmsr(uint32_t m, uint64_t v) {
+    __asm__ __volatile__("wrmsr" ::"c"(m), "a"(static_cast<uint32_t>(v)), "d"(static_cast<uint32_t>(v >> 32)));
+}
+struct CstSnap { uint64_t cfg[64], pmgt[64]; };
+static CstSnap gCstSaved;
+static bool gCstHaveSaved = false;
+static int gCc6 = 1;
+static void cstReadOne(void *arg) {
+    CstSnap *s = static_cast<CstSnap *>(arg);
+    const unsigned c = static_cast<unsigned>(cpu_number()) % 64;
+    s->cfg[c] = phxRdmsr(kMsrCStateCfg);
+    s->pmgt[c] = phxRdmsr(kMsrPmgtMisc);
+}
+static void cstWriteOne(void *arg) {
+    const int on = *static_cast<int *>(arg);
+    const unsigned c = static_cast<unsigned>(cpu_number()) % 64;
+    uint64_t cfg = phxRdmsr(kMsrCStateCfg), pm = phxRdmsr(kMsrPmgtMisc);
+    if (on) {
+        cfg = (cfg & ~kCc6Bits) | (gCstSaved.cfg[c] & kCc6Bits);
+        pm = (pm & ~kPc6Bit) | (gCstSaved.pmgt[c] & kPc6Bit);
+    } else {
+        cfg &= ~kCc6Bits;
+        pm &= ~kPc6Bit;
+    }
+    phxWrmsr(kMsrCStateCfg, cfg);
+    phxWrmsr(kMsrPmgtMisc, pm);
+}
+static int sysctlCstate SYSCTL_HANDLER_ARGS {
+    static CstSnap s;
+    bzero(&s, sizeof(s));
+    mp_rendezvous_no_intrs(cstReadOne, &s);
+    char buf[2048];
+    size_t o = 0;
+    unsigned n = 0, cc6 = 0, pc6 = 0;
+    for (unsigned c = 0; c < 64; c++) {
+        if (!s.cfg[c] && !s.pmgt[c]) continue;
+        n++;
+        if (s.cfg[c] & kCc6Bits) cc6++;
+        if (s.pmgt[c] & kPc6Bit) pc6++;
+    }
+    o += static_cast<size_t>(snprintf(buf + o, sizeof(buf) - o, "%u cpus: CC6 on %u, PC6 on %u | cpu0 CStateCfg 0x%016llx PMGT_MISC 0x%016llx",
+                                      n, cc6, pc6, static_cast<unsigned long long>(s.cfg[0]), static_cast<unsigned long long>(s.pmgt[0])));
+    for (unsigned c = 1; c < 64 && o < sizeof(buf) - 64; c++)
+        if ((s.cfg[c] || s.pmgt[c]) && (s.cfg[c] != s.cfg[0] || s.pmgt[c] != s.pmgt[0]))
+            o += static_cast<size_t>(snprintf(buf + o, sizeof(buf) - o, " | cpu%u 0x%llx 0x%llx", c,
+                                              static_cast<unsigned long long>(s.cfg[c]), static_cast<unsigned long long>(s.pmgt[c])));
+    return sysctl_handle_string(oidp, buf, 0, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phx_cstate, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, sysctlCstate, "A",
+            "core C6 / package C6 enables (MSR C001_0296, C001_0292), read on every CPU now");
+static int sysctlCc6 SYSCTL_HANDLER_ARGS {
+    int v = gCc6;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    v = v ? 1 : 0;
+    if (v == gCc6) return 0;
+    if (!gCstHaveSaved) {
+        bzero(&gCstSaved, sizeof(gCstSaved));
+        mp_rendezvous_no_intrs(cstReadOne, &gCstSaved);
+        gCstHaveSaved = true;
+    }
+    mp_rendezvous_no_intrs(cstWriteOne, &v);
+    gCc6 = v;
+    fltEvent(kFltEvHang + 2, static_cast<uint32_t>(v), gCstSaved.cfg[0], gCstSaved.pmgt[0]);
+    IOLog("PhxBringup: core/package C6 %s (saved CStateCfg 0x%llx PMGT_MISC 0x%llx)\n", v ? "back as the firmware set it" : "OFF",
+          static_cast<unsigned long long>(gCstSaved.cfg[0]), static_cast<unsigned long long>(gCstSaved.pmgt[0]));
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phx_cc6, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlCc6, "I",
+            "1 = core/package C6 as the firmware set it, 0 = off on every CPU");
 
 // ---- hang watchdog (FCH WDT) -----------------------------------------------------------------------------------
 // Most hangs end with the power button held, a cold power-off in which DRAM, and the flight record with it, fades. The
@@ -741,6 +826,8 @@ static void wdtProbe() {
         sysctl_register_oid(&sysctl__debug_phx_wdt_state);
         sysctl_register_oid(&sysctl__debug_phx_wdt_info);
         sysctl_register_oid(&sysctl__debug_phx_alive);
+        sysctl_register_oid(&sysctl__debug_phx_cstate);
+        sysctl_register_oid(&sysctl__debug_phx_cc6);
         gWdtSysctlUp = true;
     }
     if (gFchMap) return;
@@ -978,11 +1065,6 @@ static bool gLastResetUp = false;
 SYSCTL_INT(_debug, OID_AUTO, phx_last_reset_fch, CTLFLAG_RD | CTLFLAG_LOCKED, &gLastResetFch, 0,
            "FCH S5_RESET_STATUS at boot (-1 unreadable)");
 
-static inline uint64_t phxRdmsr(uint32_t msr) {
-    uint32_t lo, hi;
-    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
-    return (static_cast<uint64_t>(hi) << 32) | lo;
-}
 static inline void phxCpuid(uint32_t leaf, uint32_t r[4]) {
     __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(0));
 }
@@ -1166,6 +1248,8 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phx_wdt_state);
         sysctl_unregister_oid(&sysctl__debug_phx_wdt_info);
         sysctl_unregister_oid(&sysctl__debug_phx_alive);
+        sysctl_unregister_oid(&sysctl__debug_phx_cstate);
+        sysctl_unregister_oid(&sysctl__debug_phx_cc6);
         gWdtSysctlUp = false;
     }
     if (gVmSysctlUp) {
