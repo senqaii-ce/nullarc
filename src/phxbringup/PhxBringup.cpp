@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 50u
+#define PHX_KEXT_BUILD 51u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -753,6 +753,11 @@ static void wdtProbe() {
     }
     if (!gFchMap || !gWdtLock) { snprintf(gWdtInfo, sizeof(gWdtInfo), "no FCH ACPI MMIO mapping"); return; }
     gFchPage = reinterpret_cast<volatile uint8_t *>(gFchMap->getVirtualAddress());
+    // Linux sp5100_tco (efch_mmio) does this at load: DECODEEN bit 7 (WDT_TMREN) enables the watchdog's register
+    // decode and its timer; without it CONTROL reads "disabled". The firmware here leaves it clear. The timer's run
+    // bit stays clear (stopped below if not), so nothing counts until it is armed.
+    const uint8_t de0 = pm8(0);
+    if (!(de0 & 0x80)) pm8w(0, static_cast<uint8_t>(de0 | 0x80));
     const uint8_t de = pm8(0), de3 = pm8(3), isa = pm8(4);
     uint32_t ctlA = 0xffffffffu, ctlB = 0xffffffffu, cntB = 0xffffffffu;
     IOMemoryMap *mA = nullptr;
@@ -775,8 +780,8 @@ static void wdtProbe() {
     if (gWdtBase && (ctl & 0x08)) gWdtBase = nullptr;   // disabled by the hardware: never touch it
     if (gWdtBase && (ctl & 0x01)) wdt32w(0, ctl & ~1u);  // left running by the firmware: stop it, as Linux does
     snprintf(gWdtInfo, sizeof(gWdtInfo),
-             "pm decodeen 0x%02x decodeen3 0x%02x isacontrol 0x%02x | wdt@feb00000 ctl 0x%08x | wdt@fed80b00 ctl 0x%08x count %u | "
-             "using %s%s%s%s", de, de3, isa, ctlA, ctlB, cntB, gWdtBase ? chosen : "none", (ctl & 0x02) ? ", FIRED before this boot" : "",
+             "pm decodeen 0x%02x->0x%02x decodeen3 0x%02x isacontrol 0x%02x | wdt@feb00000 ctl 0x%08x | wdt@fed80b00 ctl 0x%08x count %u | "
+             "using %s%s%s%s", de0, de, de3, isa, ctlA, ctlB, cntB, gWdtBase ? chosen : "none", (ctl & 0x02) ? ", FIRED before this boot" : "",
              (ctl & 0x01) ? ", was running (stopped)" : "",
              (ctl & 0x08) ? ", DISABLED by hardware" : "");
     IOLog("PhxBringup: watchdog probe: %s\n", gWdtInfo);
