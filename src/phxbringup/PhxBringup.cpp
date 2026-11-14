@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 52u
+#define PHX_KEXT_BUILD 53u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -628,13 +628,13 @@ static void fltInit(uint64_t carvePhys) {
                      static_cast<unsigned long long>(s->thread), static_cast<unsigned long long>(s->count));
         }
         static const char *const kType[] = {"?", "open", "close", "submit", "kill", "vmfault", "power", "adopt", "smu",
-                                            "bind", "hang", "wdt", "cc6"};
+                                            "bind", "hang", "wdt", "cc6", "KTEXT"};
         const uint64_t first = n > 40 ? n - 40 : 0;
         for (uint64_t i = first; i < n; i++) {
             const volatile FltEvt *e = reinterpret_cast<const volatile FltEvt *>(p + 0x900) + (i % kFltEvts);
             FPUT("+%llu.%03llus cpu%u %s a=0x%x b=0x%llx c=0x%llx\n", static_cast<unsigned long long>(e->ns / 1000000000ull),
                  static_cast<unsigned long long>(e->ns / 1000000ull % 1000), e->cpu,
-                 e->type <= kFltEvHang + 2 ? kType[e->type] : "?", e->a, static_cast<unsigned long long>(e->b),
+                 e->type <= kFltEvHang + 3 ? kType[e->type] : "?", e->a, static_cast<unsigned long long>(e->b),
                  static_cast<unsigned long long>(e->c));
         }
         // the hang watchdog (+0x60 last user-space alive, +0x68 state)
@@ -771,6 +771,83 @@ static int sysctlCc6 SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_debug, OID_AUTO, phx_cc6, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlCc6, "I",
             "1 = core/package C6 as the firmware set it, 0 = off on every CPU");
 
+// ---- kernel text guard (debug.phx_ktext_*) -------------------------------------------------------------------
+// Panics here fault on instructions that cannot fault (a page fault on a register move, #UD at a function's second
+// byte) while other cores ignore the NMI: the signature of code bytes that changed in memory. The guard keeps a copy of
+// mach_kernel's __text (this build only: the unslid IOLog must match) and compares it every 2 s; a changed page is
+// reported once (unslid address, physical address, old and new bytes), logged, and put in the flight record.
+extern "C" void vm_kernel_unslide_or_perm_external(vm_offset_t addr, vm_offset_t *up_addr);
+static constexpr uint64_t kKtUnslidIOLog = 0xffffff800099d9d0ull, kKtText = 0xffffff8000202000ull, kKtLen = 0x8ce1c0ull;
+static const uint8_t *gKtLive;
+static uint8_t *gKtCopy;
+static uint64_t gKtSlide;
+static int gKtHits = 0, gKtOn = 0;
+static char gKtLast[1024];
+SYSCTL_INT(_debug, OID_AUTO, phx_ktext_hits, CTLFLAG_RD | CTLFLAG_LOCKED, &gKtHits, 0, "kernel __text pages found changed");
+SYSCTL_INT(_debug, OID_AUTO, phx_ktext_on, CTLFLAG_RD | CTLFLAG_LOCKED, &gKtOn, 0, "1: the kernel text guard runs");
+SYSCTL_STRING(_debug, OID_AUTO, phx_ktext_last, CTLFLAG_RD | CTLFLAG_LOCKED, gKtLast, sizeof(gKtLast), "the last changed kernel text pages");
+static void ktextInit() {
+    vm_offset_t un = 0;
+    vm_kernel_unslide_or_perm_external(reinterpret_cast<vm_offset_t>(&IOLog), &un);
+    if (un != kKtUnslidIOLog) {
+        snprintf(gKtLast, sizeof(gKtLast), "off: unslid IOLog 0x%llx is not this build's", static_cast<unsigned long long>(un));
+        return;
+    }
+    gKtSlide = reinterpret_cast<uint64_t>(&IOLog) - kKtUnslidIOLog;
+    gKtCopy = static_cast<uint8_t *>(IOMalloc(kKtLen));
+    if (!gKtCopy)
+        return;
+    gKtLive = reinterpret_cast<const uint8_t *>(kKtText + gKtSlide);
+    bcopy(gKtLive, gKtCopy, kKtLen);
+    gKtOn = 1;
+    IOLog("PhxBringup: kernel text guard on (%llu KiB, slide 0x%llx)\n", static_cast<unsigned long long>(kKtLen >> 10),
+          static_cast<unsigned long long>(gKtSlide));
+}
+static uint64_t ktextPhys(uint64_t va) {
+    uint64_t pa = 0;
+    if (IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(va & ~0xfffull, 4096, kIODirectionIn, kernel_task)) {
+        if (md->prepare() == kIOReturnSuccess) {
+            pa = md->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) + (va & 0xfff);
+            md->complete();
+        }
+        md->release();
+    }
+    return pa;
+}
+static void ktextCheck() {
+    if (!gKtOn)
+        return;
+    for (uint64_t o = 0; o < kKtLen; o += 4096) {
+        const uint64_t n = kKtLen - o < 4096 ? kKtLen - o : 4096;
+        if (!memcmp(gKtLive + o, gKtCopy + o, n))
+            continue;
+        uint64_t d = 0;
+        while (d < n && gKtLive[o + d] == gKtCopy[o + d])
+            d++;
+        uint64_t last = n - 1;
+        while (last > d && gKtLive[o + last] == gKtCopy[o + last])
+            last--;
+        const uint64_t va = kKtText + gKtSlide + o + d, pa = ktextPhys(va);
+        char oldb[3 * 16 + 1] = {0}, newb[3 * 16 + 1] = {0};
+        for (unsigned i = 0; i < 16 && o + d + i < kKtLen; i++) {
+            snprintf(oldb + 3 * i, 4, "%02x ", gKtCopy[o + d + i]);
+            snprintf(newb + 3 * i, 4, "%02x ", gKtLive[o + d + i]);
+        }
+        gKtHits++;
+        fltEvent(kFltEvHang + 3, static_cast<uint32_t>(o + d), pa, *reinterpret_cast<const uint64_t *>(gKtLive + o + (d & ~7ull)));
+        IOLog("PhxBringup: KERNEL TEXT CHANGED at unslid 0x%llx (phys 0x%llx), %llu bytes span: was %s now %s\n",
+              static_cast<unsigned long long>(kKtText + o + d), static_cast<unsigned long long>(pa),
+              static_cast<unsigned long long>(last - d + 1), oldb, newb);
+        const size_t used = strlen(gKtLast);
+        if (used > sizeof(gKtLast) - 200) gKtLast[0] = 0;
+        const size_t u2 = strlen(gKtLast);
+        snprintf(gKtLast + u2, sizeof(gKtLast) - u2, "#%d +%llus unslid 0x%llx phys 0x%llx span %llu was %snow %s| ", gKtHits,
+                 static_cast<unsigned long long>(fltNs() / 1000000000ull), static_cast<unsigned long long>(kKtText + o + d),
+                 static_cast<unsigned long long>(pa), static_cast<unsigned long long>(last - d + 1), oldb, newb);
+        bcopy(gKtLive + o, gKtCopy + o, n);   // report each change once
+    }
+}
+
 // ---- hang watchdog (FCH WDT) -----------------------------------------------------------------------------------
 // Most hangs end with the power button held, a cold power-off in which DRAM, and the flight record with it, fades. The
 // FCH watchdog (AMD's TCO, Linux sp5100_tco in its EFCH MMIO layout) resets the machine warm when it is not fed: DRAM
@@ -828,7 +905,11 @@ static void wdtProbe() {
         sysctl_register_oid(&sysctl__debug_phx_alive);
         sysctl_register_oid(&sysctl__debug_phx_cstate);
         sysctl_register_oid(&sysctl__debug_phx_cc6);
+        sysctl_register_oid(&sysctl__debug_phx_ktext_hits);
+        sysctl_register_oid(&sysctl__debug_phx_ktext_on);
+        sysctl_register_oid(&sysctl__debug_phx_ktext_last);
         gWdtSysctlUp = true;
+        ktextInit();
     }
     if (gFchMap) return;
     char flag;
@@ -1250,7 +1331,11 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phx_alive);
         sysctl_unregister_oid(&sysctl__debug_phx_cstate);
         sysctl_unregister_oid(&sysctl__debug_phx_cc6);
+        sysctl_unregister_oid(&sysctl__debug_phx_ktext_hits);
+        sysctl_unregister_oid(&sysctl__debug_phx_ktext_on);
+        sysctl_unregister_oid(&sysctl__debug_phx_ktext_last);
         gWdtSysctlUp = false;
+        gKtOn = 0;
     }
     if (gVmSysctlUp) {
         sysctl_unregister_oid(&sysctl__debug_phx_vm_fault_redirect);
@@ -1929,6 +2014,11 @@ void PhxBringup::hangTick(thread_call_param_t self, thread_call_param_t) {
     PhxBringup *me = static_cast<PhxBringup *>(self);
     fltHeartbeat();
     wdtTick();
+    {
+        static unsigned kt = 0;
+        if ((++kt & 3) == 0)
+            ktextCheck();
+    }
     me->vmFaultCheck();
     me->hangCheck();
     if (me->hangStop)
