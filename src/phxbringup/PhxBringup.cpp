@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 45u
+#define PHX_KEXT_BUILD 46u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -686,6 +686,12 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
         // timeout and fail (loginwindow died in RenderBox one second after a wake, and WindowServer closed with it).
         // Let the GPU finish what it has, then hold new submissions in gpuSubmit().
         isSleeping = true;
+        // GFX goes into the sleep powered up, with GFXOFF disallowed (isSleeping keeps gfxoffPolicy from allowing it
+        // again): closing the lid with GFX powered down reset the machine before the hibernation image was written
+        // (seen on a WUJIE15XA, luuumi-dev/nullarc#25).
+        if (gfxLock) {
+            GfxGuard awake(this);
+        }
         if (gpuLock && gpuReady()) {
             for (int i = 0; i < 2000 && gpuRetired() < gSeq; i++)
                 IOSleep(1);
@@ -1033,6 +1039,14 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
         for (uint32_t i = 0; i < kNumUserVmids; i++) { hwv[i].ctx = 0; hwv[i].lastSeq = 0; }
         if (n)
             IOLog("PhxBringup: re-adoption: %u VMID binding(s) dropped\n", n);
+        // A fresh bring-up also starts the PMFW with GFXOFF disallowed and the RLC with power gating off
+        // (RLC_PG_CNTL is back at its reset value): let gfxoffPolicy arm both again instead of believing they are on.
+        if (gfxLock) {
+            IOLockLock(gfxLock);
+            gfxOffAllowed = false;
+            IOLockUnlock(gfxLock);
+        }
+        gfxPgOn = false;
     }
     q.gfx = qi == 1;
     q.ringOff = static_cast<uint32_t>(ringOff);
@@ -1754,6 +1768,9 @@ void PhxBringup::gfxAwake() const {
         gfxOffAllowed = false;
         gPm.gfxWakes++;
         gPm.gfxoffState = 2;
+        // the PMFW powers GFX up before it answers; GRBM_STATUS reads 0 while it is still down
+        for (int i = 0; i < 5000 && rreg(0x2004) == 0; i++)
+            IODelay(10);
     }
     IOLockUnlock(gfxLock);
 }
@@ -1872,8 +1889,8 @@ void PhxBringup::pmStep() {
     pmPolicy(m);
     // After a wake the GC is in its power-on state until the bring-up adopts the queues again (suspended): no RLC
     // safe mode, power gating or clock gating writes before that. cgPolicy re-applies clock gating afterwards, since
-    // its override register reads the reset value then.
-    if (suspended)
+    // its override register reads the reset value then. While going to sleep, GFXOFF stays disallowed (setPowerState).
+    if (suspended || isSleeping)
         return;
     gfxoffPolicy();
     cgPolicy();
