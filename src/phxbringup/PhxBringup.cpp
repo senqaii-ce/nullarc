@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 53u
+#define PHX_KEXT_BUILD 54u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -787,17 +787,25 @@ SYSCTL_INT(_debug, OID_AUTO, phx_ktext_hits, CTLFLAG_RD | CTLFLAG_LOCKED, &gKtHi
 SYSCTL_INT(_debug, OID_AUTO, phx_ktext_on, CTLFLAG_RD | CTLFLAG_LOCKED, &gKtOn, 0, "1: the kernel text guard runs");
 SYSCTL_STRING(_debug, OID_AUTO, phx_ktext_last, CTLFLAG_RD | CTLFLAG_LOCKED, gKtLast, sizeof(gKtLast), "the last changed kernel text pages");
 static void ktextInit() {
-    vm_offset_t un = 0;
-    vm_kernel_unslide_or_perm_external(reinterpret_cast<vm_offset_t>(&IOLog), &un);
-    if (un != kKtUnslidIOLog) {
-        snprintf(gKtLast, sizeof(gKtLast), "off: unslid IOLog 0x%llx is not this build's", static_cast<unsigned long long>(un));
+    // The kernel sits inside the boot kernel collection at an offset of its own, so the unslid address differs from the
+    // file's; the build is checked by its bytes instead: IOLog's prologue and the first bytes of __text.
+    static const uint8_t kIOLogHead[24] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0x00, 0x02,
+                                           0x00, 0x00, 0x48, 0x89, 0xfb, 0x48, 0x89, 0xb5, 0xf8, 0xfd, 0xff, 0xff};
+    static const uint8_t kTextHead[16] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41,
+                                          0x57, 0x56, 0x51, 0x48};
+    const uint8_t *iolog = reinterpret_cast<const uint8_t *>(&IOLog);
+    const uint8_t *text = iolog - (kKtUnslidIOLog - kKtText);
+    if (memcmp(iolog, kIOLogHead, sizeof(kIOLogHead)) || memcmp(text, kTextHead, sizeof(kTextHead))) {
+        vm_offset_t un = 0;
+        vm_kernel_unslide_or_perm_external(reinterpret_cast<vm_offset_t>(&IOLog), &un);
+        snprintf(gKtLast, sizeof(gKtLast), "off: not this kernel build (unslid IOLog 0x%llx)", static_cast<unsigned long long>(un));
         return;
     }
-    gKtSlide = reinterpret_cast<uint64_t>(&IOLog) - kKtUnslidIOLog;
+    gKtSlide = reinterpret_cast<uint64_t>(text) - kKtText;
     gKtCopy = static_cast<uint8_t *>(IOMalloc(kKtLen));
     if (!gKtCopy)
         return;
-    gKtLive = reinterpret_cast<const uint8_t *>(kKtText + gKtSlide);
+    gKtLive = text;
     bcopy(gKtLive, gKtCopy, kKtLen);
     gKtOn = 1;
     IOLog("PhxBringup: kernel text guard on (%llu KiB, slide 0x%llx)\n", static_cast<unsigned long long>(kKtLen >> 10),
