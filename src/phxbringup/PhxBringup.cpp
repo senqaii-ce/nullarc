@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 49u
+#define PHX_KEXT_BUILD 50u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -281,6 +281,7 @@ public:
     uint64_t gpuRetired() const;
     const phx_topology *capturedTopology() const { return topology; }
     IOReturn setPowerState(unsigned long ordinal, IOService *whichDevice) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
     // GPUVM faults: the faulting access goes to a page of our own instead of stopping the GPU, and every fault is
     // recorded with the process and mapping it belongs to (vmFaultSetup after a bring-up, vmFaultCheck from the tick)
     void vmFaultSetup();
@@ -627,15 +628,21 @@ static void fltInit(uint64_t carvePhys) {
                      static_cast<unsigned long long>(s->thread), static_cast<unsigned long long>(s->count));
         }
         static const char *const kType[] = {"?", "open", "close", "submit", "kill", "vmfault", "power", "adopt", "smu",
-                                            "bind", "hang"};
+                                            "bind", "hang", "wdt"};
         const uint64_t first = n > 40 ? n - 40 : 0;
         for (uint64_t i = first; i < n; i++) {
             const volatile FltEvt *e = reinterpret_cast<const volatile FltEvt *>(p + 0x900) + (i % kFltEvts);
             FPUT("+%llu.%03llus cpu%u %s a=0x%x b=0x%llx c=0x%llx\n", static_cast<unsigned long long>(e->ns / 1000000000ull),
                  static_cast<unsigned long long>(e->ns / 1000000ull % 1000), e->cpu,
-                 e->type <= kFltEvHang ? kType[e->type] : "?", e->a, static_cast<unsigned long long>(e->b),
+                 e->type <= kFltEvHang + 1 ? kType[e->type] : "?", e->a, static_cast<unsigned long long>(e->b),
                  static_cast<unsigned long long>(e->c));
         }
+        // the hang watchdog (+0x60 last user-space alive, +0x68 state)
+        const volatile uint64_t *wh = reinterpret_cast<const volatile uint64_t *>(p + 0x60);
+        if (wh[1] || wh[0])
+            FPUT("watchdog: state %llu (1 armed and fed, 2 user space silent: let it fire); last user-space alive at +%llu.%03llus\n",
+                 static_cast<unsigned long long>(wh[1]), static_cast<unsigned long long>(wh[0] / 1000000000ull),
+                 static_cast<unsigned long long>(wh[0] / 1000000ull % 1000));
         // PhxAccel's part (src/phxaccel/accel/phxflight.h): heartbeat at +0x40, 64 slots at +0x40000, 2048 events at +0x50000
         const volatile uint64_t *ah = reinterpret_cast<const volatile uint64_t *>(p + 0x40);
         FPUT("PhxAccel: last heartbeat (vbl) at +%llu.%03llus (%llu beats), %llu events\n",
@@ -677,6 +684,146 @@ static void fltInit(uint64_t carvePhys) {
     gFlt = p;
     if (!gFltSysctlUp) { sysctl_register_oid(&sysctl__debug_phx_flight_prev); gFltSysctlUp = true; }
     IOLog("PhxBringup: flight record at carve-out +0x%llx; previous: %.200s\n", static_cast<unsigned long long>(kFltOff), gFltPrev);
+}
+
+// ---- hang watchdog (FCH WDT) -----------------------------------------------------------------------------------
+// Most hangs end with the power button held, a cold power-off in which DRAM, and the flight record with it, fades. The
+// FCH watchdog (AMD's TCO, Linux sp5100_tco in its EFCH MMIO layout) resets the machine warm when it is not fed: DRAM
+// survives, and the reset reason reads "watchdog". It is fed from the 500 ms tick only while user space is alive too
+// (the black box writes debug.phx_alive every second), so a stuck kernel (no tick) and a stuck user space (no alive)
+// both end in a warm reset: after kWdtCount s for the first, after kAliveGrace + kWdtCount s for the second.
+// Off until debug.phx_wdt_enable=1 and a first alive; stopped over a system sleep and at shutdown; debug.phx_alive=0
+// (the black box on its way out) stops it too. -phxnowdt keeps it off. debug.phx_wdt_info: what the probe read.
+//  PM registers (ACPI MMIO 0xFED80300): 0x00 DECODEEN (bit 7 WDT_TMREN: decode at 0xFEB00000 and run), 0x03 DECODEEN3
+//  (bits 1:0 second resolution, bits 3:2 watchdog disable), 0x04 ISACONTROL (bit 1: alternate decode at 0xFED80B00).
+//  WDT: +0 CONTROL (0 run, 1 fired, 2 power off instead of reset, 3 disabled by hardware, 7 trigger), +4 COUNT (s).
+static constexpr uint32_t kWdtCount = 30;
+static constexpr uint64_t kAliveGraceNs = 40ull * 1000000000ull;
+static int gWdtEnable = 0, gWdtState = 0;   // state: 0 off, 1 armed and fed, 2 user space silent: let it fire
+static volatile uint64_t gAliveNs = 0;
+static volatile bool gAliveStop = false, gWdtSuspended = false;
+static volatile uint8_t *gFchPage, *gWdtBase;
+static IOMemoryMap *gFchMap, *gWdtMap;
+static IOLock *gWdtLock;
+static char gWdtInfo[256];
+SYSCTL_INT(_debug, OID_AUTO, phx_wdt_enable, CTLFLAG_RW | CTLFLAG_LOCKED, &gWdtEnable, 0,
+           "1: arm the FCH watchdog once user space is alive (a hang then ends in a warm reset that keeps the flight record)");
+SYSCTL_INT(_debug, OID_AUTO, phx_wdt_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gWdtState, 0,
+           "0 off, 1 armed and fed, 2 user space silent: letting it fire");
+SYSCTL_STRING(_debug, OID_AUTO, phx_wdt_info, CTLFLAG_RD | CTLFLAG_LOCKED, gWdtInfo, sizeof(gWdtInfo), "what the probe read");
+static int sysctlAlive SYSCTL_HANDLER_ARGS {
+    int v = 0;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v) { gAliveNs = fltNs(); gAliveStop = false; }
+    else gAliveStop = true;
+    if (gFlt) *reinterpret_cast<volatile uint64_t *>(gFlt + 0x60) = gAliveNs;
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phx_alive, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, sysctlAlive, "I",
+            "user space liveness for the watchdog: 1 every second, 0 to stop it");
+static bool gWdtSysctlUp = false;
+
+static inline uint8_t pm8(unsigned i) { return gFchPage[0x300 + i]; }
+static inline void pm8w(unsigned i, uint8_t v) { gFchPage[0x300 + i] = v; }
+static inline uint32_t wdt32(unsigned i) { return *reinterpret_cast<volatile uint32_t *>(gWdtBase + i); }
+static inline void wdt32w(unsigned i, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(gWdtBase + i) = v; }
+static void wdtSetState(int s) {
+    if (gWdtState != s) fltEvent(kFltEvHang + 1, static_cast<uint32_t>(s), 0, 0);
+    gWdtState = s;
+    if (gFlt) *reinterpret_cast<volatile uint64_t *>(gFlt + 0x68) = static_cast<uint64_t>(s);
+}
+
+// Read-only: find the watchdog's registers. Nothing is written until it is armed.
+static void wdtProbe() {
+    if (!gWdtSysctlUp) {
+        sysctl_register_oid(&sysctl__debug_phx_wdt_enable);
+        sysctl_register_oid(&sysctl__debug_phx_wdt_state);
+        sysctl_register_oid(&sysctl__debug_phx_wdt_info);
+        sysctl_register_oid(&sysctl__debug_phx_alive);
+        gWdtSysctlUp = true;
+    }
+    if (gFchMap) return;
+    char flag;
+    if (PE_parse_boot_argn("-phxnowdt", &flag, sizeof(flag))) { snprintf(gWdtInfo, sizeof(gWdtInfo), "off (-phxnowdt)"); return; }
+    gWdtLock = IOLockAlloc();
+    if (IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(0xFED80000ull, 0x1000, kIODirectionInOut)) {
+        gFchMap = md->map(kIOMapInhibitCache);
+        md->release();
+    }
+    if (!gFchMap || !gWdtLock) { snprintf(gWdtInfo, sizeof(gWdtInfo), "no FCH ACPI MMIO mapping"); return; }
+    gFchPage = reinterpret_cast<volatile uint8_t *>(gFchMap->getVirtualAddress());
+    const uint8_t de = pm8(0), de3 = pm8(3), isa = pm8(4);
+    uint32_t ctlA = 0xffffffffu, ctlB = 0xffffffffu, cntB = 0xffffffffu;
+    IOMemoryMap *mA = nullptr;
+    if (de & 0x80) {
+        if (IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(0xFEB00000ull, 0x1000, kIODirectionInOut)) {
+            mA = md->map(kIOMapInhibitCache);
+            md->release();
+        }
+        if (mA) ctlA = *reinterpret_cast<volatile uint32_t *>(mA->getVirtualAddress());
+    }
+    if (isa & 0x02) {
+        ctlB = *reinterpret_cast<volatile uint32_t *>(gFchPage + 0xB00);
+        cntB = *reinterpret_cast<volatile uint32_t *>(gFchPage + 0xB04);
+    }
+    const char *chosen = "none";
+    if (ctlB != 0xffffffffu) { gWdtBase = gFchPage + 0xB00; chosen = "0xfed80b00"; if (mA) mA->release(); }
+    else if (ctlA != 0xffffffffu && mA) { gWdtMap = mA; gWdtBase = reinterpret_cast<volatile uint8_t *>(mA->getVirtualAddress()); chosen = "0xfeb00000"; }
+    else if (mA) mA->release();
+    const uint32_t ctl = gWdtBase ? wdt32(0) : 0;
+    if (gWdtBase && (ctl & 0x08)) gWdtBase = nullptr;   // disabled by the hardware: never touch it
+    if (gWdtBase && (ctl & 0x01)) wdt32w(0, ctl & ~1u);  // left running by the firmware: stop it, as Linux does
+    snprintf(gWdtInfo, sizeof(gWdtInfo),
+             "pm decodeen 0x%02x decodeen3 0x%02x isacontrol 0x%02x | wdt@feb00000 ctl 0x%08x | wdt@fed80b00 ctl 0x%08x count %u | "
+             "using %s%s%s%s", de, de3, isa, ctlA, ctlB, cntB, gWdtBase ? chosen : "none", (ctl & 0x02) ? ", FIRED before this boot" : "",
+             (ctl & 0x01) ? ", was running (stopped)" : "",
+             (ctl & 0x08) ? ", DISABLED by hardware" : "");
+    IOLog("PhxBringup: watchdog probe: %s\n", gWdtInfo);
+}
+
+static void wdtStopLocked(const char *why) {
+    if (!gWdtBase || gWdtState == 0) return;
+    wdt32w(0, wdt32(0) & ~1u);
+    wdtSetState(0);
+    IOLog("PhxBringup: watchdog stopped (%s)\n", why);
+}
+static void wdtStop(const char *why) {
+    if (!gWdtLock) return;
+    IOLockLock(gWdtLock);
+    wdtStopLocked(why);
+    IOLockUnlock(gWdtLock);
+}
+
+// From the 500 ms tick.
+static void wdtTick() {
+    if (!gWdtBase || !gWdtLock) return;
+    IOLockLock(gWdtLock);
+    const uint64_t now = fltNs();
+    const bool alive = gAliveNs && now - gAliveNs < kAliveGraceNs && !gAliveStop;
+    if (gWdtState == 0) {
+        if (gWdtEnable && alive && !gWdtSuspended) {
+            // Linux sp5100_tco: decode and timer on, second resolution, watchdog not disabled, action reset, count, start
+            if (!(pm8(0) & 0x80)) pm8w(0, pm8(0) | 0x80);
+            pm8w(3, static_cast<uint8_t>((pm8(3) & ~0x0Cu) | 0x03u));
+            wdt32w(0, wdt32(0) & ~0x04u);
+            wdt32w(4, kWdtCount);
+            wdt32w(0, wdt32(0) & ~1u);
+            wdt32w(0, wdt32(0) | 1u);
+            wdt32w(0, wdt32(0) | 0x80u);   // a distinct write: trigger
+            wdtSetState(1);
+            IOLog("PhxBringup: watchdog armed: %u s, fed while user space is alive (grace %llu s)\n", kWdtCount,
+                  static_cast<unsigned long long>(kAliveGraceNs / 1000000000ull));
+        }
+    } else if (!gWdtEnable || gAliveStop || gWdtSuspended) {
+        wdtStopLocked(!gWdtEnable ? "disabled" : gAliveStop ? "user space said stop" : "sleep");
+    } else if (alive) {
+        wdt32w(0, wdt32(0) | 0x80u);   // feed
+        if (gWdtState != 1) wdtSetState(1);
+    } else if (gWdtState != 2) {
+        wdtSetState(2);   // not fed any more: a warm reset in at most kWdtCount s
+    }
+    IOLockUnlock(gWdtLock);
 }
 
 // ---- GPUVM faults --------------------------------------------------------------------------------------------
@@ -974,6 +1121,7 @@ bool PhxBringup::start(IOService *provider) {
     if (mmio) {
         readFbLayout();
         fltInit(fbPhys);
+        wdtProbe();
         // HDP flush window: the NBIO remap register holds the BAR5 byte offset where writing 0 flushes the
         // host data path. Accept it only if it is a plausible dword offset inside our MMIO aperture.
         uint32_t remap = rreg(PHX_NBIO_REMAP_HDP_MEM_FLUSH_CNTL);
@@ -1006,6 +1154,15 @@ bool PhxBringup::start(IOService *provider) {
 }
 
 void PhxBringup::stop(IOService *provider) {
+    gWdtSuspended = true;
+    wdtStop("driver stop");
+    if (gWdtSysctlUp) {
+        sysctl_unregister_oid(&sysctl__debug_phx_wdt_enable);
+        sysctl_unregister_oid(&sysctl__debug_phx_wdt_state);
+        sysctl_unregister_oid(&sysctl__debug_phx_wdt_info);
+        sysctl_unregister_oid(&sysctl__debug_phx_alive);
+        gWdtSysctlUp = false;
+    }
     if (gVmSysctlUp) {
         sysctl_unregister_oid(&sysctl__debug_phx_vm_fault_redirect);
         sysctl_unregister_oid(&sysctl__debug_phx_vm_faults);
@@ -1098,9 +1255,19 @@ void PhxBringup::stop(IOService *provider) {
     IOService::stop(provider);
 }
 
+// A restart or power-off: the watchdog must not fire in the firmware of the next boot.
+void PhxBringup::systemWillShutdown(IOOptionBits specifier) {
+    gWdtSuspended = true;
+    wdtStop("shutdown");
+    IOService::systemWillShutdown(specifier);
+}
+
 IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice) {
     fltEvent(kFltEvPower, static_cast<uint32_t>(ordinal), 0, 0);
     if (ordinal == 0) {
+        // no watchdog over a sleep: the image write and the firmware's resume path are not fed
+        gWdtSuspended = true;
+        wdtStop("sleep");
         // The GPU loses power in a system sleep (S4 here: no S3 on Phoenix laptops) and comes back in its power-on
         // state; the bring-up then runs again from user space and adopts the queues once more. Until that has happened
         // nothing may reach the hardware: a submission into the dead ring made its client wait out the ring-space
@@ -1126,6 +1293,8 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
     } else {
         pmResync = true;          // the SMU may have lost the driver table address and our limits
         isSleeping = false;
+        gAliveNs = 0;             // re-armed only once user space says it is alive again after the wake
+        gWdtSuspended = false;
         IOLog("PhxBringup: wake: %s\n", suspended ? "waiting for the bring-up to adopt the queues again" : "nothing held");
     }
     return IOPMAckImplied;
@@ -1670,6 +1839,7 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
 void PhxBringup::hangTick(thread_call_param_t self, thread_call_param_t) {
     PhxBringup *me = static_cast<PhxBringup *>(self);
     fltHeartbeat();
+    wdtTick();
     me->vmFaultCheck();
     me->hangCheck();
     if (me->hangStop)
