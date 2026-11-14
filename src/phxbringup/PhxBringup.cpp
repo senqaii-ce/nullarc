@@ -636,11 +636,35 @@ static void fltInit(uint64_t carvePhys) {
                  e->type <= kFltEvHang ? kType[e->type] : "?", e->a, static_cast<unsigned long long>(e->b),
                  static_cast<unsigned long long>(e->c));
         }
+        // PhxAccel's part (src/phxaccel/accel/phxflight.h): heartbeat at +0x40, 64 slots at +0x40000, 2048 events at +0x50000
+        const volatile uint64_t *ah = reinterpret_cast<const volatile uint64_t *>(p + 0x40);
+        FPUT("PhxAccel: last heartbeat (vbl) at +%llu.%03llus (%llu beats), %llu events\n",
+             static_cast<unsigned long long>(ah[0] / 1000000000ull), static_cast<unsigned long long>(ah[0] / 1000000ull % 1000),
+             static_cast<unsigned long long>(ah[1]), static_cast<unsigned long long>(ah[2]));
+        for (unsigned c = 0; c < kFltSlots; c++) {
+            const volatile FltSlot *s = reinterpret_cast<const volatile FltSlot *>(p + 0x40000) + c;
+            if (s->state == 4) {
+                const uint32_t w = s->what & ~0xffu;
+                FPUT("IN PROGRESS apic %u: PhxAccel %s (0x%x) since +%llu.%03llus (thread 0x%llx, %llu done before)\n", c,
+                     w == 0x100 ? "vbl tick" : w == 0x200 ? "display pipe copy" : w == 0x300 ? "backlight MMIO" :
+                     w == 0x400 ? "refresh MMIO" : "?", s->what, static_cast<unsigned long long>(s->startNs / 1000000000ull),
+                     static_cast<unsigned long long>(s->startNs / 1000000ull % 1000),
+                     static_cast<unsigned long long>(s->thread), static_cast<unsigned long long>(s->count));
+            }
+        }
+        static const char *const kAType[] = {"?", "power", "fbevent", "iopfail", "resume", "alias"};
+        const uint64_t an = ah[2], afirst = an > 12 ? an - 12 : 0;
+        for (uint64_t i = afirst; i < an; i++) {
+            const volatile FltEvt *e = reinterpret_cast<const volatile FltEvt *>(p + 0x50000) + (i % 2048);
+            FPUT("+%llu.%03llus apic%u accel %s a=0x%x b=0x%llx\n", static_cast<unsigned long long>(e->ns / 1000000000ull),
+                 static_cast<unsigned long long>(e->ns / 1000000ull % 1000), e->cpu, e->type <= 5 ? kAType[e->type] : "?", e->a,
+                 static_cast<unsigned long long>(e->b));
+        }
     } else {
         FPUT("no flight record from the previous boot (magic 0x%llx)\n", static_cast<unsigned long long>(oh->magic));
     }
 #undef FPUT
-    for (size_t i = 0; i < 0x900 + sizeof(FltEvt) * kFltEvts; i += 8)
+    for (size_t i = 0; i < 0x60000; i += 8)   // PhxBringup's part and PhxAccel's
         *reinterpret_cast<volatile uint64_t *>(p + i) = 0;
     volatile FltHdr *h = reinterpret_cast<volatile FltHdr *>(p);
     clock_sec_t secs; clock_usec_t usecs;

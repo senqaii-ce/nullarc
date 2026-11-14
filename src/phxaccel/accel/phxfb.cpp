@@ -14,6 +14,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread_call.h>
+#include "phxflight.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IORangeAllocator.h>
 #include <IOKit/IOSubMemoryDescriptor.h>
@@ -221,6 +222,8 @@ class PhxAMDFB : public IOFramebuffer {
     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
         PhxAMDFB *me = (PhxAMDFB *)p0;
         if (me->fStopping) return;
+        phxflt::heartbeat();
+        phxflt::Scope flt(phxflt::kVbl);
         const uint64_t at = mach_absolute_time(), due = me->fVblNext;
         uint64_t near; nanoseconds_to_absolutetime(50000, &near);
         if (gVblStaged && due > at + near) { thread_call_enter_delayed(me->fVblTimer, due); return; }   // an early stage
@@ -251,6 +254,7 @@ class PhxAMDFB : public IOFramebuffer {
     void measureRefresh() {
         IOMemoryMap *mm = fPCI ? fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5) : nullptr;
         if (!mm || mm->getLength() < 0x5100u * 4) { OSSafeReleaseNULL(mm); PFBLOG("refresh: no MMIO view, 60 Hz assumed"); return; }
+        phxflt::Scope flt(phxflt::kRefresh);
         volatile uint32_t *r = (volatile uint32_t *)mm->getVirtualAddress();
         const uint32_t ctl = r[0x34c0 + 0x1b41], ht = r[0x34c0 + 0x1b2a] + 1, vt = r[0x34c0 + 0x1b2f] + 1;
         const uint32_t c0 = r[0x34c0 + 0x1b4c] & 0xffffff; const uint64_t t0 = mach_absolute_time();
@@ -273,6 +277,7 @@ public:
     // the backlight as 0..kBlMax of full duty; false without a running PWM
     bool backlightRead(uint32_t *level) {
         if (!fMmio || !level) return false;
+        phxflt::Scope flt(phxflt::kBacklight);
         volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
         const uint32_t pc = r[kBlPeriod], period = pc & 0xffff, bits = (pc >> 16) & 0xf, cntl = r[kBlCntl];
         const uint64_t full = bits ? ((uint64_t)0x10000 * period) >> bits : 0;
@@ -284,6 +289,7 @@ public:
     // level 0 is dark, as on a MacBook: AppleBacklightDisplay puts the panel to sleep with brightness 0
     bool backlightWrite(uint32_t level) {
         if (!fMmio) return false;
+        phxflt::Scope flt(phxflt::kBacklight | 1);
         volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
         if (level > kBlMax) level = kBlMax;
         uint64_t frac = (uint64_t)level * 0x10000 / kBlMax;   // 16.16
@@ -407,6 +413,7 @@ public:
     // power and connection answers as NullMoth's NMIntelFB/NVRMFB give them: acknowledge at once, never queue on the
     // controller thread (a base-class power change waited 45 s for an acknowledge and froze WindowServer restarts)
     IOReturn setPowerState(unsigned long ordinal, IOService *) override {
+        phxflt::event(phxflt::kEvPower, (uint32_t)ordinal, 0, 0);
         handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
         return kIOPMAckImplied;
     }
@@ -697,6 +704,15 @@ bool PhxAMDFB::start(IOService *provider)
     // callout dereferences it (IOFramebuffer::powerStateWillChangeTo, panic 2026-10-20)
     setProperty("IOFBDependentID", 0x50485846ull << 32 | 1, 64);   // 'PHXF'
     setProperty("IOFBDependentIndex", 0ull, 32);
+    // the flight record (phxflight.h) as early as the carve-out's address is known
+    if (OSIterator *it = fPCI->getChildIterator(gIOServicePlane)) {
+        while (OSObject *o = it->getNextObject()) {
+            IORegistryEntry *e = OSDynamicCast(IORegistryEntry, o);
+            OSNumber *n = e ? OSDynamicCast(OSNumber, e->getProperty("phx-fb-phys")) : nullptr;
+            if (n) { phxflt::init(n->unsigned64BitValue()); break; }
+        }
+        it->release();
+    }
     // the backlight's handler comes first: IOGraphics checks for a "backlight" service once, when the framebuffer opens
     fMmio = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
     if (fMmio && fMmio->getLength() < (kBlLock + kBlSeqs[1] + 1) * 4) OSSafeReleaseNULL(fMmio);
@@ -766,4 +782,18 @@ void PhxAMDFB::stop(IOService *provider)
     OSSafeReleaseNULL(fVa);
     poolFree();
     IOFramebuffer::stop(provider);
+}
+
+// ---- flight record (phxflight.h) ----
+volatile uint8_t *phxflt::gBase = nullptr;
+static IOMemoryMap *gPhxFltMap = nullptr;
+void phxflt::init(uint64_t carvePhys) {
+    if (gBase || !carvePhys) return;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(carvePhys + kOff, kSize, kIODirectionInOut);
+    IOMemoryMap *mm = md ? md->map(kIOMapInhibitCache) : nullptr;
+    if (md) md->release();
+    if (!mm) { PFBLOG("flight: no mapping of the record"); return; }
+    gPhxFltMap = mm;
+    gBase = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
+    PFBLOG("flight: PhxAccel writes its part of the record at carve-out +0x%llx", (unsigned long long)kOff);
 }

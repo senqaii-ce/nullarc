@@ -8,6 +8,7 @@
 #ifdef NMX_ACCEL
 // NMXAccel: this accelerator built for the AMD and Intel GPUs that NMXGPU drives (see nmx_accel_names.h)
 #include "nmx_accel_names.h"
+#include "phxflight.h"
 #endif
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -388,6 +389,7 @@ public:
     // active) and every display pipe transaction of WindowServer fails with kIOReturnNotReady - the panel keeps the
     // boot loader's image while WindowServer renders happily. Close the open mode changes, then enable.
     void resumeDisplay() {
+        phxflt::event(phxflt::kEvResume, 0, 0, 0);
         if (!fDM) return;
         if (fRegLock) IOLockLock(fRegLock);
         uint8_t *dm = (uint8_t *)fDM;
@@ -996,7 +998,8 @@ static SInt64 gCntIopOkHead[kNvMaxFB];
 #define NVIOP_LOG_MAX 40
 static unsigned gIopLogs = 0;
 #define NVIOPLOG(fmt, ...) do { if (gIopLogs < NVIOP_LOG_MAX) { gIopLogs++; ALOG("iop: " fmt, ##__VA_ARGS__); } } while (0)
-#define NVIOP_FAIL(rc, fmt, ...) do { OSAddAtomic64(1, &gCntIopFail); NVIOPLOG(fmt, ##__VA_ARGS__); return (rc); } while (0)
+#define NVIOP_FAIL(rc, fmt, ...) do { OSAddAtomic64(1, &gCntIopFail); phxflt::event(phxflt::kEvIopFail, __LINE__, (uint64_t)(rc), 0); \
+    NVIOPLOG(fmt, ##__VA_ARGS__); return (rc); } while (0)
 
 void NVDisplayPipe::iopDropSources()
 {
@@ -1127,6 +1130,7 @@ static bool nvSurfWaitReady(unsigned int id);
 static void nvAccelIopHome(IOService *fb, unsigned head);
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 {
+    phxflt::Scope flt(phxflt::kIopCopy);
     if (!gNvIop) return (IOReturn)0xe00002c7;
     if (!txn) NVIOP_FAIL(kIOReturnBadArgument, "performTransaction(NULL)");
     NVAccel *a = NVAccel::gAccel;
