@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 47u
+#define PHX_KEXT_BUILD 48u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -281,8 +281,17 @@ public:
     uint64_t gpuRetired() const;
     const phx_topology *capturedTopology() const { return topology; }
     IOReturn setPowerState(unsigned long ordinal, IOService *whichDevice) override;
+    // GPUVM faults: the faulting access goes to a page of our own instead of stopping the GPU, and every fault is
+    // recorded with the process and mapping it belongs to (vmFaultSetup after a bring-up, vmFaultCheck from the tick)
+    void vmFaultSetup();
+    void vmFaultCheck();
+    uint32_t hwVmidCtx(uint32_t vmid) const {
+        return vmid >= 8 && vmid < 16 ? hwv[vmid - 8].ctx : 0;
+    }
 
 private:
+    IOBufferMemoryDescriptor *faultPage{nullptr};
+    uint64_t faultPagePhys{0};
     uint32_t rreg(uint32_t reg) const;
     void wreg(uint32_t reg, uint32_t value) const;
     uint32_t smuPoll() const;
@@ -429,8 +438,13 @@ public:
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
                             OSObject *target, void *reference) override;
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
+    // GPUVM fault report: which of this client's mappings holds `va` (48-bit), or the nearest ones around it
+    void faultDescribe(uint64_t va, char *out, size_t n);
+    uint32_t ctxHandle() const { return vmid; }
 
 private:
+    int pid{0};
+    char pname[32]{};
     struct Bo {
         IOMemoryDescriptor *md;   // an IOBufferMemoryDescriptor, or the caller's own pages (host, prepared)
         uint64_t size;
@@ -510,6 +524,134 @@ private:
 };
 
 OSDefineMetaClassAndStructors(IOAccelPhxNativeClient, IOUserClient)
+
+// ---- GPUVM faults --------------------------------------------------------------------------------------------
+// GCVM_L2_PROTECTION_FAULT_CNTL was left at 0x2 by the bring-up (a debug setting: no default-page redirect), so the
+// first bad access of any client stopped the GPU for good: the queue hung, the wave kill could not move it, WindowServer
+// timed out and the whole machine stopped (RX16, 2026-11-14 16:00 and 17:01: VMID 10 read / VMID 8 write faults).
+// Linux sets 0x3ffffffc: every fault is redirected to a dummy page and the GPU goes on; the client gets wrong data, the
+// machine survives. The default address the bring-up copied from the Linux trace (0xa23c, page 0x0A23C000) is a page
+// of Linux's own, a random page under macOS, so the redirect target is a page allocated here. debug.phx_vm_fault_redirect
+// (1) turns the redirect on at every bring-up; 0 keeps the stop-on-fault setting for debugging.
+static constexpr uint32_t kRegFaultCntl = 0x2824, kRegFaultStatus = 0x2828, kRegFaultAddrLo = 0x2829,
+                          kRegFaultAddrHi = 0x282a, kRegFaultDefLo = 0x282b, kRegFaultDefHi = 0x282c;
+static int gVmFaultRedirect = 1, gVmFaults = 0;
+static char gVmLastFault[384];
+SYSCTL_INT(_debug, OID_AUTO, phx_vm_fault_redirect, CTLFLAG_RW | CTLFLAG_LOCKED, &gVmFaultRedirect, 0,
+           "1: GPUVM faults go to a dummy page and the GPU goes on (Linux); 0: the GPU stops on a fault (applied at bring-up)");
+SYSCTL_INT(_debug, OID_AUTO, phx_vm_faults, CTLFLAG_RD | CTLFLAG_LOCKED, &gVmFaults, 0, "GPUVM faults seen");
+SYSCTL_STRING(_debug, OID_AUTO, phx_vm_last_fault, CTLFLAG_RD | CTLFLAG_LOCKED, gVmLastFault, sizeof(gVmLastFault),
+              "the last GPUVM fault: status, VMID, address, and the process and mapping it belongs to");
+static bool gVmSysctlUp = false;
+
+// The open user clients, so that a fault's VMID can be traced back to its process and mappings.
+static IOLock *gClientsLock;
+static IOAccelPhxNativeClient *gClients[64];
+static void phxClientRegister(IOAccelPhxNativeClient *c, bool add) {
+    if (!gClientsLock)
+        return;
+    IOLockLock(gClientsLock);
+    for (auto &slot : gClients) {
+        if (add && !slot) { slot = c; break; }
+        if (!add && slot == c) { slot = nullptr; break; }
+    }
+    IOLockUnlock(gClientsLock);
+}
+static void phxFaultOwner(uint32_t ctx, uint64_t va, char *out, size_t n) {
+    snprintf(out, n, "ctx %u: no open client", ctx);
+    if (!gClientsLock)
+        return;
+    IOLockLock(gClientsLock);
+    for (IOAccelPhxNativeClient *c : gClients)
+        if (c && c->ctxHandle() == ctx) {
+            c->faultDescribe(va, out, n);
+            break;
+        }
+    IOLockUnlock(gClientsLock);
+}
+
+void IOAccelPhxNativeClient::faultDescribe(uint64_t va, char *out, size_t n) {
+    if (!lock || !maps || !IOLockTryLock(lock)) {
+        snprintf(out, n, "pid %d %s (mappings busy)", pid, pname);
+        return;
+    }
+    int in = -1, below = -1, above = -1;
+    for (int i = 0; i < kMaxMaps; i++) {
+        if (!maps[i].used)
+            continue;
+        const Map &m = maps[i];
+        if (va >= m.va && va < m.va + m.size) { in = i; break; }
+        if (m.va + m.size <= va && (below < 0 || m.va > maps[below].va)) below = i;
+        if (m.va > va && (above < 0 || m.va < maps[above].va)) above = i;
+    }
+    if (in >= 0) {
+        const Map &m = maps[in];
+        const Bo *b = m.handle < PHXN_MAX_BOS ? &bos[m.handle] : nullptr;
+        snprintf(out, n, "pid %d %s: inside BO %u (va 0x%llx+0x%llx, off 0x%llx, map flags 0x%x, domain %u, bo %s)", pid,
+                 pname, m.handle, static_cast<unsigned long long>(m.va), static_cast<unsigned long long>(m.size),
+                 static_cast<unsigned long long>(m.off), m.flags, b && b->md ? b->domain : 0,
+                 b && b->md ? "alive" : "FREED");
+    } else {
+        snprintf(out, n, "pid %d %s: UNMAPPED; below BO %u ends 0x%llx (%lld bytes before), above BO %u at 0x%llx", pid,
+                 pname, below >= 0 ? maps[below].handle : 0,
+                 below >= 0 ? static_cast<unsigned long long>(maps[below].va + maps[below].size) : 0ull,
+                 below >= 0 ? static_cast<long long>(va - (maps[below].va + maps[below].size)) : -1ll,
+                 above >= 0 ? maps[above].handle : 0, above >= 0 ? static_cast<unsigned long long>(maps[above].va) : 0ull);
+    }
+    IOLockUnlock(lock);
+}
+
+// After every bring-up (adoption of the first queue): point the fault default address at our page, then redirect.
+void PhxBringup::vmFaultSetup() {
+    if (!gVmFaultRedirect || !mmio)
+        return;
+    if (!faultPage) {
+        faultPage = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4096, 0x000000FFFFFFF000ull);
+        if (!faultPage || faultPage->prepare() != kIOReturnSuccess) {
+            if (faultPage) { faultPage->release(); faultPage = nullptr; }
+            IOLog("PhxBringup: vm fault: no dummy page, the GPU keeps stopping on faults\n");
+            return;
+        }
+        bzero(faultPage->getBytesNoCopy(), 4096);
+        faultPagePhys = faultPage->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    }
+    GfxGuard awake(this);
+    wreg(kRegFaultDefLo, static_cast<uint32_t>(faultPagePhys >> 12));
+    wreg(kRegFaultDefHi, static_cast<uint32_t>(faultPagePhys >> 44));
+    wreg(kRegFaultCntl, 0x3ffffffc);
+    IOLog("PhxBringup: vm fault: redirect to dummy page 0x%llx (CNTL 0x%x)\n",
+          static_cast<unsigned long long>(faultPagePhys), rreg(kRegFaultCntl));
+}
+
+// From the 500 ms tick: record a latched fault with its owner, then clear the latch for the next one.
+void PhxBringup::vmFaultCheck() {
+    if (!mmio || suspended || isSleeping || !gpuReady())
+        return;
+    GfxGuard awake(this);
+    const uint32_t st = rreg(kRegFaultStatus);
+    if (!st)
+        return;
+    const uint32_t lo = rreg(kRegFaultAddrLo), hi = rreg(kRegFaultAddrHi);
+    const uint32_t cntl = rreg(kRegFaultCntl);
+    wreg(kRegFaultCntl, cntl | 1u);                    // CLEAR_PROTECTION_FAULT_STATUS_ADDR
+    wreg(kRegFaultCntl, cntl & ~1u);
+    const uint32_t vmid = (st >> 20) & 0xf;
+    const uint64_t va = (static_cast<uint64_t>(hi & 0xf) << 44) | (static_cast<uint64_t>(lo) << 12);
+    char who[256];
+    const uint32_t ctx = hwVmidCtx(vmid);
+    if (ctx)
+        phxFaultOwner(ctx, va, who, sizeof(who));
+    else
+        snprintf(who, sizeof(who), "kernel VMID or unbound");
+    snprintf(gVmLastFault, sizeof(gVmLastFault), "status 0x%08x VMID %u %s%s%s%s va 0x%llx | %s", st, vmid,
+             (st >> 18) & 1 ? "write" : "read", (st >> 8) & 1 ? " mapping-error" : "",
+             (st >> 4) & 0xf ? " permission" : "", (st >> 1) & 7 ? " walker-error" : "", static_cast<unsigned long long>(va),
+             who);
+    const int k = OSIncrementAtomic(&gVmFaults) + 1;
+    if (k <= 20 || k % 100 == 0)
+        IOLog("PhxBringup: GPUVM fault #%d: %s\n", k, gVmLastFault);
+}
 
 // ---- why the last boot ended -----------------------------------------------------------------------------
 // Sudden resets on these APUs leave no panic report and no log: the machine is just reset. Two records survive into
@@ -662,6 +804,14 @@ bool PhxBringup::start(IOService *provider) {
     smuLock = IOLockAlloc();
     gpuLock = IOLockAlloc();
     rlcLock = IOLockAlloc();
+    if (!gClientsLock)
+        gClientsLock = IOLockAlloc();
+    if (!gVmSysctlUp) {
+        sysctl_register_oid(&sysctl__debug_phx_vm_fault_redirect);
+        sysctl_register_oid(&sysctl__debug_phx_vm_faults);
+        sysctl_register_oid(&sysctl__debug_phx_vm_last_fault);
+        gVmSysctlUp = true;
+    }
     gfxLock = IOLockAlloc();
     uint32_t dbg = 0;
     debug = PE_parse_boot_argn("phxdebug", &dbg, sizeof(dbg)) && dbg == 1;
@@ -699,6 +849,14 @@ bool PhxBringup::start(IOService *provider) {
 }
 
 void PhxBringup::stop(IOService *provider) {
+    if (gVmSysctlUp) {
+        sysctl_unregister_oid(&sysctl__debug_phx_vm_fault_redirect);
+        sysctl_unregister_oid(&sysctl__debug_phx_vm_faults);
+        sysctl_unregister_oid(&sysctl__debug_phx_vm_last_fault);
+        gVmSysctlUp = false;
+    }
+    // faultPage is kept: the GPU may still be pointed at it, and freeing it would let a late fault write into a page
+    // the kernel has handed to someone else (4 KiB, and this kext is not unloaded in practice)
     if (gLastResetUp) {
         sysctl_unregister_oid(&sysctl__debug_phx_last_reset);
         sysctl_unregister_oid(&sysctl__debug_phx_last_reset_fch);
@@ -1152,6 +1310,7 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
             IOLockUnlock(gfxLock);
         }
         gfxPgOn = false;
+        vmFaultSetup();
     }
     q.gfx = qi == 1;
     q.ringOff = static_cast<uint32_t>(ringOff);
@@ -1345,6 +1504,7 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
 // unfinished submission killed, the CP then finishes that submission as if it had ended and the queue moves on.
 void PhxBringup::hangTick(thread_call_param_t self, thread_call_param_t) {
     PhxBringup *me = static_cast<PhxBringup *>(self);
+    me->vmFaultCheck();
     me->hangCheck();
     if (me->hangStop)
         return;
@@ -2122,6 +2282,8 @@ bool IOAccelPhxNativeClient::initWithTask(task_t owningTask, void *securityID, U
         return false;
     privileged = clientHasPrivilege(owningTask, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
     task = owningTask;
+    pid = proc_selfpid();
+    proc_selfname(pname, sizeof(pname));
     lock = IOLockAlloc();
     bos = static_cast<Bo *>(IOMallocZero(sizeof(Bo) * PHXN_MAX_BOS));
     maps = static_cast<Map *>(IOMallocZero(sizeof(Map) * kMaxMaps));
@@ -2136,7 +2298,10 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
     // E9: several processes at once, each in its own GPUVM context (vmidAlloc); the first one still marks the session
     if (owner->claimSession())
         sessionClaimed = true;
-    return IOUserClient::start(provider);
+    if (!IOUserClient::start(provider))
+        return false;
+    phxClientRegister(this, true);
+    return true;
 }
 
 // Only after vmidFree: the GPU is past this client's work (or its tables are cleared), so nothing reaches these pages.
@@ -2149,6 +2314,7 @@ void IOAccelPhxNativeClient::freeAll() {
 }
 
 IOReturn IOAccelPhxNativeClient::clientClose() {
+    phxClientRegister(this, false);
     // The GPU first: vmidFree waits for this client's last submission and clears its page tables. Build 38 and older
     // freed the BOs before that, so work still in flight when a process quit wrote into freed pages.
     if (vmid && owner) {
@@ -2171,6 +2337,7 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
 }
 
 void IOAccelPhxNativeClient::free() {
+    phxClientRegister(this, false);
     if (vmid && owner) {
         owner->vmidFree(vmid, lastSeq);
         vmid = 0;
