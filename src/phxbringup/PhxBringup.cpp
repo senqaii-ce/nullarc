@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 46u
+#define PHX_KEXT_BUILD 47u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -511,6 +511,105 @@ private:
 
 OSDefineMetaClassAndStructors(IOAccelPhxNativeClient, IOUserClient)
 
+// ---- why the last boot ended -----------------------------------------------------------------------------
+// Sudden resets on these APUs leave no panic report and no log: the machine is just reset. Two records survive into
+// the next boot and say why. Read once here, before anything else touches them; debug.phx_last_reset holds the result.
+//  - FCH::PM::S5_RESET_STATUS (ACPI MMIO 0xFED80300 + 0xC0): one bit per cause (thermal trip, 4 s power button,
+//    CF9 reset, watchdog, data fabric sync flood, ...), the register Linux >= 6.16 prints as "Previous system reset
+//    reason". Write-one-to-clear; cleared after reading, as Linux does, so the next boot shows only the next reset.
+//  - Machine-check banks: an uncorrected error that ends in a sync flood stays in MCi_STATUS over the warm reset.
+//    xnu clears them only for CPU families 6 and 0xF (machine_check.c), so on a Zen (family 0x19) they are still there.
+//    Read on the boot CPU: the shared banks (data fabric, memory controllers, L3) and that core's own.
+static char gLastReset[768];
+SYSCTL_STRING(_debug, OID_AUTO, phx_last_reset, CTLFLAG_RD | CTLFLAG_LOCKED, gLastReset, sizeof(gLastReset),
+              "FCH S5_RESET_STATUS and valid machine-check banks found at boot");
+static int gLastResetFch = -1;
+static bool gLastResetUp = false;
+SYSCTL_INT(_debug, OID_AUTO, phx_last_reset_fch, CTLFLAG_RD | CTLFLAG_LOCKED, &gLastResetFch, 0,
+           "FCH S5_RESET_STATUS at boot (-1 unreadable)");
+
+static inline uint64_t phxRdmsr(uint32_t msr) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+static inline void phxCpuid(uint32_t leaf, uint32_t r[4]) {
+    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(0));
+}
+
+static void readLastReset() {
+    static bool done = false;
+    if (done)
+        return;
+    done = true;
+    size_t o = 0;
+#define put(...) do { if (o < sizeof(gLastReset)) \
+        o += static_cast<size_t>(snprintf(gLastReset + o, sizeof(gLastReset) - o, __VA_ARGS__)); } while (0)
+
+    uint32_t fch = 0xffffffffu;
+    if (IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(0xFED80000ull, 0x1000, kIODirectionInOut)) {
+        if (IOMemoryMap *mm = md->map(kIOMapInhibitCache)) {
+            volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(mm->getVirtualAddress() + 0x300 + 0xC0);
+            fch = *r;
+            if (fch != 0 && fch != 0xffffffffu)
+                *r = fch;                                   // write one to clear
+            mm->release();
+        }
+        md->release();
+    }
+    if (fch == 0xffffffffu) {
+        put("fch_s5=unreadable");
+    } else {
+        gLastResetFch = static_cast<int>(fch);
+        put("fch_s5=0x%08x", fch);
+        static const struct { uint8_t bit; const char *why; } kWhy[] = {
+            {0, "thermtrip"}, {1, "power-button-4s"}, {2, "shutdown-pin"}, {9, "cpu-thermal-limit"},
+            {16, "reset-pin"}, {17, "pci-reset"}, {18, "cf9=4"}, {19, "cf9=6"}, {20, "cf9=e"},
+            {21, "acpi-state-transition"}, {22, "kbrst"}, {23, "cpu-shutdown"}, {24, "failed-boot-timer"},
+            {25, "watchdog"}, {26, "asf-reset"}, {27, "df-sync-flood"}, {29, "fch-mp1-handshake"},
+            {30, "parity"}, {31, "sw-sync-flood"}};
+        for (const auto &w : kWhy)
+            if (fch & (1u << w.bit))
+                put(" %s", w.why);
+    }
+
+    uint32_t c[4];
+    phxCpuid(1, c);
+    if (!(c[3] & (1u << 14)) || !(c[3] & (1u << 7))) {   // CPUID.1:EDX MCA, MCE
+        put("; mca=absent");
+    } else {
+        const unsigned banks = static_cast<unsigned>(phxRdmsr(0x179) & 0xff);   // MCG_CAP
+        phxCpuid(0x80000000u, c);
+        bool smca = false;
+        if (c[0] >= 0x80000007u) {
+            phxCpuid(0x80000007u, c);
+            smca = c[1] & (1u << 3);                         // CPUID 8000_0007 EBX: ScalableMca
+        }
+        put("; mcg_status=0x%llx banks=%u", static_cast<unsigned long long>(phxRdmsr(0x17a)), banks);
+        unsigned valid = 0;
+        for (unsigned i = 0; i < banks && i < 32; i++) {
+            const uint64_t st = phxRdmsr(0x401 + 4 * i);     // MCi_STATUS (legacy alias of MCA_STATUS)
+            if (!(st >> 63))
+                continue;
+            valid++;
+            const uint64_t addr = (st >> 58) & 1 ? phxRdmsr(0x402 + 4 * i) : 0;
+            const uint64_t ipid = smca ? phxRdmsr(0xC0002005u + 0x10 * i) : 0;
+            const uint64_t synd = smca && ((st >> 53) & 1) ? phxRdmsr(0xC0002006u + 0x10 * i) : 0;
+            put("; bank%u status=0x%016llx%s%s addr=0x%llx ipid=0x%016llx synd=0x%llx", i,
+                static_cast<unsigned long long>(st), (st >> 61) & 1 ? " UC" : "", (st >> 57) & 1 ? " PCC" : "",
+                static_cast<unsigned long long>(addr), static_cast<unsigned long long>(ipid),
+                static_cast<unsigned long long>(synd));
+        }
+        if (!valid)
+            put("; no valid machine-check bank");
+    }
+    sysctl_register_oid(&sysctl__debug_phx_last_reset);
+    sysctl_register_oid(&sysctl__debug_phx_last_reset_fch);
+    gLastResetUp = true;
+    IOLog("PhxBringup: last reset: %s\n", gLastReset);
+#undef put
+}
+
 // ---- service ---------------------------------------------------------------------------------------------
 
 bool PhxBringup::start(IOService *provider) {
@@ -519,6 +618,7 @@ bool PhxBringup::start(IOService *provider) {
         return false;
     if (!IOService::start(provider))
         return false;
+    readLastReset();
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci)
         return false;
@@ -599,6 +699,11 @@ bool PhxBringup::start(IOService *provider) {
 }
 
 void PhxBringup::stop(IOService *provider) {
+    if (gLastResetUp) {
+        sysctl_unregister_oid(&sysctl__debug_phx_last_reset);
+        sysctl_unregister_oid(&sysctl__debug_phx_last_reset_fch);
+        gLastResetUp = false;
+    }
     if (hangCall) {
         hangStop = true;   // a tick running now does not arm the next one
         thread_call_cancel_wait(hangCall);
