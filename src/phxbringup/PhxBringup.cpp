@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 48u
+#define PHX_KEXT_BUILD 49u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -525,6 +525,136 @@ private:
 
 OSDefineMetaClassAndStructors(IOAccelPhxNativeClient, IOUserClient)
 
+// ---- flight recorder -------------------------------------------------------------------------------------------
+// Hard hangs and CPU-shutdown resets on these machines leave no panic report and no log: the disk is not written once
+// a core is stuck. The UMA carve-out is DRAM the kernel never touches, and DRAM keeps its contents over a warm reset,
+// so 1 MiB of it at carve-out offset kFltOff (nothing else lives there: the frame buffer, SMU table, TMR, GART table,
+// rings and firmware buffer all sit below 80 MiB) holds a record that survives the reset:
+//  - one slot per CPU: the register an MMIO access or the SMU message a transaction is on right now. A core that hangs
+//    inside an access leaves its slot set, with the register and the time it started.
+//  - a heartbeat from the 500 ms tick, and a ring of events (submissions, client open/close, VMID binds, hangs, wave
+//    kills, GPUVM faults, power state changes, queue adoptions, SMU messages).
+// It is written through an uncached mapping of the physical address (not BAR0), so it lands in DRAM at once and does
+// not depend on the GPU. At the next boot the old record is decoded into debug.phx_flight_prev before it is reset.
+static constexpr uint64_t kFltOff = 0x0F000000ull, kFltSize = 0x100000ull, kFltMagic = 0x31544c4636315852ull; // "RX16FLT1"
+static constexpr uint32_t kFltSlots = 64, kFltEvts = 4096;
+struct FltHdr { uint64_t magic; uint32_t version, bootSeq; uint64_t bootWallSec; uint64_t hbNs, hbCount, evIdx; };
+struct FltSlot { uint32_t what, state; uint64_t startNs, count, thread; };   // state: 0 idle, 1 rreg, 2 wreg, 3 smu
+struct FltEvt { uint64_t ns; uint16_t cpu, type; uint32_t a; uint64_t b, c; };
+static_assert(sizeof(FltSlot) == 32 && sizeof(FltEvt) == 32, "flight record layout");
+static volatile uint8_t *gFlt;
+static IOMemoryMap *gFltMap;
+static char gFltPrev[8192];
+SYSCTL_STRING(_debug, OID_AUTO, phx_flight_prev, CTLFLAG_RD | CTLFLAG_LOCKED, gFltPrev, sizeof(gFltPrev),
+              "the flight record of the previous boot: heartbeat, MMIO/SMU accesses in progress, last events");
+static bool gFltSysctlUp = false;
+extern "C" int cpu_number(void);
+static inline volatile FltHdr *fltHdr() { return reinterpret_cast<volatile FltHdr *>(gFlt); }
+static inline volatile FltSlot *fltSlot(unsigned i) { return reinterpret_cast<volatile FltSlot *>(gFlt + 0x100) + i; }
+static inline volatile FltEvt *fltEvtAt(uint64_t i) { return reinterpret_cast<volatile FltEvt *>(gFlt + 0x900) + (i % kFltEvts); }
+static inline uint64_t fltNs() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
+static inline unsigned fltBegin(uint32_t what, uint32_t state) {
+    if (!gFlt)
+        return kFltSlots;
+    const unsigned c = static_cast<unsigned>(cpu_number()) % kFltSlots;
+    volatile FltSlot *s = fltSlot(c);
+    s->what = what;
+    s->startNs = fltNs();
+    s->thread = reinterpret_cast<uint64_t>(current_thread());
+    s->state = state;
+    return c;
+}
+static inline void fltEnd(unsigned c) {
+    if (c >= kFltSlots || !gFlt)
+        return;
+    volatile FltSlot *s = fltSlot(c);
+    s->state = 0;
+    s->count = s->count + 1;
+}
+enum { kFltEvClientOpen = 1, kFltEvClientClose, kFltEvSubmit, kFltEvKill, kFltEvVmFault, kFltEvPower, kFltEvAdopt,
+       kFltEvSmu, kFltEvBind, kFltEvHang };
+static void fltEvent(uint16_t type, uint32_t a, uint64_t b, uint64_t c) {
+    if (!gFlt)
+        return;
+    volatile FltHdr *h = fltHdr();
+    const uint64_t i = static_cast<uint64_t>(OSIncrementAtomic64(reinterpret_cast<volatile SInt64 *>(&h->evIdx)));
+    volatile FltEvt *e = fltEvtAt(i);
+    e->ns = fltNs();
+    e->cpu = static_cast<uint16_t>(cpu_number());
+    e->type = type;
+    e->a = a;
+    e->b = b;
+    e->c = c;
+}
+static void fltHeartbeat() {
+    if (!gFlt)
+        return;
+    volatile FltHdr *h = fltHdr();
+    h->hbNs = fltNs();
+    h->hbCount = h->hbCount + 1;
+}
+
+// Decode the previous boot's record (if any) into gFltPrev, then start a fresh one.
+static void fltInit(uint64_t carvePhys) {
+    if (gFlt || !carvePhys)
+        return;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(carvePhys + kFltOff, kFltSize, kIODirectionInOut);
+    IOMemoryMap *mm = md ? md->map(kIOMapInhibitCache) : nullptr;
+    if (md)
+        md->release();
+    if (!mm)
+        return;
+    volatile uint8_t *p = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
+    const volatile FltHdr *oh = reinterpret_cast<const volatile FltHdr *>(p);
+    size_t o = 0;
+#define FPUT(...) do { if (o < sizeof(gFltPrev)) \
+        o += static_cast<size_t>(snprintf(gFltPrev + o, sizeof(gFltPrev) - o, __VA_ARGS__)); } while (0)
+    uint32_t prevSeq = 0;
+    if (oh->magic == kFltMagic && oh->version == 1) {
+        prevSeq = oh->bootSeq;
+        const uint64_t hb = oh->hbNs, n = oh->evIdx;
+        FPUT("boot #%u (wall %llu): last heartbeat at +%llu.%03llus (%llu beats), %llu events\n", oh->bootSeq,
+             static_cast<unsigned long long>(oh->bootWallSec), static_cast<unsigned long long>(hb / 1000000000ull),
+             static_cast<unsigned long long>(hb / 1000000ull % 1000), static_cast<unsigned long long>(oh->hbCount),
+             static_cast<unsigned long long>(n));
+        static const char *const kState[] = {"idle", "rreg", "wreg", "smu"};
+        for (unsigned c = 0; c < kFltSlots; c++) {
+            const volatile FltSlot *s = reinterpret_cast<const volatile FltSlot *>(p + 0x100) + c;
+            if (s->state && s->state <= 3)
+                FPUT("IN PROGRESS cpu %u: %s 0x%x since +%llu.%03llus (thread 0x%llx, %llu done before)\n", c,
+                     kState[s->state], s->what, static_cast<unsigned long long>(s->startNs / 1000000000ull),
+                     static_cast<unsigned long long>(s->startNs / 1000000ull % 1000),
+                     static_cast<unsigned long long>(s->thread), static_cast<unsigned long long>(s->count));
+        }
+        static const char *const kType[] = {"?", "open", "close", "submit", "kill", "vmfault", "power", "adopt", "smu",
+                                            "bind", "hang"};
+        const uint64_t first = n > 40 ? n - 40 : 0;
+        for (uint64_t i = first; i < n; i++) {
+            const volatile FltEvt *e = reinterpret_cast<const volatile FltEvt *>(p + 0x900) + (i % kFltEvts);
+            FPUT("+%llu.%03llus cpu%u %s a=0x%x b=0x%llx c=0x%llx\n", static_cast<unsigned long long>(e->ns / 1000000000ull),
+                 static_cast<unsigned long long>(e->ns / 1000000ull % 1000), e->cpu,
+                 e->type <= kFltEvHang ? kType[e->type] : "?", e->a, static_cast<unsigned long long>(e->b),
+                 static_cast<unsigned long long>(e->c));
+        }
+    } else {
+        FPUT("no flight record from the previous boot (magic 0x%llx)\n", static_cast<unsigned long long>(oh->magic));
+    }
+#undef FPUT
+    for (size_t i = 0; i < 0x900 + sizeof(FltEvt) * kFltEvts; i += 8)
+        *reinterpret_cast<volatile uint64_t *>(p + i) = 0;
+    volatile FltHdr *h = reinterpret_cast<volatile FltHdr *>(p);
+    clock_sec_t secs; clock_usec_t usecs;
+    clock_get_calendar_microtime(&secs, &usecs);
+    h->version = 1;
+    h->bootSeq = prevSeq + 1;
+    h->bootWallSec = secs;
+    h->magic = kFltMagic;
+    gFltMap = mm;
+    gFlt = p;
+    if (!gFltSysctlUp) { sysctl_register_oid(&sysctl__debug_phx_flight_prev); gFltSysctlUp = true; }
+    IOLog("PhxBringup: flight record at carve-out +0x%llx; previous: %.200s\n", static_cast<unsigned long long>(kFltOff), gFltPrev);
+}
+
 // ---- GPUVM faults --------------------------------------------------------------------------------------------
 // GCVM_L2_PROTECTION_FAULT_CNTL was left at 0x2 by the bring-up (a debug setting: no default-page redirect), so the
 // first bad access of any client stopped the GPU for good: the queue hung, the wave kill could not move it, WindowServer
@@ -550,6 +680,7 @@ static IOAccelPhxNativeClient *gClients[64];
 static void phxClientRegister(IOAccelPhxNativeClient *c, bool add) {
     if (!gClientsLock)
         return;
+    fltEvent(add ? kFltEvClientOpen : kFltEvClientClose, 0, reinterpret_cast<uint64_t>(c), 0);
     IOLockLock(gClientsLock);
     for (auto &slot : gClients) {
         if (add && !slot) { slot = c; break; }
@@ -648,6 +779,7 @@ void PhxBringup::vmFaultCheck() {
              (st >> 18) & 1 ? "write" : "read", (st >> 8) & 1 ? " mapping-error" : "",
              (st >> 4) & 0xf ? " permission" : "", (st >> 1) & 7 ? " walker-error" : "", static_cast<unsigned long long>(va),
              who);
+    fltEvent(kFltEvVmFault, st, va, ctx);
     const int k = OSIncrementAtomic(&gVmFaults) + 1;
     if (k <= 20 || k % 100 == 0)
         IOLog("PhxBringup: GPUVM fault #%d: %s\n", k, gVmLastFault);
@@ -817,6 +949,7 @@ bool PhxBringup::start(IOService *provider) {
     debug = PE_parse_boot_argn("phxdebug", &dbg, sizeof(dbg)) && dbg == 1;
     if (mmio) {
         readFbLayout();
+        fltInit(fbPhys);
         // HDP flush window: the NBIO remap register holds the BAR5 byte offset where writing 0 flushes the
         // host data path. Accept it only if it is a plausible dword offset inside our MMIO aperture.
         uint32_t remap = rreg(PHX_NBIO_REMAP_HDP_MEM_FLUSH_CNTL);
@@ -942,6 +1075,7 @@ void PhxBringup::stop(IOService *provider) {
 }
 
 IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice) {
+    fltEvent(kFltEvPower, static_cast<uint32_t>(ordinal), 0, 0);
     if (ordinal == 0) {
         // The GPU loses power in a system sleep (S4 here: no S3 on Phoenix laptops) and comes back in its power-on
         // state; the bring-up then runs again from user space and adopts the queues once more. Until that has happened
@@ -974,11 +1108,16 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
 }
 
 uint32_t PhxBringup::rreg(uint32_t reg) const {
-    return reinterpret_cast<volatile uint32_t *>(mmio->getVirtualAddress())[reg];
+    const unsigned f = fltBegin(reg, 1);
+    const uint32_t v = reinterpret_cast<volatile uint32_t *>(mmio->getVirtualAddress())[reg];
+    fltEnd(f);
+    return v;
 }
 
 void PhxBringup::wreg(uint32_t reg, uint32_t value) const {
+    const unsigned f = fltBegin(reg, 2);
     reinterpret_cast<volatile uint32_t *>(mmio->getVirtualAddress())[reg] = value;
+    fltEnd(f);
 }
 
 // FB location (MC, 16 MiB units, FB_BASE bits 23:0) and the system physical address of the carve-out (FB_OFFSET << 24).
@@ -1284,6 +1423,7 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
     // in[5] = fence offset | queue index (0 compute, 1 gfx): the fence is 8-byte aligned, so bit 0 is free
     const uint64_t ringOff = in[0], ringDw = in[1], wbOff = in[2], dbByte = in[3], wptr = in[4], fenceOff = in[5] & ~1ull;
     const uint32_t qi = static_cast<uint32_t>(in[5] & 1);
+    fltEvent(kFltEvAdopt, qi, ringOff, wptr);
     if (ringDw < 256 || ringDw > 65536 || (ringDw & (ringDw - 1)) || (ringOff & 0xFF) ||
         ringOff + ringDw * 4 > fbAperLen || (wbOff & 7) || wbOff + 32 > fbAperLen || (fenceOff & 7) ||
         fenceOff + 8 > fbAperLen || (dbByte & 7) || dbByte + 8 > doorbellMap->getLength())
@@ -1497,6 +1637,7 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     *reinterpret_cast<volatile uint64_t *>(doorbellMap->getVirtualAddress() + q.dbByte) = q.wptr;
     IOLockUnlock(gpuLock);
     *seqOut = seq;
+    fltEvent(kFltEvSubmit, handle, seq, gfx);
     return kIOReturnSuccess;
 }
 
@@ -1504,6 +1645,7 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
 // unfinished submission killed, the CP then finishes that submission as if it had ended and the queue moves on.
 void PhxBringup::hangTick(thread_call_param_t self, thread_call_param_t) {
     PhxBringup *me = static_cast<PhxBringup *>(self);
+    fltHeartbeat();
     me->vmFaultCheck();
     me->hangCheck();
     if (me->hangStop)
@@ -1543,6 +1685,7 @@ void PhxBringup::hangCheck() {
             q.killedSeq = q.fseq[oldest];
             q.killedAll = false;
             q.lastProgress = now;
+            fltEvent(kFltEvHang, q.fvmid[oldest], q.fseq[oldest], q.gfx);
             IOLog("PhxBringup: %s queue stuck %d ms at seq %llu: killed the waves of VMID %u\n", q.gfx ? "gfx" : "compute",
                   limitMs, static_cast<unsigned long long>(q.fseq[oldest]), q.fvmid[oldest]);
         } else if (!q.killedAll && now - q.lastProgress >= limit / 2) {
@@ -1557,6 +1700,7 @@ void PhxBringup::hangCheck() {
 // gfx_v11_0_ring_soft_recovery: SQ_CMD kill (CMD 3) broadcast (MODE 1), limited to one VMID unless `all`, inside RLC
 // safe mode
 void PhxBringup::killWaves(uint32_t vmid, bool all) {
+    fltEvent(kFltEvKill, vmid, all, 0);
     GfxGuard awake(this);
     rlcSafeMode(true);
     wreg(kRegSqCmd, 0x13u | (all ? 0u : (0x80u | (vmid & 0xfu) << 28)));
@@ -1875,10 +2019,13 @@ IOReturn PhxBringup::smuMessage(uint32_t msg, uint32_t arg, uint32_t *resp, uint
     wreg(PHX_SMU_RESP_REG, 0);
     wreg(PHX_SMU_ARG_REG, arg);
     wreg(PHX_SMU_MSG_REG, msg);
+    const unsigned f = fltBegin(msg, 3);
     uint32_t r = smuPoll();
+    fltEnd(f);
     *resp = r;
     *argAfter = rreg(PHX_SMU_ARG_REG);
     IOLockUnlock(smuLock);
+    fltEvent(kFltEvSmu, msg, arg, r);
     return r ? kIOReturnSuccess : kIOReturnTimeout;
 }
 
