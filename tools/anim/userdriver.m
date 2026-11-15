@@ -112,7 +112,12 @@ int main(int argc, char **argv) {
         const CGPoint clock = CGPointMake(s.origin.x + s.size.width - 40, s.origin.y + 10);
         const CGPoint control = CGPointMake(s.origin.x + s.size.width - 150, s.origin.y + 10);
         const double start = [NSDate timeIntervalSinceReferenceDate];
+        // every step starts from Safari, so an Escape never lands in the terminal that launched this
+        NSRunningApplication *home = nil;
+        for (NSRunningApplication *r in NSWorkspace.sharedWorkspace.runningApplications)
+            if ([r.bundleIdentifier isEqualToString:@"com.apple.Safari"]) home = r;
         for (unsigned step = 0; [NSDate timeIntervalSinceReferenceDate] - start < seconds; step++) {
+            if (home) { [home activateWithOptions:0]; usleep(400000); }
             switch (step % 9) {
             case 0: say("mission control (ctrl-up)"); key(kUp, kCGEventFlagMaskControl); sleep(3); key(kEsc, 0); break;
             case 1: say("app windows (ctrl-down)"); key(kDown, kCGEventFlagMaskControl); sleep(3); key(kEsc, 0); break;
