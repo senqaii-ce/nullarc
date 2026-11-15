@@ -12,6 +12,8 @@
 //                                     256 * (i + 1), the expected value in the header), then HOLD: the process waits
 //                                     15 s before draining, so a supervisor can kill it with the work still queued.
 //                                     host = the process's own pages (direct host import), allocated = a Metal buffer
+// Exit: 0 every job complete with the expected value; 10 any job failed or (burst/mark) partial; 11 the `long` job
+// came back cut short, as the hang watchdog's kill leaves it (reported as completed without error, B-46).
 // Every workload is finite: if recovery does nothing, `long` still ends by itself
 // (~17.7 ns per iteration on the 780M), so a failed kill cannot wedge the GPU forever.
 #import <Foundation/Foundation.h>
@@ -133,6 +135,10 @@ int main(int argc, char **argv) {
                        iterations, t, cb.error ? cb.error.description.UTF8String : "none");
         }
         printf("RESULT mode=%s ok=%u partial=%u failed=%u last_done=%.6f\n", argv[1], ok, partial, failed, lastDone);
-        return failed ? 10 : 0;
+        // A partial result is never success: burst/mark exit 10. Only `long`, the deliberate recovery experiment,
+        // reports a cut-short job distinctly (11, B-46) so its supervisor can require it.
+        if (failed) return 10;
+        if (partial) return isLong ? 11 : 10;
+        return 0;
     }
 }
