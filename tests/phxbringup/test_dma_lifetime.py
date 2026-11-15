@@ -148,6 +148,7 @@ public:
  bool dmaSafe() const {return __atomic_load_n(&gDmaUnsafe,__ATOMIC_ACQUIRE)==0;}
  bool gpuReady() const {return ready;}
  int published=-1;   // what debug.phx_gpu_state last saw (queue bits as one: both queues follow `ready` here)
+ struct GpuQueue {bool ready=false,stale=false;} gq[2];   // only the sleep freeze's stale marks
  void publishGpuStateLocked() {published=(ready?3:0)|(isSleeping?4:0)|(suspended?8:0);}
  uint64_t gpuRetired() const {++fenceReads;return suspended?retiredAtSleep:done;}
  VM_CTX_METHOD

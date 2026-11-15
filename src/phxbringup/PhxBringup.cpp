@@ -418,7 +418,10 @@ public:
     IOReturn adoptQueue(const uint64_t in[6]);
     IOReturn claimAccel();
     bool gpuReady() const { return gq[0].ready || gq[1].ready; }
-    void publishGpuStateLocked() const { publishGpuState(gq[0].ready, gq[1].ready, isSleeping, suspended); }
+    // a queue counts as adopted only if it was adopted again after the last sleep freeze
+    void publishGpuStateLocked() const {
+        publishGpuState(gq[0].ready && !gq[0].stale, gq[1].ready && !gq[1].stale, isSleeping, suspended);
+    }
     // one GPUVM context (VMID 8..15) per client process: RADV instances allocate VAs independently
     uint32_t vmidAlloc();
     bool vmidFree(uint32_t vmid, uint64_t lastSeq);
@@ -497,6 +500,9 @@ private:
         volatile uint32_t head, tail;
         uint64_t lastDone, lastProgress;        // the hang watchdog's view: fence seen last, and when it last moved
         uint64_t killedSeq; bool killedAll;
+        // Adopted before the last sleep froze the queues and not adopted again since: its ring, fence and wptr
+        // belong to the GPU as it was before the power cycle. Submissions stay held until no queue is stale.
+        bool stale;
     };
     GpuQueue gq[2]{};
     uint64_t gSeq{0};
@@ -1681,6 +1687,9 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
             IOLockLock(gpuLock);
             retiredAtSleep = gpuRetired();
             suspended = true;
+            // every adopted queue must be adopted again before submissions are released (adoptQueue)
+            for (GpuQueue &q : gq)
+                q.stale = q.ready;
             OSIncrementAtomic(&gGpuFreezes);
             publishGpuStateLocked();
             IOLockUnlock(gpuLock);
@@ -2232,7 +2241,9 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
     fence[1] = static_cast<uint32_t>(gSeq >> 32);
     hdpFlush();
     q.ready = true;
-    if (qi == 1 && suspended) {   // the gfx queue is adopted last: the GPU is whole again
+    // Released only once every queue frozen by the sleep has been adopted again: the gfx queue used to release
+    // them alone, leaving the compute queue's pre-sleep ring and fence in use when its adoption was missing.
+    if (suspended && !gq[0].stale && !gq[1].stale) {   // the GPU is whole again
         suspended = false;
         OSIncrementAtomic(&gGpuResumes);
         IOLockWakeup(gpuLock, &resumeEvent, false);
