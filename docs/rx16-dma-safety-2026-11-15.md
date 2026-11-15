@@ -686,3 +686,49 @@ cannot eliminate the BAR hypothesis.
 
 Latest review and wake-helper backup/deployment evidence:
 `/Users/batuhankaraca/rx16-build/out/review-resolution-20261115-0350`.
+
+## Failed-wake recovery review, 2026-11-15
+
+Claude's next visible answer at **08:57:28 UTC** confirms the B-42 failure propagation chain
+and the seven shell scenarios. Its new finding is correct: `phxwaked` ignored `system()`'s
+result, so the wake helper's safe refusal had no automatic recovery path. The current `full.sh`
+does not schedule a fallback shutdown; cancelling `shutdown` processes was obsolete and could
+also interfere with an unrelated scheduled shutdown. A stuck display is a plausible consequence,
+not an observed RX16 S4 result; it does not prove that SSH or a normal remote reboot is impossible.
+
+The B-43 implementation is prepared:
+
+- `phxwaked` checks the actual wait status (nonzero exit, signal, or launch/wait failure), logs
+  it, and invokes a dedicated recovery helper once. Subsequent wake notifications do not retry
+  the GPU setup in that daemon lifetime, including when the recovery helper itself fails.
+- `phxwake-recover.sh` persists startup OFF, removes the one-boot desktop and M2 requests,
+  atomically restricts the Metal allow list, clears and commits display arming, flushes records,
+  then requests `shutdown -r now`. It performs no GPU/register access and never opens the gates.
+  If preparing the fallback or flushing it fails, no reboot is requested. A failed restart command
+  is reported; there is no retry loop or forced power cut.
+- The obsolete `killall shutdown` is removed. The installed RX16 clock-policy difference is
+  preserved in the staged wake script.
+
+**Validation:** 16 new cases pass: the actual C power callback compiled with fake command
+execution covers success, exit failure, signal, launch/wait failure, and failed recovery;
+11 isolated shell cases cover next-boot state, ordering, already-absent arming, and preparation/
+restart failures. The existing seven wake-helper scenarios also pass. The real daemon builds
+with `-Wall -Wextra -Werror`. All power and NVRAM actions in these tests are mocked.
+
+**Deployment status:** installation was attempted but `sudo -n` reported that a password is
+required before executing the installer. No installed files changed in that attempt. The
+three staged files and original daemon/wake-script backups are under
+`/Users/batuhankaraca/rx16-build/out/claude-wake-recovery-20261115-100422`.
+After installation, reload only `local.phxwake`; no live wake test or reboot is part of deployment.
+
+This is a bounded fallback for a helper that returns failure. A helper stuck in GPU MMIO, a
+blocked filesystem sync, or a kernel unable to complete normal shutdown can still prevent
+recovery. Real S4/restart behavior remains untested, and B-40/B-41 remain open.
+
+Claude's scratch-register proposal is a candidate experiment, not a release condition already
+satisfied. Before using it to reclaim memory, establish the register's reset/retention behavior,
+exclude firmware/software overwrites and invalid reads, identify which DMA engines the observed
+reset covers, and correlate it with a trustworthy hibernation/reset epoch. A changed token plus
+a generic wake notification is not sufficient. No scratch-register or kernel changes were made.
+
+The next hardware stage remains a normal boot into b58 followed by headless validation.

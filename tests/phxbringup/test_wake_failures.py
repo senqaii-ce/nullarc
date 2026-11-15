@@ -73,7 +73,8 @@ exit "${BRINGUP_STATUS:-0}"
         code, calls, log = self.run_script(BRINGUP_OUTPUT='initialization complete')
         self.assertEqual(code, 0)
         self.assertIn('unfiltered diagnostic', log)
-        self.assertLess(calls.index('full kiqsched'), calls.index('killall shutdown'))
+        self.assertLess(calls.index('full kiqsched'), calls.index('debug.phxfb_wake=1'))
+        self.assertNotIn('killall ', calls)
         self.assertLess(calls.index('debug.phxfb_wake=1'), calls.index('debug.nvaccelfb=9'))
         self.assertIn('done in ', log)
 

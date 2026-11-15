@@ -13,6 +13,7 @@
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,8 @@
 
 static io_connect_t gRoot;
 static const char *gScript = "/usr/local/libexec/phxwake.sh";
+static const char *gRecoveryScript = "/usr/local/libexec/phxwake-recover.sh";
+static int gRecoveryRequested;
 static const char *gResumeConf = "/usr/local/etc/phxwake-resume";
 #define LOADER_GUID "4A67B082-0A4C-41CF-B6C7-440B29BB8C4F"
 #define ONESHOT     LOADER_GUID ":LoaderEntryOneShot"
@@ -106,6 +109,31 @@ static void resumeClear(const char *why) {
     stamp(m);
 }
 
+static void runWake(void) {
+    if (gRecoveryRequested) {
+        stamp("previous wake failed: recovery already requested; refusing another GPU bring-up");
+        return;
+    }
+    int status = system(gScript);
+    if (status == 0) return;
+    gRecoveryRequested = 1;
+    char m[192];
+    if (status == -1)
+        snprintf(m, sizeof m, "could not run/wait for wake helper; requesting startup-disabled recovery");
+    else if (WIFEXITED(status))
+        snprintf(m, sizeof m, "wake helper exited %d; requesting startup-disabled recovery", WEXITSTATUS(status));
+    else if (WIFSIGNALED(status))
+        snprintf(m, sizeof m, "wake helper killed by signal %d; requesting startup-disabled recovery", WTERMSIG(status));
+    else
+        snprintf(m, sizeof m, "wake helper failed (wait status %d); requesting startup-disabled recovery", status);
+    stamp(m);
+    status = system(gRecoveryScript);
+    if (status != 0) {
+        snprintf(m, sizeof m, "wake recovery failed (wait status %d); manual recovery required; no automatic retry", status);
+        stamp(m);
+    }
+}
+
 static void power(void *ref, io_service_t svc, natural_t type, void *arg) {
     (void)ref; (void)svc;
     switch (type) {
@@ -122,7 +150,7 @@ static void power(void *ref, io_service_t svc, natural_t type, void *arg) {
     case kIOMessageSystemHasPoweredOn:
         stamp("system has powered on");
         resumeClear("woke");
-        system(gScript);
+        runWake();
         break;
     default: break;
     }

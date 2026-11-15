@@ -20,7 +20,6 @@ if [ "$wake_bringup_status" -ne 0 ]; then
     echo "GPU bring-up failed (status $wake_bringup_status): leaving wake gates closed"
     exit "$wake_bringup_status"
 fi
-killall shutdown 2>/dev/null          # cancel any scheduled fallback only after successful bring-up
 sysctl -w debug.phxbos_flush=0 >/dev/null 2>&1
 if ! sysctl -w debug.phxfb_wake=1 >/dev/null; then
     echo "framebuffer wake gate failed: accelerator remains disabled"
