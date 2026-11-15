@@ -1225,3 +1225,18 @@ All 14 regression programs pass (helper 26 cases, the installed b60 helper fails
 lifetime 62; contention 16). Re-staged at `/Users/batuhankaraca/rx16-build/out/claude-b61-20261115-133402` (b61 UUID `B2B8BA5A-D7C2-35CE-B450-44310124D2FC`, commit `72dff6d`); `install.py`
 check passed on the real ESP (state kext-ok, 0 of 5 files new). The earlier staging directory is marked
 superseded. Not installed.
+
+### Codex's second review (12:45 UTC) and the fixes
+
+1. The bring-up's exit status was passed through; a bring-up ending in 75 read as "recovery deferred" even
+   with the panel on the GPU. `93a5ca5`: bring-up failures exit 20 (original status logged), and `phxwaked`
+   believes a 75 only after itself finding no registered PhxAMDFB; otherwise it is a failure (restart).
+2. The installer's automatic rollback did not cover the final signature/plist/config checks and the
+   service restarts. They are now part of `apply()`: a failure there rolls everything back and restarts the
+   services on the old files. `test_install.py` injects failures at all 11 steps, including both of those.
+3. Off the panel, lost DMA safety returned 0; it is now "deferred" (75), not success.
+
+28 helper scenarios, 20 daemon scenarios, 6 installer tests; all 14 regression programs pass. The kernel
+is unchanged since the staged build (b61 UUID `B2B8BA5A-D7C2-35CE-B450-44310124D2FC`); helper, daemon and
+plan were re-staged (commit `93a5ca5`), and the installer check passed again on the real ESP. Not installed.
+B-46 (killed work reported as completed) remains open: the probe now detects it, the driver still causes it.
