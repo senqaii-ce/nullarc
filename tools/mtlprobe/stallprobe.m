@@ -11,7 +11,8 @@
 //                                     like burst, in a buffer carrying the debug.phx_reclaim_probe marker (slot i at
 //                                     256 * (i + 1), the expected value in the header), then HOLD: the process waits
 //                                     15 s before draining, so a supervisor can kill it with the work still queued.
-//                                     host = the process's own pages (direct host import), allocated = a Metal buffer
+//                                     host = the process's own pages (direct host import), allocated = a 5 MiB Metal
+//                                     buffer (above the plugin's pooling limit, so a BO of its own)
 // Exit: 0 every job complete with the expected value; 10 any job failed or (burst/mark) partial; 11 the `long` job
 // came back cut short, as the hang watchdog's kill leaves it (reported as completed without error, B-46).
 // Every workload is finite: if recovery does nothing, `long` still ends by itself
@@ -58,7 +59,9 @@ int main(int argc, char **argv) {
         (uint32_t)parseBounded(iterArg, isLong ? 900000000ul : isMark ? 50000000ul : 2000000ul);
     const unsigned jobs = isLong ? 1 : (unsigned)parseBounded(isMark ? argv[4] : argv[3], isMark ? 16 : 64);
     if (!iterations || !jobs) return 64;
-    const size_t bytes = 65536;
+    // mark+allocated: above the plugin's 4 MiB pool limit (NVMTL_POOL_MAX), so the buffer is a BO of its own and
+    // the marker sits at the BO's first byte, where debug.phx_reclaim_probe looks for it
+    const size_t bytes = isMark && !hostBacked ? (5u << 20) : 65536;
     @autoreleasepool {
         id<MTLDevice> dev = nil;
         for (id<MTLDevice> candidate in MTLCopyAllDevices())

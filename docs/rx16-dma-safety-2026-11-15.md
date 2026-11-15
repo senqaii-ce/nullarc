@@ -1248,3 +1248,27 @@ daily use (B-46 open, sleep/wake unproven). With the user's explicit approval, `
 installed b61 on the internal ESP (b60 kept as `EFI/OCT-SLEEP/Kexts/PB60SAVE`), replaced the five userland
 files and restarted `local.phxwake` and the recorder; all five hashes verified, ESP unmounted. Startup stays
 OFF and no display arming exists. The next boot loads b61.
+
+## b61 on hardware: headless validation (Claude), 2026-11-15 14:13–14:17 CET
+
+Boot `D839260A-E457-4558-8F8A-881FB31D751E`, loaded PhxBringup b61 UUID `B2B8BA5A-D7C2-35CE-B450-44310124D2FC`.
+Post-boot check passed (build 61, flight record ready, all safety and reclamation counters 0, C6 off,
+watchdog and kernel-text guard on). `debug.phx_gpu_state` read 64 before the bring-up and 67 (both queues
+adopted, nothing held) after Codex's one-shot headless helper (bring-up complete 14:15:26, startup OFF kept).
+`~/rx16-build/out/claude-b61-quick/run_quick.py`:
+
+- normal: 16/16 short jobs correct.
+- pressure: 5 prepared clients committed 80 jobs while a long dispatch stalled the gfx queue. Wave kill 3.13 s
+  after the long commit; **phx_submit_waits +18** (submissions really waited inside `gpuSubmit`, with
+  `gpuLock` released), phx_submit_busy 0; all 80 jobs correct; the long job came back cut short (exit 11, B-46).
+- reclaim: a marked client killed with 16 jobs queued, once with a 5 MiB Metal buffer and once with a direct
+  host import. Each was held after death, then the reclaim probe read **16/16 slots == 20000000** just before
+  release, and the context was reclaimed after retirement and TLB ACK (kernel log). The first attempt used a
+  64 KiB Metal buffer, which the plugin suballocates from a 4 MiB pool (`NVMTL_POOL_MAX`), so the marker was
+  not at the BO start and the probe correctly read nothing; `stallprobe mark allocated` now uses 5 MiB.
+- final: 16/16 correct.
+
+End state: DMA unsafe / TLB timeouts / VM faults / kernel-text hits / held memory 0; quarantine total =
+reclaimed = 3; TLB ACK max 24 us; WindowServer PID 203 unchanged; no new Kernel/WindowServer report.
+Evidence: `~/rx16-build/out/b61-headless-*`, `~/rx16-build/out/claude-b61-quick/run-20261115-141531`
+(stopped at the pooled-buffer reclaim) and `run-20261115-141608` (reclaim + final, ALL PASS).
