@@ -28,7 +28,8 @@ phx_hang_kills phx_mem_ref_alloc phx_mem_ref_cap phx_cc6 phx_wdt_enable
 phx_wdt_state phx_ktext_on phx_ktext_hits phx_vm_faults phx_dma_unsafe
 phx_tlb_timeouts phx_tlb_slow_acks phx_tlb_max_us phx_mem_quarantined
 phx_mem_quarantine_total phx_mem_reclaimed nmxaccel_headless nvaccelfb nvaccel_iop
-phxbos_flush'''.split()
+phxbos_flush phx_gpu_state phx_gpu_freezes phx_gpu_resumes phx_submit_waits phx_submit_busy
+phx_reclaim_probe_hits'''.split()
 STRINGS = ['phx_ktext_last', 'phx_vm_last_fault', 'phx_wdt_info']
 libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
 libc.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p,

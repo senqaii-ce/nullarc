@@ -13,7 +13,7 @@ case "$name" in
    if [[ "$*" == *PhxAMDFB* ]]; then [[ "${NO_PANEL:-0}" != 1 ]] && echo PhxAMDFB
    elif [[ "$*" == *IOFramebuffer* ]]; then echo '<class IOFramebuffer>'
    elif [[ "$*" == *NMXAccel* ]]; then echo NMXAccel
-   else echo '\"phx-build\" = '${BUILD:-60}; fi; exit 0 ;;
+   else echo '\"phx-build\" = '${BUILD:-61}; fi; exit 0 ;;
  sysctl)
    [[ "$*" == *"${FAIL_SETTING:-NOT_A_SETTING}"* ]] && exit 1
    case "$*" in
