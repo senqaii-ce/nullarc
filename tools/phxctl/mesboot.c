@@ -1,6 +1,7 @@
 // mesboot: Phoenix (GC 11.0.1) GART + MES bring-up experiments, driven through PhxBringup debug selectors.
 // build: clang -O2 -o mesboot mesboot.c -framework IOKit -framework CoreFoundation ; run as root (phxdebug=1)
 #include <IOKit/IOKitLib.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,12 +22,42 @@
 #define SEL_DBG_ADOPTQ 112
 
 static io_connect_t conn;
+static uint64_t vram_mc, fb_pa, fb_size;
+
+static bool valid_layout(uint64_t mc, uint64_t pa, uint64_t size)
+{
+   return mc && pa && size >= 0x10000000ull && !((mc | pa | size) & 0xffffffull) &&
+      size <= (1ull << 40) && mc <= (1ull << 48) - size && pa <= (1ull << 44) - size;
+}
+
+static void checked(kern_return_t kr, const char *op)
+{
+   if (kr) { fprintf(stderr, "%s failed: 0x%x; stopping bring-up\n", op, kr); exit(1); }
+}
+
+static bool layout_number(io_service_t svc, CFStringRef key, uint64_t *out)
+{
+   CFTypeRef v = IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
+   bool ok = v && CFGetTypeID(v) == CFNumberGetTypeID() &&
+      CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, out);
+   if (v) CFRelease(v);
+   return ok;
+}
 
 static int open_kext(void)
 {
    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PhxBringup"));
    if (!svc) { fprintf(stderr, "no PhxBringup\n"); return -1; }
+   bool layout_ok = layout_number(svc, CFSTR("phx-fb-mc-base"), &vram_mc) &&
+      layout_number(svc, CFSTR("phx-fb-phys"), &fb_pa) &&
+      layout_number(svc, CFSTR("phx-fb-size"), &fb_size);
+   if (!layout_ok || !valid_layout(vram_mc, fb_pa, fb_size)) {
+      fprintf(stderr, "missing or invalid PhxBringup VRAM layout; refusing GPU setup\n");
+      IOObjectRelease(svc);
+      return -1;
+   }
    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), UC_TYPE, &conn);
+   IOObjectRelease(svc);
    uint64_t hin[2] = {1, 0}, hout[4]; uint32_t hn = 4;
    if (kr == 0) kr = IOConnectCallScalarMethod(conn, SEL_HELLO, hin, 2, hout, &hn);
    if (kr) { fprintf(stderr, "open: 0x%x\n", kr); return -1; }
@@ -35,7 +66,8 @@ static int open_kext(void)
 static uint32_t rd(uint32_t reg)
 {
    uint64_t in[3] = {reg, 1, 0xFFFFFFFFull}; uint32_t v = 0; size_t sz = 4;
-   IOConnectCallMethod(conn, SEL_READREGS, in, 3, NULL, 0, NULL, NULL, &v, &sz);
+   checked(IOConnectCallMethod(conn, SEL_READREGS, in, 3, NULL, 0, NULL, NULL, &v, &sz), "read register");
+   if (sz != sizeof(v)) { fprintf(stderr, "short register read\n"); exit(1); }
    return v;
 }
 // GRBM/CP busy state at each bring-up step, appended to /var/log/mesboot-grbm.log (MESBOOT_GRBMLOG overrides the path):
@@ -52,13 +84,15 @@ static void gnote(const char *what)
 static uint32_t wr(uint32_t reg, uint32_t val)
 {
    uint64_t in[2] = {reg, val}, out[1] = {0}; uint32_t n = 1;
-   IOConnectCallScalarMethod(conn, SEL_DBG_WRITE_REG, in, 2, out, &n);
+   checked(IOConnectCallScalarMethod(conn, SEL_DBG_WRITE_REG, in, 2, out, &n), "write register");
    return (uint32_t)out[0];
 }
 static kern_return_t db(uint64_t byteOff, uint64_t v)
 {
    uint64_t in[3] = {byteOff, v & 0xffffffffu, v >> 32};
-   return IOConnectCallScalarMethod(conn, SEL_DBG_DOORBELL, in, 3, NULL, NULL);
+   kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_DOORBELL, in, 3, NULL, NULL);
+   checked(kr, "doorbell");
+   return kr;
 }
 static kern_return_t sm(uint64_t op, uint64_t a, uint64_t b, uint64_t *o0, uint64_t *o1)
 {
@@ -71,21 +105,23 @@ static kern_return_t sm(uint64_t op, uint64_t a, uint64_t b, uint64_t *o0, uint6
 static void vw(uint64_t off, uint32_t v)
 {
    uint64_t in[2] = {off, v};
-   IOConnectCallScalarMethod(conn, SEL_DBG_VRAM_WRITE, in, 2, NULL, NULL);
+   checked(IOConnectCallScalarMethod(conn, SEL_DBG_VRAM_WRITE, in, 2, NULL, NULL), "write VRAM");
 }
 static uint32_t vr(uint64_t off)
 {
    uint64_t in[2] = {off, 4}; uint32_t buf[4] = {0}; size_t sz = sizeof(buf);
-   IOConnectCallMethod(conn, SEL_DBG_VRAM_READ, in, 2, NULL, 0, NULL, NULL, buf, &sz);
+   checked(IOConnectCallMethod(conn, SEL_DBG_VRAM_READ, in, 2, NULL, 0, NULL, NULL, buf, &sz), "read VRAM");
+   if (sz < sizeof(buf[0])) { fprintf(stderr, "short VRAM read\n"); exit(1); }
    return buf[0];
 }
 
 
-#define VRAM_MC 0x8000000000ull          // MC address of VRAM offset 0
+#define VRAM_MC vram_mc                 // reported by the running PhxBringup
 #define GART_VA 0x7FFF00000000ull            // VA = GART_VA + vram offset (first 128 MiB)
 #define GART_PT 0x2400000ull             // flat PTE table (VRAM offset)
 #define GART_N 32768
-#define FB_PA 0x6A0000000ull             // GCMC_VM_FB_OFFSET << 24
+#define FB_PA fb_pa                     // system physical carve-out, not another machine's trace
+#define DEFAULT_PAGE 0x0F100000ull       // 4 KiB after the flight recorder [240,241 MiB)
 
 #define SEG0(o) (0x1260u + (o))
 #define SEG1(o) (0xA000u + (o))
@@ -115,11 +151,15 @@ static void gart(void)
    wr(SEG0(0x1713), (uint32_t)(GART_VA >> 12)); wr(SEG0(0x1714), (uint32_t)(GART_VA >> 44));
    wr(SEG0(0x1733), (uint32_t)((GART_VA + (uint64_t)GART_N * 4096 - 1) >> 12)); wr(SEG0(0x1734), (uint32_t)((GART_VA + (uint64_t)GART_N * 4096 - 1) >> 44));
    wr(SEG0(0x16f3), (uint32_t)((FB_PA + GART_PT) | 1)); wr(SEG0(0x16f4), (uint32_t)((FB_PA + GART_PT) >> 32));   // PDB base = physical (FB_PA + vram offset), as the Linux trace
-   // system aperture / AGP / defaults exactly as the Linux trace (gfxhub_v3_0_init_system_aperture_regs)
+   // Same register units as gfxhub_v3_0_init_system_aperture_regs, with this machine's addresses.
+   // Fault redirection must never point to a page copied from a different OS's trace.
+   for (uint64_t o = 0; o < 4096; o += 4) vw(DEFAULT_PAGE + o, 0);
+   const uint64_t default_page = (FB_PA + DEFAULT_PAGE) >> 12;
    wr(SEG0(0x167c), 0); wr(SEG0(0x167b), 0x00ffffff); wr(SEG0(0x167a), 0);      // AGP_BASE/BOT/TOP (AGP off)
-   wr(SEG0(0x167d), 0x00200000); wr(SEG0(0x167e), 0x00205fff);                  // SYSTEM_APERTURE LOW/HIGH = VRAM MC range
-   wr(SEG0(0x15a8), 0x006a0f9f); wr(SEG0(0x15a9), 0);                           // SYSTEM_APERTURE_DEFAULT_ADDR LSB/MSB
-   wr(SEG0(0x15cb), 0x0000a23c); wr(SEG0(0x15cc), 0);                           // L2 protection fault default addr
+   wr(SEG0(0x167d), (uint32_t)(VRAM_MC >> 18));
+   wr(SEG0(0x167e), (uint32_t)((VRAM_MC + fb_size - 1) >> 18));
+   wr(SEG0(0x15a8), (uint32_t)default_page); wr(SEG0(0x15a9), (uint32_t)(default_page >> 32));
+   wr(SEG0(0x15cb), (uint32_t)default_page); wr(SEG0(0x15cc), (uint32_t)(default_page >> 32));
    wr(SEG0(0x15c5), 0x00060000);                                                // L2_PROTECTION_FAULT_CNTL2
    wr(SEG0(0x15c4), env_on("FAULT_DEFAULT") ? 0x3ffffffc : 0x00000002);   // debug: no default-page redirect so faults are recorded                                                // L2_PROTECTION_FAULT_CNTL (fault handling on; was missing -> silent drops)
    wr(SEG0(0x15ce), 0xffffffff); wr(SEG0(0x15cf), 0x0000000f); wr(SEG0(0x15d0), 0);  // identity aperture LOW/HIGH (disabled)
@@ -149,7 +189,9 @@ static void gart(void)
    wr(SEG0(0x1e1f), rd(SEG0(0x1e1f)) | 0x8000);   // CP_DEBUG.CPG_UTCL1_ERROR_HALT_DISABLE (linux sets it with the gfxhub)
    wr(SEG0(0x16ab + 17), 0x00F80001);          // GCVM_INVALIDATE_ENG17_REQ (the engine amdgpu uses for gmc flushes)
    usleep(2000);
-   printf("gart: ack17=0x%x ctx0=0x%x\n", rd(SEG0(0x16bd + 17)), rd(SEG0(0x1688)));
+   const uint32_t ack = rd(SEG0(0x16bd + 17));
+   printf("gart: ack17=0x%x ctx0=0x%x\n", ack, rd(SEG0(0x1688)));
+   if (!(ack & 1)) { fprintf(stderr, "GART invalidation not acknowledged; stopping bring-up\n"); exit(1); }
 }
 static void grbm_select(uint32_t me, uint32_t pipe, uint32_t queue, uint32_t vmid)
 {
@@ -334,6 +376,7 @@ static int mes_submit(void *pkt, size_t size, size_t api_status_off, const char 
    grbm_select(0, 0, 0, 0);
    uint32_t f = vr(SCH_WB + 32), st = vr(SCH_WB + 64);
    printf("mes %s: fence=%u (want %llu) status=%u -> %s\n", what, f, (unsigned long long)sch_seq, st, (f == sch_seq && st) ? "OK" : "TIMEOUT");
+   if (f != sch_seq || !st) { fprintf(stderr, "MES command failed; stopping bring-up\n"); exit(1); }
    return !(f == sch_seq && st);
 }
 #define CMP_RING 0x2540000ull
@@ -370,10 +413,14 @@ static void compute_via_mes(void)
    grbm_select(1, 0, 0, 0);
    printf("compute: scratch0=0x%08x (want deadbeef) testbuf=0x%08x (want feedf00d) hqd_active=%u rptr=%u\n", rd(SEG1(0x2040)), vr(TESTBUF), rd(SEG0(0x1fab)), rd(SEG0(0x1fb3)));
    grbm_select(0, 0, 0, 0);
+   if (rd(SEG1(0x2040)) != 0xDEADBEEF || vr(TESTBUF) != 0xFEEDF00D) {
+      fprintf(stderr, "compute queue self-test failed; refusing adoption\n"); exit(1);
+   }
    if (env_on("ADOPT")) {   // hand the working compute queue to the kext: SUBMIT from RADV goes here from now on
       uint64_t in[6] = {CMP_RING, 1024, CMP_WB, 6 * 4, 8, 0x2550000};
       kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_ADOPTQ, in, 6, NULL, NULL);
       printf("adopt queue -> kr 0x%x\n", kr);
+      checked(kr, "adopt compute queue");
       return;
    }
    if (env_on("VM8")) { vm8_test(); return; }
@@ -724,9 +771,13 @@ static void gfx_via_mes(void)
    printf("gfx: scratch1=0x%08x (want deadbeef) testbuf=0x%08x (want 6f7a6f7a) rptr=%u rptr_wb=%u grbm=0x%08x cp_stat=0x%08x\n",
           rd(SEG1(0x2041)), vr(TESTBUF + 0x40), rd(SEG0(0x1e88)), vr(GFX_WB), rd(0x2004), rd(0x21a0));
    if (env_on("ADOPT_GFX")) {   // hand the gfx queue to the kext as its second queue
+      if (rd(SEG1(0x2041)) != 0xDEADBEEF || vr(TESTBUF + 0x40) != 0x6F7A6F7A) {
+         fprintf(stderr, "gfx queue self-test failed; refusing adoption\n"); exit(1);
+      }
       uint64_t in[6] = {GFX_RING, GFX_RDW, GFX_WB, GFX_DB * 4, w, 0x2580000 | 1};
       kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_ADOPTQ, in, 6, NULL, NULL);
       printf("adopt gfx queue -> kr 0x%x\n", kr);
+      checked(kr, "adopt gfx queue");
    }
 }
 
@@ -796,7 +847,14 @@ static void sdma_sys_test(void)
 int main(int argc, char **argv)
 {
    if (open_kext()) return 1;
-   if (argc < 2) { fprintf(stderr, "mesboot gart|mes|kiq|all\n"); return 2; }
+   if (argc < 2) { fprintf(stderr, "mesboot layout|gart|mes|kiq|all\n"); return 2; }
+   if (!strcmp(argv[1], "layout")) {
+      printf("VRAM MC=0x%llx physical=0x%llx size=0x%llx GART-root=0x%llx default-page=0x%llx\n",
+             (unsigned long long)VRAM_MC, (unsigned long long)FB_PA, (unsigned long long)fb_size,
+             (unsigned long long)(FB_PA + GART_PT), (unsigned long long)(FB_PA + DEFAULT_PAGE));
+      IOServiceClose(conn);
+      return 0;
+   }
    int all = !strcmp(argv[1], "all");
    if (getenv("MESBOOT_MC") && *getenv("MESBOOT_MC") == '1') use_mc = 1;
    if (!strcmp(argv[1], "db") && argc >= 4) { printf("db +0x%llx <- %llu kr=0x%x\n", strtoull(argv[2], NULL, 0), strtoull(argv[3], NULL, 0), db(strtoull(argv[2], NULL, 0), strtoull(argv[3], NULL, 0))); return 0; }
@@ -808,7 +866,9 @@ int main(int argc, char **argv)
    if (!strcmp(argv[1], "kiqsched")) { kiq_init_only(); usleep(20000); gnote("after kiq init"); sched_test(); }
    if (!strcmp(argv[1], "claim")) {   // GPU is up: let PhxAccel (the Metal accelerator) start on it
       uint64_t in[1] = {1};
-      printf("claim -> kr 0x%x\n", IOConnectCallScalarMethod(conn, 113, in, 1, NULL, NULL));
+      kern_return_t kr = IOConnectCallScalarMethod(conn, 113, in, 1, NULL, NULL);
+      printf("claim -> kr 0x%x\n", kr);
+      if (kr) return 1;
    }
    if (!strcmp(argv[1], "gfx")) {   // MES already running (after kiqsched): continue its ring where the last run left it
       sch_wptr = vr(SCH_WB + 16); sch_seq = vr(SCH_WB + 32);
