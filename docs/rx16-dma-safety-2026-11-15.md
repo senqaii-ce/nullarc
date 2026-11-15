@@ -1353,3 +1353,13 @@ drain stayed at 366–393 MiB (no growth); safety counters 0; no freeze. Resourc
 IOSurfaces neither froze nor leaked. E1 and E6 used only compute and blits; WindowServer composes with the graphics
 pipeline, so E7 runs `tools/mtlprobe/compositeload` (one render pass a frame into a 2560x1600 IOSurface target,
 300 alpha-blended textured quads from 8 CPU-updated IOSurface "windows", 60 fps, GPU ~53 % busy).
+
+**E7 (b62, headless compositor, 18:40–18:55):** `compositeload 900 300 8`: 51644 frames (~57/s) of one render pass
+into a 2560x1600 IOSurface target with 300 alpha-blended textured quads from 8 CPU-updated IOSurface windows; GPU
+~53 % busy (more than WindowServer's 15–35 %); 0 failed, 0 mismatched, safety counters 0, no freeze.
+
+Every headless load so far (E1 compute+blit, E6 churn, E7 graphics pipeline) ran clean; only the accelerated desktop
+freezes. Next, single-variable desktop experiments on PhxAccel's WindowServer-only paths with the E5 real-input
+session, on the fast (alias) copy path where b61/E3 froze within 2.5–3.5 min. E8: `debug.nvaccel_iop_async=0`
+(synchronous swaps instead of the thread-call completion), set right after the desktop comes up. `phxfb-alias-off`
+was removed for these experiments and must be restored afterwards.
