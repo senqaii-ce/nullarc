@@ -1272,3 +1272,23 @@ End state: DMA unsafe / TLB timeouts / VM faults / kernel-text hits / held memor
 reclaimed = 3; TLB ACK max 24 us; WindowServer PID 203 unchanged; no new Kernel/WindowServer report.
 Evidence: `~/rx16-build/out/b61-headless-*`, `~/rx16-build/out/claude-b61-quick/run-20261115-141531`
 (stopped at the pooled-buffer reclaim) and `run-20261115-141608` (reclaim + final, ALL PASS).
+
+## b61 accelerated desktop froze; E1; b62 installed (Claude), 2026-11-15
+
+**Desktop test (b61, one-boot, WindowServer only on the GPU, SSE copy off):** armed and released 14:18:34;
+the record stops ~3 min 22 s later (heartbeat +219.19 s, user space +219.07 s, PhxAccel VBL +219.31 s, last
+submit +219.29 s); the next boot (14:22:43) reports the FCH **watchdog** as the reset cause, no machine check
+and no panic report. Safety counters (DMA unsafe, TLB, VM faults, kernel text, hang kills, quarantine) were 0 in
+the last samples. No active slot was left in either writer; 7095 nested-slot skips mean that does not exclude an
+unrecorded access. Submit events only show work handed over, so GPU completion at the end is unknown (Codex).
+The scan-out sits at carve-out offset 0 and the display pipe copies frames through a system-RAM alias of it
+(`alias: scan-out at BAR offset 0x0 = system RAM 0x340000000`). Checked and rejected: "VRAM" BOs and PhxAMDFB's
+VRAM pool are ordinary system memory, not carve-out ranges, so they cannot collide with GART/TMR/flight record.
+
+**E1 (b61, headless, 14:59–15:14):** `frameload` (2560x1600 compute paint + blit copy per frame) ran 900 s:
+42182 frames, 0 failed, 0 mismatched, max frame 7.8 ms; no freeze, safety counters 0. The user did not play
+video: package power averaged 5.6 W (max 23.6 W), throttler 0. So E1 shows a desktop-sized GPU load alone does
+not freeze the machine in 15 min; it does not test the power/CPU-load hypothesis.
+
+**b62** (`57a7636`, flight-record GPU progress) installed 15:16 with the user's approval (b61 kept as
+`PB61SAVE`); startup helpers gated on b62 (`837313a`) and installed; E2 armed (one-boot desktop, idle 15 min).
