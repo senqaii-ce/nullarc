@@ -60,6 +60,18 @@ class DesktopOnceTests(unittest.TestCase):
   self.assertIn('debug.nvaccel_iop_sse=0',self.calls());self.assertNotIn('nvram phxfb-boot=1',self.calls())
   first=self.calls().count('GPU ');self.run_script(once=False);self.assertEqual(self.calls().count('GPU '),first)
   self.assertIn('-WindowServer',(self.r/'allow').read_text())
+ def test_alias_off_selects_the_bar_before_the_pipe_is_armed(self):
+  (self.g/'phxfb-alias-off').touch()
+  self.assertEqual(self.run_script().returncode,0)
+  c=self.calls();self.assertLess(c.index('debug.phxfb_alias=0'),c.index('debug.nvaccelfb=1'))
+  self.assertIn('scan-out copy path: BAR',(self.r/'phxboot.log').read_text())
+ def test_without_alias_off_the_copy_path_is_left_alone(self):
+  self.assertEqual(self.run_script().returncode,0)
+  self.assertNotIn('phxfb_alias',self.calls())
+ def test_failed_alias_setting_falls_back(self):
+  (self.g/'phxfb-alias-off').touch()
+  self.run_script(FAIL_SETTING='debug.phxfb_alias=0')
+  self.assertIn('shutdown -r now',self.calls());self.assertNotIn('debug.nvaccelfb=1',self.calls())
  def test_pending_previous_attempt_fails_closed(self):
   (self.r/'pending').touch();self.run_script()
   self.assertNotIn('GPU ',self.calls());self.assertIn('nvram -d phxfb-boot',self.calls())

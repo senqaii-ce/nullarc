@@ -1316,3 +1316,11 @@ WindowServer's surface and writes the scan-out through PhxFB's system-RAM alias 
 slot, so the copy may be where the CPU happened to be rather than the trigger. Next: E4, the same moving-window
 load with `debug.phxfb_alias=0` (copies through the BAR) set right after the desktop comes up, compared by number
 of copies rather than time (E3 stopped after ~8000 motion copies, b61 after ~5900 total).
+
+**E4 (b62, moving window, `debug.phxfb_alias=0` from 16:57:12):** 41 minutes, 74346 copied frames through the BAR
+(copy 17–29 ms a frame, ~30 a second), no freeze; package power 19 W average / 36 W max, throttler 4096 in 87 of
+484 samples (E3: 23 W / 45 W, 6 of 28). Nine to twelve times the copy counts at which b61 and E3 stopped passed
+on the BAR path under similar power conditions. The GPU was less busy (14 % against 32 %) because frames were
+fewer, so this is strong but not conclusive evidence against the system-RAM view. Tracked as B-47.
+`phxboot.sh` gains `$G/phxfb-alias-off`: when present, the BAR copy path is selected before the display pipe is
+armed; without it nothing changes (other machines keep the faster path).

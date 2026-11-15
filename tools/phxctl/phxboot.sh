@@ -107,6 +107,14 @@ if ! ioreg -rc NMXAccel -d0 | grep -q NMXAccel; then
     bringup_fail "NMXAccel did not start"
 fi
 if [ $M2 = 1 ]; then
+    # The display pipe copies frames into the scan-out through the carve-out's system-RAM view (debug.phxfb_alias=1,
+    # PhxFB's default). On the RX16 that path stopped the whole machine within minutes (2026-11-15: b61 desktop after
+    # ~5900 copies, E3 after ~8000), while through the BAR 74000 copies passed (E4). $G/phxfb-alias-off selects the
+    # BAR before the pipe first asks for its scan-out; without it nothing changes.
+    if [ -e "$G/phxfb-alias-off" ]; then
+        sysctl -w debug.phxfb_alias=0 >/dev/null || m2_fail "scan-out copy path"
+        echo "scan-out copy path: BAR (phxfb-alias-off)"
+    fi
     sysctl -w debug.nvaccelfb=1 >/dev/null || m2_fail "accelerator arming"; sleep 1
     sysctl -w debug.nvaccel_iop=1 >/dev/null || m2_fail "display pipe enable"
     sysctl -w debug.nvaccelfb=3 >/dev/null || m2_fail "display pipe registration"; sleep 1
