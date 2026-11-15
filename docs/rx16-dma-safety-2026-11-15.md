@@ -1381,3 +1381,13 @@ Summary of desktop runs: alias + activity froze in 2–3.5 min (b61, E3, E8); BA
 the freeze but is not its only condition. An automated chain now tests one setting per boot under the fast
 alias + activity baseline (20 min each, crash or survive, then the next): `/Users/batuhankaraca/rx16-build/out/chain-20261115-200137` (`chain.sh`, `list.txt`,
 `results.txt`): phx_pm_ms=0, nvaccel_surface_gpu_on=0, phxagdc=0, nvaccel_iop_vsync=0, nvaccel_iop_sse=1.
+
+**The automated chain (20:02–20:17) failed and was stopped.** Two bugs: (1) `local e=$(entry "$1") name=${e%%|*}`
+expands `name`/`setting` before `e` is assigned, so each boot ran the previous experiment's setting (the first ran
+none); (2) the LaunchAgent the chain wrote at the start of a run was loaded by macOS at once, so a second chain
+instance saw `phase=running`, logged a "crash" and rebooted mid-test (the "31 s" result). The user saw restarts and
+test windows before Claude was running. All agents, the experiment file and the arming were removed;
+`phxfb-alias-off` restored. The only valid result: one run with no extra setting (alias, async on, real input)
+stopped after 3 min 53 s with a real `cpu-shutdown` reset, which confirms the alias + activity baseline of ~2–4 min.
+From now on Claude starts every workload itself after a boot; a login item may only resume the session, gated to a
+fresh boot.
