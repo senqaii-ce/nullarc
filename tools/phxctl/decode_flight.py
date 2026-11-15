@@ -6,6 +6,7 @@ from pathlib import Path
 import struct
 
 MAGIC = 0x31544c4636315852
+PROGRESS_MAGIC = 0x474f525036325850   # meta[6] from b62: progress block and submit fences
 BRINGUP_EVENTS = ['?', 'open', 'close', 'submit', 'kill', 'vmfault', 'power', 'adopt',
                   'smu', 'bind', 'hang', 'wdt', 'cc6', 'KTEXT', 'DMA_STOP', 'CTX_HOLD', 'CTX_RECLAIM']
 
@@ -28,6 +29,11 @@ def decode(data):
     yield {'kind': 'accel_heartbeat', 'ns': accel_hb, 'beats': accel_beats, 'events_reserved': accel_count}
     alive, state = struct.unpack_from('<2Q', data, 0x60)
     yield {'kind': 'watchdog', 'last_alive_ns': alive, 'state': state}
+    progress = version == 2 and meta[6] == PROGRESS_MAGIC
+    if progress:
+        ns, emitted, compute_done, gfx_done, updates = struct.unpack_from('<5Q', data, 0xC0)
+        yield {'kind': 'gpu_progress', 'ns': ns, 'emitted': emitted, 'compute_fence_done': compute_done,
+               'gfx_fence_done': gfx_done, 'updates': updates}
     for name, slots, events, commits, capacity, total in [
         ('bringup', 0x100, 0x900, 0x70000, 4096, count),
         ('accel', 0x40000, 0x50000, 0x80000, 2048, accel_count),
@@ -47,10 +53,13 @@ def decode(data):
                 continue
             ns, cpu, kind, a, b, c = struct.unpack_from('<QHHIQQ', data, events + index*32)
             epoch_us = meta[1] + (ns-meta[0])//1000 if version == 2 and meta[0] else None
-            yield {'kind': 'event', 'writer': name, 'sequence': sequence, 'committed': committed,
-                   'type_name': (BRINGUP_EVENTS[kind] if name == 'bringup' and kind < len(BRINGUP_EVENTS)
-                                 else 'unknown' if name == 'bringup' else 'accel_event'),
-                   'ns': ns, 'estimated_epoch_us': epoch_us, 'cpu': cpu, 'type': kind, 'a': a, 'b': b, 'c': c}
+            event = {'kind': 'event', 'writer': name, 'sequence': sequence, 'committed': committed,
+                     'type_name': (BRINGUP_EVENTS[kind] if name == 'bringup' and kind < len(BRINGUP_EVENTS)
+                                   else 'unknown' if name == 'bringup' else 'accel_event'),
+                     'ns': ns, 'estimated_epoch_us': epoch_us, 'cpu': cpu, 'type': kind, 'a': a, 'b': b, 'c': c}
+            if progress and name == 'bringup' and kind == 3:   # submit: c = queue's completed fence << 1 | gfx
+                event['fence_done'], event['gfx'] = c >> 1, c & 1
+            yield event
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)

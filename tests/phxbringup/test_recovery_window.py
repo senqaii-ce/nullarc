@@ -23,6 +23,8 @@ static const unsigned kFltEvHang=10;
 static uint64_t mach_absolute_time(){return now;}
 static void nanoseconds_to_absolutetime(uint64_t n,uint64_t *v){*v=n;}
 static void fltEvent(unsigned,unsigned,uint64_t,bool){}
+static int progressUpdates=0;
+static void fltProgress(unsigned,uint64_t,uint64_t){++progressUpdates;}
 static void IOLog(const char*,...){}
 static int gpuDepth;
 static void IOLockLock(void*){assert(!gpuDepth);++gpuDepth;}
@@ -39,6 +41,7 @@ public:
  } gq[1];
  bool mmio=true,suspended=false,isSleeping=false,safe=true;uint64_t done=0;
  void *gpuLock=reinterpret_cast<void*>(1);
+ uint64_t gSeq=0;
  bool dmaSafe() const{return safe;}
  std::vector<Kill> kills;
  uint64_t queueFence(const GpuQueue&) const{return done;}

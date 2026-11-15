@@ -47,4 +47,23 @@ class FlightDecodeTests(unittest.TestCase):
         self.assertEqual([r['operation'] for r in rows], ['bar0_read','bar0_write','bar2_doorbell','accel_scope'])
         self.assertTrue(all(r['what']==0x24000 and r['ownership_checked'] for r in rows[:3]))
 
+    def test_b62_progress_and_submit_fences(self):
+        data=bytearray(1048576)
+        struct.pack_into('<QIIQQQQ',data,0,m.MAGIC,2,3,100,30,2,1)
+        struct.pack_into('<8Q',data,0x80,1000,2000,0,0,0,0,m.PROGRESS_MAGIC,0)
+        struct.pack_into('<5Q',data,0xC0,5000,90,80,88,12)
+        struct.pack_into('<QHHIQQ',data,0x900,4000,2,3,1,90,(88<<1)|1)
+        struct.pack_into('<Q',data,0x70000,1)
+        rows=list(m.decode(data))
+        progress=[r for r in rows if r['kind']=='gpu_progress']
+        self.assertEqual(progress,[{'kind':'gpu_progress','ns':5000,'emitted':90,'compute_fence_done':80,
+                                    'gfx_fence_done':88,'updates':12}])
+        submit=[r for r in rows if r['kind']=='event'][0]
+        self.assertEqual((submit['fence_done'],submit['gfx']),(88,1))
+        # without the marker (b61 and older) c stays the plain gfx flag and no progress is invented
+        struct.pack_into('<Q',data,0x80+6*8,0)
+        rows=list(m.decode(data))
+        self.assertFalse(any(r['kind']=='gpu_progress' for r in rows))
+        self.assertNotIn('fence_done',[r for r in rows if r['kind']=='event'][0])
+
 if __name__=='__main__':unittest.main()

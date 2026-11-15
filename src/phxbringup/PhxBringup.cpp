@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 61u
+#define PHX_KEXT_BUILD 62u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -764,6 +764,20 @@ static void fltEvent(uint16_t type, uint32_t a, uint64_t b, uint64_t c) {
     flight_safety::publish(commit, i);
     flight_safety::release(&gFltEventLocks[i % kFltEvts]);
 }
+// GPU progress (b62), at +0xC0 after the meta words: when the hang tick last read it (under gpuLock, every 500 ms), the
+// newest sequence handed to the GPU, each queue's completed fence and a count of updates. Submit events carry the
+// queue's completed fence too (c = fence << 1 | gfx). Together they show whether the GPU was still completing work
+// when a record stops; a submit event alone only says work was handed over. meta[6] = kFltProgressMagic marks both.
+static constexpr uint64_t kFltProgressMagic = 0x474f525036325850ull;   // "PX62PROG"
+static void fltProgress(unsigned queue, uint64_t done, uint64_t emitted) {
+    if (!gFlt)
+        return;
+    auto p = reinterpret_cast<volatile uint64_t *>(gFlt + 0xC0);
+    p[0] = fltNs();
+    p[1] = emitted;
+    p[2 + (queue & 1)] = done;
+    p[4] = p[4] + 1;
+}
 static void fltHeartbeat() {
     if (!gFlt)
         return;
@@ -881,6 +895,7 @@ static void fltInit(uint64_t carvePhys) {
     auto meta = reinterpret_cast<volatile uint64_t *>(p + 0x80);
     meta[0] = fltNs();
     meta[1] = static_cast<uint64_t>(secs) * 1000000 + usecs;
+    meta[6] = kFltProgressMagic;
     h->magic = kFltMagic;
     gFltMap = mm;
     gFlt = p;
@@ -2368,6 +2383,7 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     GpuQueue *qp = nullptr;
     uint32_t vmid = 0;
     bool waited = false;   // counted once per submission in debug.phx_submit_waits
+    uint64_t seenDone = 0; // the selected queue's completed fence, for the flight record
     // A single two-second elapsed-time budget covers both ring/history and VMID pressure.
     // No polling delay holds gpuLock: recovery/reclamation must be able to advance those fences.
     for (;;) {
@@ -2391,6 +2407,7 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
             return kIOReturnBadArgument;
         }
         const uint64_t done = queueFence(q);
+        seenDone = done;
         while (q.head != q.tail && q.fseq[q.head & 63] <= done) {
             q.doneEnd = q.fend[q.head & 63];
             q.head++;
@@ -2471,7 +2488,7 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     fltEnd(doorbellRecord);
     IOLockUnlock(gpuLock);
     *seqOut = seq;
-    fltEvent(kFltEvSubmit, handle, seq, gfx);
+    fltEvent(kFltEvSubmit, handle, seq, (seenDone << 1) | (gfx ? 1u : 0u));
     return kIOReturnSuccess;
 }
 
@@ -2511,6 +2528,7 @@ void PhxBringup::hangCheck() {
         if (!q.ready)
             continue;
         const uint64_t done = queueFence(q);
+        fltProgress(q.gfx ? 1 : 0, done, gSeq);
         const uint32_t tail = q.tail;
         uint32_t oldest = 0;
         bool found = false;

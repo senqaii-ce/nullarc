@@ -62,6 +62,7 @@ static void nanoseconds_to_absolutetime(uint64_t n,uint64_t *v){*v=n;}
 static unsigned fltBegin(uint32_t,uint32_t){assert(gpuDepth==1);return 0;}
 static void fltEnd(unsigned){}
 static void fltEvent(unsigned,unsigned,uint64_t,uint64_t){}
+static void fltProgress(unsigned,uint64_t,uint64_t){assert(gpuDepth==1);}   // hangCheck holds gpuLock
 static void IOLog(const char*,...){}
 struct Gate {
  std::mutex mutex;std::condition_variable cv;unsigned waiting=0;bool released=false;
