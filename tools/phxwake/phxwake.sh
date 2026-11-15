@@ -1,20 +1,25 @@
 #!/bin/bash
-# After a system wake or a canceled sleep: if PhxBringup froze the GPU queues for the sleep and the GPU came back in
-# its power-on state (GRBM_STATUS reads 0 after a hibernation), bring it up again, then let WindowServer back in.
-# Called by phxwaked (LaunchDaemon local.phxwake); log /var/log/phxwake.log.
-#   Exit 0: nothing was held, or the GPU is back. Anything else means the GPU is held or its state is unknown, and
-#   phxwaked then prepares a startup-OFF normal restart (B-43). The driver's own state (debug.phx_gpu_state, b61) decides,
-#   not a register read alone: GRBM_STATUS cannot tell "never brought up", "frozen for a sleep" and "frozen but never
-#   powered off" apart (B-45). Queues frozen on a GPU that kept its power are not resumed here: that is a failure.
-#   kext side: PhxBringup holds submissions from the sleep until the queues are adopted again and drops stale VMID
-#   bindings; PhxAMDFB debug.phxfb_wake=1 opens IOFramebuffer's paging gate; debug.nvaccelfb=9 closes the display
+# phxwake.sh wake|cancel -- after a system wake, or a sleep called off: if PhxBringup froze the GPU queues for the
+# sleep and the GPU came back in its power-on state (GRBM_STATUS reads 0 after a hibernation), bring it up again, then
+# let WindowServer back in. Called by phxwaked (LaunchDaemon local.phxwake); log /var/log/phxwake.log.
+#   Exit 0: nothing was held, or the GPU is back. 75: the GPU is held or its state unknown, but the desktop is not on
+#   it (no PhxAMDFB): recovery deferred, no restart. Anything else: failure; phxwaked then prepares a startup-OFF normal
+#   restart (B-43).
+#   The driver's own state (debug.phx_gpu_state, b61) decides, not a register read alone: GRBM_STATUS cannot tell
+#   "never brought up", "frozen for a sleep" and "frozen but never powered off" apart (B-45). Held queues after a
+#   canceled sleep, or on a GPU that kept its power, are never brought up again here: no reset is proven.
+#   kext side: PhxBringup holds submissions from the sleep until every frozen queue is adopted again and drops stale
+#   VMID bindings; PhxAMDFB debug.phxfb_wake=1 opens IOFramebuffer's paging gate; debug.nvaccelfb=9 closes the display
 #   machine's pending mode change and enables the accelerator.
 export HOME=/Users/Shared; G=/Users/Shared/gpu; P=$G/phxctl/phxctl
 exec >>/var/log/phxwake.log 2>&1
-echo "== $(date '+%F %T') wake"
+event=${1:-wake}
+echo "== $(date '+%F %T') $event"
+case "$event" in wake|cancel) ;; *) echo "unknown event '$event': failure"; exit 2 ;; esac
 # debug.phx_gpu_state bits
 ST_COMPUTE=1; ST_GFX=2; ST_SLEEPING=4; ST_SUSPENDED=8; ST_DMA_UNSAFE=16; ST_VALID=64
 ST_QUEUES=$((ST_COMPUTE | ST_GFX))
+DEFERRED=75
 # The driver's state, or failure: a missing sysctl (older kext), a non-number or a value without the valid bit.
 gpu_state() {
     local s
@@ -31,30 +36,47 @@ grbm_status() {
     [[ "$out" =~ ^0x02004:\ (0x[0-9a-fA-F]{8})$ ]] || return 1
     echo "${BASH_REMATCH[1]}"
 }
-if [ -e $G/phxboot-off ]; then
-    # Startup OFF: the desktop is not on the GPU. A headless test bring-up may still have been frozen; say so, but
-    # a restart would cost the session for test programs only.
-    if s=$(gpu_state) && (( s & (ST_SUSPENDED | ST_SLEEPING) )); then
-        echo "GPU off (kill switch); driver state $s: test GPU stays held until a restart, desktop not affected"
-    else
-        echo "GPU off (kill switch): nothing to do"
+# Whether a class is registered: 0 yes, 1 no; a failed query is a failure of the whole helper, never "absent".
+present() {
+    local out
+    if ! out=$(ioreg -rc "$1" -d0 2>&1); then echo "ioreg query for $1 failed: failure"; exit 2; fi
+    grep -q "$1" <<<"$out"
+}
+present PhxAMDFB && on_panel=1 || on_panel=0
+present NMXAccel && accel=1 || accel=0
+s=$(gpu_state) || s=
+if [ "$on_panel" = 0 ]; then
+    # The desktop is on the firmware framebuffer: only test programs can be using the GPU. Never restart for them.
+    [ -e $G/phxboot-off ] && echo "GPU startup off (kill switch)"
+    if [ -n "$s" ] && ! (( s & (ST_SUSPENDED | ST_SLEEPING) )); then
+        echo "desktop not on the GPU, queues not held (state $s): nothing to do"; exit 0
     fi
-    exit 0
+    if [ -z "$s" ] && ! present PhxBringup; then
+        echo "desktop not on the GPU, PhxBringup not loaded: nothing to do"; exit 0
+    fi
+    if [ -n "$s" ]; then what="held (state $s)"; else what="state unreadable"; fi
+    echo "desktop not on the GPU; GPU $what: recovery deferred to the next restart"
+    exit $DEFERRED
 fi
-ioreg -rc NMXAccel -d0 | grep -q NMXAccel || { echo "no accelerator: nothing to do"; exit 0; }
-s=$(gpu_state) || { echo "cannot read the driver's GPU state (debug.phx_gpu_state): failure"; exit 3; }
+# The panel is on PhxAMDFB: the desktop needs the GPU back.
+[ "$accel" = 1 ] || { echo "panel on PhxAMDFB but no accelerator: failure"; exit 5; }
+[ -n "$s" ] || { echo "cannot read the driver's GPU state (debug.phx_gpu_state): failure"; exit 3; }
 # The driver's wake callback clears the sleeping bit before this runs; allow a late one 5 s, never assume it.
 for _ in $(seq 1 50); do
     (( s & ST_SLEEPING )) || break
     sleep 0.1
     s=$(gpu_state) || { echo "cannot read the driver's GPU state (debug.phx_gpu_state): failure"; exit 3; }
 done
-if (( s & ST_SLEEPING )); then echo "driver still in its sleep drain 5 s after the wake (state $s): failure"; exit 4; fi
+if (( s & ST_SLEEPING )); then echo "driver still in its sleep drain 5 s after the $event (state $s): failure"; exit 4; fi
 if (( s & ST_DMA_UNSAFE )); then echo "DMA safety lost (state $s): the GPU cannot resume before a restart"; exit 6; fi
 if ! (( s & ST_SUSPENDED )); then
     if (( (s & ST_QUEUES) == ST_QUEUES )); then echo "queues were not held (state $s): nothing to do"; exit 0; fi
-    echo "accelerator present but the queues are neither adopted nor held (state $s): failure"
+    echo "panel on PhxAMDFB but the queues are neither adopted nor held (state $s): failure"
     exit 5
+fi
+if [ "$event" = cancel ]; then
+    echo "queues held after a canceled sleep (state $s): no proven reset, not reinitializing: failure"
+    exit 10
 fi
 if ! v=$(grbm_status); then echo "GRBM_STATUS read failed (driver state $s): failure"; exit 7; fi
 if [ "$v" != "0x00000000" ]; then
@@ -70,7 +92,7 @@ if [ "$wake_bringup_status" -ne 0 ]; then
     echo "GPU bring-up failed (status $wake_bringup_status): leaving wake gates closed"
     exit "$wake_bringup_status"
 fi
-# Success is the driver's word, not the bring-up's exit status alone: both queues adopted, nothing held.
+# Success is the driver's word, not the bring-up's exit status alone: every frozen queue adopted again, nothing held.
 s=$(gpu_state) || { echo "cannot read the driver's GPU state after the bring-up: leaving wake gates closed"; exit 3; }
 if (( s & (ST_SUSPENDED | ST_SLEEPING | ST_DMA_UNSAFE) )) || (( (s & ST_QUEUES) != ST_QUEUES )); then
     echo "bring-up returned but the driver state is $s: leaving wake gates closed"

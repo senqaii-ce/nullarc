@@ -109,13 +109,23 @@ static void resumeClear(const char *why) {
     stamp(m);
 }
 
-static void runWake(void) {
+// event: "wake" (system has powered on) or "cancel" (sleep called off). The helper never reinitializes the GPU on
+// "cancel": a canceled sleep proves no reset. Exit 75 means recovery deferred: the GPU is held or unknown but the desktop
+// is not on it; that is reported, never counted as success, and costs no restart.
+#define WAKE_DEFERRED 75
+static void runWake(const char *event) {
     if (gRecoveryRequested) {
         stamp("previous wake failed: recovery already requested; refusing another GPU bring-up");
         return;
     }
-    int status = system(gScript);
+    char command[512];
+    snprintf(command, sizeof command, "%s %s", gScript, event);
+    int status = system(command);
     if (status == 0) return;
+    if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == WAKE_DEFERRED) {
+        stamp("GPU held or unknown, desktop not on it: recovery deferred to the next restart (not a success)");
+        return;
+    }
     gRecoveryRequested = 1;
     char m[192];
     if (status == -1)
@@ -150,12 +160,12 @@ static void power(void *ref, io_service_t svc, natural_t type, void *arg) {
         // freeze its queues, the helper must see that too (B-45): it decides from the driver's state, not from this
         // message, and a repeated notification finds the queues adopted or the recovery latch already set.
         stamp("sleep called off: checking the GPU state");
-        runWake();
+        runWake("cancel");
         break;
     case kIOMessageSystemHasPoweredOn:
         stamp("system has powered on");
         resumeClear("woke");
-        runWake();
+        runWake("wake");
         break;
     default: break;
     }

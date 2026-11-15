@@ -141,8 +141,15 @@ static int fake_system(const char *command);
 #undef system
 #undef main
 static int wake_status, recovery_status, wake_calls, recovery_calls;
+static char events[64];
 static int fake_system(const char *command) {
-    if (!strcmp(command, gScript)) { wake_calls++; return wake_status; }
+    const size_t n = strlen(gScript);
+    if (!strncmp(command, gScript, n) && command[n] == ' ') {
+        /* the helper is told which notification it is answering */
+        if (strcmp(command + n + 1, "wake") && strcmp(command + n + 1, "cancel")) abort();
+        strncat(events, command[n + 1] == 'c' ? "c" : "w", sizeof events - strlen(events) - 1);
+        wake_calls++; return wake_status;
+    }
     if (!strcmp(command, gRecoveryScript)) { recovery_calls++; return recovery_status; }
     abort();
 }
@@ -153,7 +160,7 @@ int main(int argc, char **argv) {
     const char *seq = argc == 5 ? argv[4] : NULL;
     for (int i = 0; i < atoi(argv[3]); i++)
         power(NULL, 0, seq && seq[i] == 'c' ? kIOMessageSystemWillNotSleep : kIOMessageSystemHasPoweredOn, NULL);
-    printf("%d %d\n", wake_calls, recovery_calls);
+    printf("%d %d %s\n", wake_calls, recovery_calls, events);
     return 0;
 }
 '''
@@ -183,39 +190,46 @@ class DaemonCallbackTests(unittest.TestCase):
 
     def test_success_does_not_recover_or_latch_failure(self):
         counts, _ = self.invoke(0)
-        self.assertEqual(counts, '2 0')
+        self.assertEqual(counts, '2 0 ww')
 
     def test_nonzero_exit_recovers_once_and_blocks_later_bringup(self):
         counts, log = self.invoke(42 << 8)
-        self.assertEqual(counts, '1 1')
+        self.assertEqual(counts.split()[:2], ['1', '1'])
         self.assertIn('exited 42', log)
         self.assertIn('refusing another GPU bring-up', log)
 
     def test_signal_recovers_once(self):
         counts, log = self.invoke(15)
-        self.assertEqual(counts, '1 1')
+        self.assertEqual(counts.split()[:2], ['1', '1'])
         self.assertIn('signal 15', log)
 
     def test_launch_or_wait_failure_recovers_once(self):
         counts, log = self.invoke(-1)
-        self.assertEqual(counts, '1 1')
+        self.assertEqual(counts.split()[:2], ['1', '1'])
         self.assertIn('could not run/wait', log)
 
     def test_canceled_sleep_checks_the_gpu_state(self):
         # B-45: the helper decides from the driver's state; a canceled sleep must reach it too
         counts, log = self.invoke(0, callbacks=1, sequence='c')
-        self.assertEqual(counts, '1 0')
+        self.assertEqual(counts, '1 0 c')
         self.assertIn('sleep called off: checking the GPU state', log)
 
     def test_canceled_sleep_failure_recovers_once_and_blocks_later_wakes(self):
         counts, log = self.invoke(8 << 8, callbacks=3, sequence='cwc')
-        self.assertEqual(counts, '1 1')
+        self.assertEqual(counts.split()[:2], ['1', '1'])
         self.assertIn('exited 8', log)
         self.assertEqual(log.count('refusing another GPU bring-up'), 2)
 
+    def test_deferred_is_neither_success_nor_recovery(self):
+        # exit 75: GPU held or unknown, desktop not on it -> logged, no restart, no latch
+        counts, log = self.invoke(75 << 8, callbacks=2, sequence='cw')
+        self.assertEqual(counts, '2 0 cw')
+        self.assertEqual(log.count('recovery deferred'), 2)
+        self.assertNotIn('refusing another GPU bring-up', log)
+
     def test_failed_recovery_is_logged_without_retry(self):
         counts, log = self.invoke(1 << 8, recovery=1 << 8)
-        self.assertEqual(counts, '1 1')
+        self.assertEqual(counts.split()[:2], ['1', '1'])
         self.assertIn('manual recovery required; no automatic retry', log)
 
 

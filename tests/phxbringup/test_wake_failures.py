@@ -23,7 +23,14 @@ MOCK = '''#!/bin/bash
 name=${0##*/}
 printf '%%s %%s\\n' "$name" "$*" >> "$TEST_ROOT/calls"
 case "$name" in
- ioreg) [[ "${NO_ACCEL:-0}" == 1 ]] || echo NMXAccel ;;
+ ioreg)
+   cls=$2
+   [[ "${IOREG_FAIL:-}" == "$cls" ]] && { echo "ioreg: query failed" >&2; exit 1; }
+   case "$cls" in
+    NMXAccel) [[ "${NO_ACCEL:-0}" == 1 ]] || echo "+-o NMXAccel" ;;
+    PhxAMDFB) [[ "${NO_PANEL:-0}" == 1 ]] || echo "+-o PhxAMDFB" ;;
+    PhxBringup) [[ "${NO_DRIVER:-0}" == 1 ]] || echo "+-o PhxBringup" ;;
+   esac ;;
  phxctl)
    if [[ "$1" == regs ]]; then
      [[ "${PHXCTL_OPEN_FAIL:-0}" == 1 ]] && { echo "cannot open PhxBringup" >&2; exit 1; }
@@ -72,10 +79,10 @@ exit "$status"
     def tearDown(self):
         self.temp.cleanup()
 
-    def run_script(self, timeout=5, **extra):
+    def run_script(self, timeout=5, event='wake', **extra):
         env = {**os.environ, 'TEST_ROOT': str(self.root),
                'PATH': str(self.root / 'bin') + ':/usr/bin:/bin', **extra}
-        result = subprocess.run(['/bin/bash', str(self.root / 'wake.sh')],
+        result = subprocess.run(['/bin/bash', str(self.root / 'wake.sh'), *([event] if event else [])],
                                 env=env, capture_output=True, text=True, timeout=timeout)
         calls = self.root / 'calls'
         return result.returncode, calls.read_text() if calls.exists() else '', (self.root / 'wake.log').read_text()
@@ -128,27 +135,72 @@ exit "$status"
         self.assertEqual(code, 9)
         self.assertNotIn('sysctl -w', calls)
 
-    # --- nothing to do
+    # --- desktop not on the GPU (no PhxAMDFB): never a restart; held/unknown is "deferred", not success
 
-    def test_kill_switch_never_touches_gpu(self):
+    def test_kill_switch_with_nothing_held_does_nothing(self):
         (self.gpu / 'phxboot-off').touch()
-        code, calls, log = self.run_script(GPU_STATE=str(RUNNING))
+        code, calls, log = self.run_script(NO_PANEL='1', GPU_STATE=str(RUNNING))
         self.assertEqual(code, 0)
         self.assertNotIn('phxctl ', calls)
         self.assertNoBringupOrGates(calls)
         self.assertIn('nothing to do', log)
 
-    def test_kill_switch_reports_a_held_test_gpu_without_recovery(self):
+    def test_held_test_gpu_is_deferred_not_success(self):
+        (self.gpu / 'phxboot-off').touch()
+        code, calls, log = self.run_script(NO_PANEL='1')
+        self.assertEqual(code, 75)
+        self.assertNotIn('phxctl ', calls)
+        self.assertNoBringupOrGates(calls)
+        self.assertIn('recovery deferred', log)
+
+    def test_unknown_state_off_panel_is_deferred(self):
+        code, calls, _ = self.run_script(NO_PANEL='1', NO_STATE='1')
+        self.assertEqual(code, 75)
+        self.assertNoBringupOrGates(calls)
+
+    def test_driver_not_loaded_does_nothing(self):
+        code, calls, _ = self.run_script(NO_PANEL='1', NO_STATE='1', NO_DRIVER='1', NO_ACCEL='1')
+        self.assertEqual(code, 0)
+        self.assertNoBringupOrGates(calls)
+
+    def test_kill_switch_does_not_hide_a_desktop_on_the_gpu(self):
+        # phxboot-off alone does not prove the desktop is off the GPU (Codex): the panel decides
         (self.gpu / 'phxboot-off').touch()
         code, calls, log = self.run_script()
         self.assertEqual(code, 0)
+        self.assertIn('full kiqsched', calls)
+        self.assertIn('done in ', log)
+
+    def test_failed_ioreg_query_is_not_an_absent_device(self):
+        for cls in ('PhxAMDFB', 'NMXAccel'):
+            with self.subTest(cls=cls):
+                (self.root / 'calls').unlink(missing_ok=True)
+                code, calls, _ = self.run_script(IOREG_FAIL=cls)
+                self.assertEqual(code, 2)
+                self.assertNoBringupOrGates(calls)
+
+    def test_panel_without_accelerator_fails(self):
+        code, calls, _ = self.run_script(NO_ACCEL='1')
+        self.assertEqual(code, 5)
+        self.assertNoBringupOrGates(calls)
+
+    # --- canceled sleep: never a bring-up
+
+    def test_canceled_sleep_with_held_queues_fails_without_bringup(self):
+        code, calls, log = self.run_script(event='cancel')
+        self.assertEqual(code, 10)
         self.assertNotIn('phxctl ', calls)
         self.assertNoBringupOrGates(calls)
-        self.assertIn('stays held until a restart', log)
+        self.assertIn('canceled sleep', log)
 
-    def test_no_accelerator_never_starts_bringup(self):
-        code, calls, _ = self.run_script(NO_ACCEL='1')
+    def test_canceled_sleep_with_nothing_held_does_nothing(self):
+        code, calls, _ = self.run_script(event='cancel', GPU_STATE=str(RUNNING))
         self.assertEqual(code, 0)
+        self.assertNoBringupOrGates(calls)
+
+    def test_unknown_event_fails(self):
+        code, calls, _ = self.run_script(event='resume')
+        self.assertEqual(code, 2)
         self.assertNotIn('phxctl ', calls)
         self.assertNoBringupOrGates(calls)
 
