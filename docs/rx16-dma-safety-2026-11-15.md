@@ -1324,3 +1324,17 @@ on the BAR path under similar power conditions. The GPU was less busy (14 % agai
 fewer, so this is strong but not conclusive evidence against the system-RAM view. Tracked as B-47.
 `phxboot.sh` gains `$G/phxfb-alias-off`: when present, the BAR copy path is selected before the display pipe is
 armed; without it nothing changes (other machines keep the faster path).
+
+**E5 (b62, BAR copy, real use, 17:40–18:06):** Safari with a muted YouTube video, an animated canvas and real news
+pages (served from localhost; YouTube refuses `file://` embeds), plus `tools/anim/userdriver` posting real input
+(Accessibility granted by the user): Mission Control, App Exposé, space switches, Cmd-Tab, pixel scrolling,
+Notification and Control Center, and app launches (Finder, System Settings, Calculator, Notes), with a circling
+window every 5 minutes. The machine stopped at ~18:06:20, two seconds after Mission Control, after ~41000 copies in
+E5; next boot reset cause `fch_s5=0x00800800 cpu-shutdown`, no machine check. b62 record: GPU caught up (last seq
+495613 saw 495612 done, lag <= 3), one CPU (APIC 10) in the pixel copy since 4 ms before the last submit. With
+BAR copies taking ~23 ms thirty times a second, a CPU is inside that loop ~70 % of the time, so this placement is
+not evidence; in E3 (alias, ~11 % duty) it was weak evidence. GPU BO memory grew from 0.2 to 2.3 GB during E5.
+
+Conclusion so far: the BAR path is not a fix. The varying reset causes (watchdog, CF9 without panic report,
+cpu-shutdown) and the earlier panics fit memory corruption under the accelerated WindowServer workload. A review
+of GEMVA unmap and BO free found PTEs cleared, the TLB flushed synchronously and freed memory held until retirement.
