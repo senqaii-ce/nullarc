@@ -1200,3 +1200,28 @@ All 13 regression programs pass (lifetime 62 scenarios, contention 16, wake help
 Kernel builds with the same seven warnings. Staged, signed and checked (not installed):
 `/Users/batuhankaraca/rx16-build/out/claude-b61-20261115-131355` (b61 UUID `704FC011-B51A-3B03-9035-91C49C6BF118`, `install.py` check/--apply/--rollback;
 b60 would be kept as `EFI/OCT-SLEEP/Kexts/PB60SAVE`).
+
+### Codex's review of the staged b61 (12:27 UTC) and the fixes
+
+Codex found five gaps, all reproduced in isolation; each is fixed in its own commit:
+
+1. Canceled sleep could run a full bring-up (held queues, GRBM_STATUS 0, which proves no reset).
+   `bf55190`: `phxwaked` passes `wake`/`cancel`; held after a cancel is a failure (exit 10), never a bring-up.
+2. Only the gfx queue's re-adoption released held submissions; the compute queue kept its pre-sleep
+   `ready` bit and old ring, and the exported state claimed both adopted. Pre-existing. `ff06edb`: the
+   freeze marks adopted queues stale; release only when none is stale; exported bits exclude stale queues.
+   `test_resume_gate.py` (6 scenarios on the real `setPowerState`/`adoptQueue`); the earlier b61 fails it.
+3. The installer's `--rollback` refused a partially applied install. Rewritten: it classifies the kext slot
+   (untouched, swapped, between the two renames) and each file (old/new), refuses unknown states before any
+   change, never deletes a bundle, and a failed `--apply` rolls back by itself. `test_install.py` injects a
+   failure at all 9 apply steps and recreates every interrupted state; all end in exactly the old state.
+4. A failed `ioreg` query counted as "no accelerator" (exit 0). `bf55190`: any query failure is exit 2. Also,
+   per Codex, `phxboot-off` does not prove the desktop is off the GPU: the panel (PhxAMDFB) decides, and off the
+   panel a held/unknown GPU is "recovery deferred" (exit 75), logged by `phxwaked` as not-a-success, no restart.
+5. `stallprobe` exited 0 with partial results. `72dff6d`: burst/mark exit 10 on any partial job; `long`
+   reports a cut-short job as 11 so the recovery experiment states that expectation.
+
+All 14 regression programs pass (helper 26 cases, the installed b60 helper fails 23; daemon 19; resume 6;
+lifetime 62; contention 16). Re-staged at `/Users/batuhankaraca/rx16-build/out/claude-b61-20261115-133402` (b61 UUID `B2B8BA5A-D7C2-35CE-B450-44310124D2FC`, commit `72dff6d`); `install.py`
+check passed on the real ESP (state kext-ok, 0 of 5 files new). The earlier staging directory is marked
+superseded. Not installed.
