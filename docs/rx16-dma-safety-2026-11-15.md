@@ -1166,3 +1166,37 @@ was cut short. Linux marks such a job guilty and its context lost.
 
 Evidence: `/Users/batuhankaraca/rx16-build/out/claude-hang-20261115-125714` (`run_stall.py`,
 `run_h3.py`, `samples.jsonl`, per-client stdout/stderr/driver logs, `result.json`, `SHA256SUMS`).
+
+## b61: driver GPU state, wake decisions, back-pressure counters, reclaim probe (Claude), staged 2026-11-15
+
+Follows Codex's review order (B-45 and read errors first, then end-of-work data checks, then
+multi-client experiments). Separate commits:
+
+- `8ec55b7` **debug.phx_gpu_state** (b61): bits 1/2 compute/gfx queue adopted, 4 sleep drain, 8
+  submissions held for re-adoption, 16 DMA unsafe, 32 closed-client memory held, 64 valid. Published
+  under `gpuLock` at every queue/power transition; reading it touches no register.
+  `phx_gpu_freezes`/`phx_gpu_resumes` count the transitions; `phx_submit_waits`/`phx_submit_busy`
+  count submissions that waited for capacity and those refused after the 2 s budget (B-44 evidence).
+  The lifetime harness now asserts the exported state after sleep (`held|sleeping`) and after a wake
+  without re-adoption (`held`, the B-45 state); the contention harness asserts the counters.
+- `15f02f7` **wake helper** decides from that state (B-45) and treats unreadable state as failure.
+  Concretely, `phxctl regs` prints `0x02004: (error) 0x00000000` and exits 0 on a failed read, and
+  prints nothing when it cannot open the driver; the b60 helper took both as a running GPU and
+  exited 0 (Codex's finding, confirmed in `tools/phxctl/phxctl.c`). Exit codes: 3 state unreadable,
+  4 still sleeping 5 s after the wake, 5 accelerator present but queues neither adopted nor held,
+  6 DMA unsafe, 7 GRBM read failed/malformed, 8 held on a GPU that kept its power (retained-state
+  resume not implemented), 9 bring-up returned but the driver does not report both queues adopted
+  and nothing held. With startup OFF a held test GPU is only logged. `phxwaked` also runs the helper
+  on `kIOMessageSystemWillNotSleep`; its latch still blocks a second bring-up after a failure.
+- `ba13049` **debug.phx_reclaim_probe** (off by default): just before a reclaimed client's BO is
+  completed/released, outside `gpuLock`, only a BO starting with a 16-byte test marker is read, and
+  only the slot words its header declares; results in the log and `phx_reclaim_probe_hits/slots/good`.
+  `stallprobe mark allocated|host` writes such a buffer and holds 15 s so a supervisor can kill it with
+  work queued. As Codex noted, correct values support but do not alone prove the absence of early
+  release; they are read together with the hold/reclaim counters and messages.
+- `bb8a0da` startup helpers require b61; recorder samples the new counters (null on b60).
+
+All 13 regression programs pass (lifetime 62 scenarios, contention 16, wake helper 19, daemon 18).
+Kernel builds with the same seven warnings. Staged, signed and checked (not installed):
+`/Users/batuhankaraca/rx16-build/out/claude-b61-20261115-131355` (b61 UUID `704FC011-B51A-3B03-9035-91C49C6BF118`, `install.py` check/--apply/--rollback;
+b60 would be kept as `EFI/OCT-SLEEP/Kexts/PB60SAVE`).
