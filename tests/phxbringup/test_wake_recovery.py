@@ -142,6 +142,7 @@ static int fake_system(const char *command);
 #undef main
 static int wake_status, recovery_status, wake_calls, recovery_calls;
 static char events[64];
+static int fake_panel(void) { const char *v = getenv("FAKE_PANEL"); return v && *v == '1'; }
 static int fake_system(const char *command) {
     const size_t n = strlen(gScript);
     if (!strncmp(command, gScript, n) && command[n] == ' ') {
@@ -156,6 +157,7 @@ static int fake_system(const char *command) {
 int main(int argc, char **argv) {
     if (argc != 4 && argc != 5) return 2;
     wake_status = atoi(argv[1]); recovery_status = atoi(argv[2]);
+    gPanelOnGpu = fake_panel;
     /* argv[4]: one letter per callback, w = system has powered on, c = sleep called off */
     const char *seq = argc == 5 ? argv[4] : NULL;
     for (int i = 0; i < atoi(argv[3]); i++)
@@ -182,9 +184,10 @@ class DaemonCallbackTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def invoke(self, status, recovery=0, callbacks=2, sequence=None):
+    def invoke(self, status, recovery=0, callbacks=2, sequence=None, panel=False):
         extra = [sequence] if sequence else []
         result = subprocess.run([str(self.binary), str(status), str(recovery), str(callbacks), *extra],
+                                env={**os.environ, 'FAKE_PANEL': '1' if panel else '0'},
                                 capture_output=True, text=True, check=True, timeout=5)
         return result.stdout.strip(), result.stderr
 
@@ -226,6 +229,13 @@ class DaemonCallbackTests(unittest.TestCase):
         self.assertEqual(counts, '2 0 cw')
         self.assertEqual(log.count('recovery deferred'), 2)
         self.assertNotIn('refusing another GPU bring-up', log)
+
+    def test_deferral_with_the_panel_on_the_gpu_is_a_failure(self):
+        # a 75 from anything the helper ran must not skip recovery while the desktop needs the GPU (Codex)
+        counts, log = self.invoke(75 << 8, callbacks=2, sequence='ww', panel=True)
+        self.assertEqual(counts.split()[:2], ['1', '1'])
+        self.assertIn('panel is on PhxAMDFB: treating it as a failure', log)
+        self.assertIn('refusing another GPU bring-up', log)
 
     def test_failed_recovery_is_logged_without_retry(self):
         counts, log = self.invoke(1 << 8, recovery=1 << 8)

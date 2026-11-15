@@ -2,9 +2,10 @@
 # phxwake.sh wake|cancel -- after a system wake, or a sleep called off: if PhxBringup froze the GPU queues for the
 # sleep and the GPU came back in its power-on state (GRBM_STATUS reads 0 after a hibernation), bring it up again, then
 # let WindowServer back in. Called by phxwaked (LaunchDaemon local.phxwake); log /var/log/phxwake.log.
-#   Exit 0: nothing was held, or the GPU is back. 75: the GPU is held or its state unknown, but the desktop is not on
-#   it (no PhxAMDFB): recovery deferred, no restart. Anything else: failure; phxwaked then prepares a startup-OFF normal
-#   restart (B-43).
+#   Exit 0: nothing was held, or the GPU is back. 75: the GPU is held, unsafe or its state unknown, but the desktop is
+#   not on it (no PhxAMDFB): recovery deferred, no restart; only that branch exits 75, and phxwaked checks the panel
+#   itself before believing it. Anything else (2-10 own checks, 20 the bring-up failed): failure; phxwaked then prepares
+#   a startup-OFF normal restart (B-43).
 #   The driver's own state (debug.phx_gpu_state, b61) decides, not a register read alone: GRBM_STATUS cannot tell
 #   "never brought up", "frozen for a sleep" and "frozen but never powered off" apart (B-45). Held queues after a
 #   canceled sleep, or on a GPU that kept its power, are never brought up again here: no reset is proven.
@@ -48,13 +49,15 @@ s=$(gpu_state) || s=
 if [ "$on_panel" = 0 ]; then
     # The desktop is on the firmware framebuffer: only test programs can be using the GPU. Never restart for them.
     [ -e $G/phxboot-off ] && echo "GPU startup off (kill switch)"
-    if [ -n "$s" ] && ! (( s & (ST_SUSPENDED | ST_SLEEPING) )); then
-        echo "desktop not on the GPU, queues not held (state $s): nothing to do"; exit 0
+    if [ -n "$s" ] && ! (( s & (ST_SUSPENDED | ST_SLEEPING | ST_DMA_UNSAFE) )); then
+        echo "desktop not on the GPU, queues not held, DMA safe (state $s): nothing to do"; exit 0
     fi
     if [ -z "$s" ] && ! present PhxBringup; then
         echo "desktop not on the GPU, PhxBringup not loaded: nothing to do"; exit 0
     fi
-    if [ -n "$s" ]; then what="held (state $s)"; else what="state unreadable"; fi
+    if [ -z "$s" ]; then what="state unreadable"
+    elif (( s & ST_DMA_UNSAFE )); then what="DMA safety lost (state $s)"
+    else what="held (state $s)"; fi
     echo "desktop not on the GPU; GPU $what: recovery deferred to the next restart"
     exit $DEFERRED
 fi
@@ -89,8 +92,9 @@ t0=$(date +%s)
 MC=1 CS=1 ADOPT=1 GFX=1 AG=1 bash "$G/full.sh" kiqsched
 wake_bringup_status=$?
 if [ "$wake_bringup_status" -ne 0 ]; then
+    # never pass a child's status through: 75 is reserved for the deliberate deferral above
     echo "GPU bring-up failed (status $wake_bringup_status): leaving wake gates closed"
-    exit "$wake_bringup_status"
+    exit 20
 fi
 # Success is the driver's word, not the bring-up's exit status alone: every frozen queue adopted again, nothing held.
 s=$(gpu_state) || { echo "cannot read the driver's GPU state after the bring-up: leaving wake gates closed"; exit 3; }

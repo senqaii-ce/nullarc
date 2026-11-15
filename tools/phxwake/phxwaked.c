@@ -113,6 +113,17 @@ static void resumeClear(const char *why) {
 // "cancel": a canceled sleep proves no reset. Exit 75 means recovery deferred: the GPU is held or unknown but the desktop
 // is not on it; that is reported, never counted as success, and costs no restart.
 #define WAKE_DEFERRED 75
+// Whether PhxAMDFB, the framebuffer that puts the desktop on the GPU, is registered. A deferral is believed only when
+// this says no: an exit status alone could come from anything the helper ran. Tests replace it.
+static int panelOnPhxAMDFB(void) {
+    CFMutableDictionaryRef match = IOServiceMatching("PhxAMDFB");
+    if (!match) return 1;                                           // unknown counts as "on the panel"
+    io_service_t fb = IOServiceGetMatchingService(kIOMainPortDefault, match);   // consumes match
+    if (!fb) return 0;
+    IOObjectRelease(fb);
+    return 1;
+}
+static int (*gPanelOnGpu)(void) = panelOnPhxAMDFB;
 static void runWake(const char *event) {
     if (gRecoveryRequested) {
         stamp("previous wake failed: recovery already requested; refusing another GPU bring-up");
@@ -123,8 +134,11 @@ static void runWake(const char *event) {
     int status = system(command);
     if (status == 0) return;
     if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == WAKE_DEFERRED) {
-        stamp("GPU held or unknown, desktop not on it: recovery deferred to the next restart (not a success)");
-        return;
+        if (!gPanelOnGpu()) {
+            stamp("GPU held, unsafe or unknown, desktop not on it: recovery deferred to the next restart (not a success)");
+            return;
+        }
+        stamp("helper reported a deferral but the panel is on PhxAMDFB: treating it as a failure");
     }
     gRecoveryRequested = 1;
     char m[192];

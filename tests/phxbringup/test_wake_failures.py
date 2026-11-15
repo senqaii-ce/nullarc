@@ -95,12 +95,20 @@ exit "$status"
 
     def test_failure_after_matching_output_preserves_status_and_log(self):
         code, calls, log = self.run_script(BRINGUP_STATUS='42')
-        self.assertEqual(code, 42)
+        self.assertEqual(code, 20)
+        self.assertIn('status 42', log)
         self.assertIn('unfiltered diagnostic', log)
         self.assertIn('leaving wake gates closed', log)
         self.assertNotIn('sysctl -w', calls)
         self.assertNotIn('killall ', calls)
         self.assertNotIn('done in ', log)
+
+    def test_bringup_exit_75_is_not_a_deferral(self):
+        # 75 is reserved for the helper's own "desktop not on the GPU" branch (Codex)
+        code, calls, log = self.run_script(BRINGUP_STATUS='75')
+        self.assertEqual(code, 20)
+        self.assertNotIn('sysctl -w', calls)
+        self.assertNotIn('deferred', log)
 
     def test_success_does_not_require_matching_output(self):
         code, calls, log = self.run_script(BRINGUP_OUTPUT='initialization complete')
@@ -152,6 +160,12 @@ exit "$status"
         self.assertNotIn('phxctl ', calls)
         self.assertNoBringupOrGates(calls)
         self.assertIn('recovery deferred', log)
+
+    def test_dma_unsafe_off_panel_is_deferred_not_success(self):
+        code, calls, log = self.run_script(NO_PANEL='1', GPU_STATE=str(RUNNING | 16))
+        self.assertEqual(code, 75)
+        self.assertNoBringupOrGates(calls)
+        self.assertIn('DMA safety lost', log)
 
     def test_unknown_state_off_panel_is_deferred(self):
         code, calls, _ = self.run_script(NO_PANEL='1', NO_STATE='1')
