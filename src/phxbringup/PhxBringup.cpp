@@ -186,6 +186,7 @@ static int gMemCapMb = 6144;
 static volatile SInt32 gMemRefVis, gMemRefHi, gMemRefGtt, gMemRefCap, gMemRefHandles, gMemRefMaps, gMemRefPt,
     gMemRefAlloc, gMemRefHost, gMemRefLogged, gMemDeferred, gMemCloseBusy;
 static volatile SInt32 gDmaUnsafe, gTlbTimeouts, gMemQuarantined;
+static volatile SInt32 gMemDeadMaps, gMemDeadTotal, gMemMapWaits, gMemMapRefused;   // B-49 deferred unmapping
 static volatile SInt32 gMemQuarantineTotal, gMemReclaimed;
 static constexpr uint32_t kTlbTimeoutUs = 100000; // amdgpu's normal ACK budget, measured by elapsed time here
 static volatile SInt32 gTlbSlowAcks, gTlbMaxUs;
@@ -206,6 +207,10 @@ PHX_MEM_RO(phx_mem_ref_alloc, gMemRefAlloc, "BOs refused: the kernel had no memo
 PHX_MEM_RO(phx_mem_ref_host, gMemRefHost, "host imports refused: the client's import budget was full");
 PHX_MEM_RO(phx_mem_deferred, gMemDeferred, "BO frees deferred since boot (cumulative, not currently held BOs)");
 PHX_MEM_RO(phx_mem_close_busy, gMemCloseBusy, "clients closed while the GPU was still running their work after the wait");
+PHX_MEM_RO(phx_mem_dead_maps, gMemDeadMaps, "GPU mappings dropped by open clients but kept until the GPU retires their work");
+PHX_MEM_RO(phx_mem_dead_total, gMemDeadTotal, "GPU mappings whose removal was deferred since boot (B-49)");
+PHX_MEM_RO(phx_mem_map_waits, gMemMapWaits, "GPU mappings that waited for a dropped mapping's work to retire");
+PHX_MEM_RO(phx_mem_map_refused, gMemMapRefused, "GPU mappings refused: a dropped mapping over the range could not be removed");
 PHX_MEM_RO(phx_dma_unsafe, gDmaUnsafe, "1: DMA safety lost; submissions stopped and memory held until reboot");
 PHX_MEM_RO(phx_tlb_timeouts, gTlbTimeouts, "GPUVM invalidations without an acknowledgement");
 PHX_MEM_RO(phx_tlb_slow_acks, gTlbSlowAcks, "successful GPUVM invalidations taking at least 1 ms");
@@ -273,6 +278,8 @@ static struct sysctl_oid *const kMemOids[] = {
     &sysctl__debug_phx_mem_ref_cap, &sysctl__debug_phx_mem_ref_handles, &sysctl__debug_phx_mem_ref_maps,
     &sysctl__debug_phx_mem_ref_pt, &sysctl__debug_phx_mem_ref_alloc, &sysctl__debug_phx_mem_ref_host,
     &sysctl__debug_phx_mem_deferred, &sysctl__debug_phx_mem_close_busy,
+    &sysctl__debug_phx_mem_dead_maps, &sysctl__debug_phx_mem_dead_total, &sysctl__debug_phx_mem_map_waits,
+    &sysctl__debug_phx_mem_map_refused,
 };
 // Counts a refusal; the first few are logged with the calling process (externalMethod runs on the caller's thread).
 static void memRefused(volatile SInt32 *counter, const char *why, uint64_t size) {
@@ -418,6 +425,9 @@ public:
     IOReturn adoptQueue(const uint64_t in[6]);
     IOReturn claimAccel();
     bool gpuReady() const { return gq[0].ready || gq[1].ready; }
+    // Entering or in a system sleep: the queues stay "ready" (re-adopted after the wake) but the hardware is off
+    // limits. A hint for deferring; vmUnmap checks it again under gpuLock.
+    bool gpuParked() const { return suspended || isSleeping; }
     // a queue counts as adopted only if it was adopted again after the last sleep freeze
     void publishGpuStateLocked() const {
         publishGpuState(gq[0].ready && !gq[0].stale, gq[1].ready && !gq[1].stale, isSleeping, suspended);
@@ -634,6 +644,7 @@ private:
     void reapZombies(bool all);
     bool reapDeadMaps(uint64_t done);
     bool waitRetired(uint64_t seq);
+    void dropDeadCount();
     uint32_t nDead{0};
     // A BO freed while the GPU may still run this client's work: its memory is held until the GPU retires lastSeq,
     // as amdgpu keeps a BO until its fences signal. Releasing it at once let the GPU (and its L2's write-backs) land in
@@ -2346,7 +2357,9 @@ IOReturn PhxBringup::vmUnmap(uint32_t handle, uint64_t va, uint64_t size) {
         return kIOReturnNotReady;
     VmCtx &c = vm[handle - 1];
     IOLockLock(gpuLock);
-    if (!dmaSafe()) {
+    // Codex, b63 review: in or entering a sleep the TLB invalidation would reach a GPU that is powered down (or about
+    // to be); the entries and the pages behind them stay until the queues are adopted again after the wake.
+    if (!dmaSafe() || suspended || isSleeping) {
         IOLockUnlock(gpuLock);
         return kIOReturnNotReady;
     }
@@ -3341,9 +3354,18 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
 
 // Only after a successful vmidFree. Otherwise ownership belongs to the provider's
 // quarantine record; this client must neither release nor dereference those arrays.
+// The open-client gauge of dead mappings: a closed client's are cleared with its context (freeAll) or held with it
+// (quarantine, counted there).
+void IOAccelPhxNativeClient::dropDeadCount() {
+    for (; nDead; nDead--)
+        OSDecrementAtomic(&gMemDeadMaps);
+}
+
 void IOAccelPhxNativeClient::freeAll() {
-    if (quarantined)
+    if (quarantined) {
+        dropDeadCount();
         return;
+    }
     if (bos)
         for (uint32_t h = 1; h < PHXN_MAX_BOS; h++)
             if (bos[h].md)
@@ -3353,7 +3375,7 @@ void IOAccelPhxNativeClient::freeAll() {
     if (maps)
         for (int i = 0; i < kMaxMaps; i++)
             maps[i] = Map{};
-    nDead = 0;
+    dropDeadCount();
 }
 
 void IOAccelPhxNativeClient::closeVm() {
@@ -3670,7 +3692,7 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
     // One reading of the retired sequence decides both the mappings and the pages (B-49): a second, newer reading
     // could release pages whose dead mapping the first reading had left in place.
     const uint64_t done = owner->gpuReady() ? owner->gpuRetired() : 0;
-    const bool inFlight = lastSeq && (!owner->gpuReady() || done < lastSeq);
+    const bool inFlight = (lastSeq && (!owner->gpuReady() || done < lastSeq)) || (vmid && owner->gpuParked());
     if (inFlight) {
         // The GPU may still read or write it: its mappings stay (dead) until lastSeq retires, then reapZombies
         // removes them before it releases the pages. b62 removed the mappings here at once (E9's mapping-error write).
@@ -3680,6 +3702,8 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
                     maps[i].dead = true;
                     maps[i].deadSeq = lastSeq;
                     nDead++;
+                    OSIncrementAtomic(&gMemDeadMaps);
+                    OSIncrementAtomic(&gMemDeadTotal);
                 } else {
                     maps[i].used = false;   // never in a page table
                 }
@@ -3721,7 +3745,8 @@ bool IOAccelPhxNativeClient::boUnmapAll(uint32_t h) {
 }
 
 // B-49: removes the page table entries of every dead mapping the GPU has retired (deadSeq <= done). False when one
-// could not be removed (TLB invalidation failed, or DMA is no longer safe): the pages behind it must then stay held.
+// could not be removed (GPU parked for a sleep, TLB invalidation failed, or DMA no longer safe): the pages behind it
+// must then stay held, and its VA range must not be reused.
 bool IOAccelPhxNativeClient::reapDeadMaps(uint64_t done) {
     if (!maps || !nDead)
         return true;
@@ -3735,6 +3760,7 @@ bool IOAccelPhxNativeClient::reapDeadMaps(uint64_t done) {
             return false;
         m = Map{};
         nDead--;
+        OSDecrementAtomic(&gMemDeadMaps);
     }
     return true;
 }
@@ -3859,8 +3885,9 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
         // (bounded), and refuse with nothing changed if it does not retire.
         int freei = -1;
         for (int pass = 0; pass < 2; pass++) {
-            reapDeadMaps(owner->gpuReady() ? owner->gpuRetired() : 0);
+            const bool reaped = reapDeadMaps(owner->gpuReady() ? owner->gpuRetired() : 0);
             freei = -1;
+            bool blocked = false;       // deadSeq may be 0 (dropped while parked before any submission)
             uint64_t waitFor = 0;
             for (int i = 0; i < kMaxMaps; i++) {
                 if (!maps[i].used) {
@@ -3871,16 +3898,29 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
                 if (va < maps[i].va + maps[i].size && maps[i].va < va + v->map_size) {
                     if (!maps[i].dead)
                         return kIOReturnBadArgument;
+                    blocked = true;
                     if (maps[i].deadSeq > waitFor)
                         waitFor = maps[i].deadSeq;
                 }
             }
-            if (!waitFor && freei < 0 && nDead)
+            if (!blocked && freei < 0 && nDead) {
+                blocked = true;
                 waitFor = lastSeq;   // every dead mapping was made at or before lastSeq
-            if (!waitFor)
+            }
+            if (!blocked)
                 break;
-            if (pass == 1 || !waitRetired(waitFor))
+            // A dead mapping in the way that could not be removed (parked for a sleep, DMA unsafe): waiting cannot
+            // help. A failed removal elsewhere does not block this range; vmMap applies its own checks.
+            if (!reaped) {
+                OSIncrementAtomic(&gMemMapRefused);
+                return kIOReturnNotReady;
+            }
+            if (pass == 0)
+                OSIncrementAtomic(&gMemMapWaits);
+            if (pass == 1 || !waitRetired(waitFor)) {
+                OSIncrementAtomic(&gMemMapRefused);
                 return kIOReturnBusy;
+            }
         }
         if (freei < 0) {
             memRefused(&gMemRefMaps, "GPU map slot", v->map_size);
@@ -3901,10 +3941,12 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
             maps[i].size == v->map_size) {
             // B-49: in flight, the entries stay until lastSeq retires (reapDeadMaps); the BO itself stays alive (or
             // becomes a zombie of at least that seq), so they never point at released pages.
-            if (vmid && lastSeq && (!owner->gpuReady() || owner->gpuRetired() < lastSeq)) {
+            if (vmid && ((lastSeq && (!owner->gpuReady() || owner->gpuRetired() < lastSeq)) || owner->gpuParked())) {
                 maps[i].dead = true;
                 maps[i].deadSeq = lastSeq;
                 nDead++;
+                OSIncrementAtomic(&gMemDeadMaps);
+                OSIncrementAtomic(&gMemDeadTotal);
                 return kIOReturnSuccess;
             }
             if (vmid) {

@@ -37,7 +37,8 @@ methods = [
     'IOReturn IOAccelPhxNativeClient::doGemVa(',
 ]
 # B-49 (b63): deferred unmapping; absent from older sources, which the deferred-unmap scenarios then reject
-methods += [m for m in ['bool IOAccelPhxNativeClient::reapDeadMaps(', 'bool IOAccelPhxNativeClient::waitRetired(']
+methods += [m for m in ['bool IOAccelPhxNativeClient::reapDeadMaps(', 'bool IOAccelPhxNativeClient::waitRetired(',
+                        'void IOAccelPhxNativeClient::dropDeadCount(']
             if m in SOURCE]
 
 PRELUDE = r'''
@@ -82,6 +83,7 @@ constexpr int kIOMemoryMapperNone=0;
 static volatile SInt32 gDmaUnsafe, gTlbTimeouts, gMemQuarantined, gMemCloseBusy, gMemDeferred;
 static volatile SInt32 gMemQuarantineTotal, gMemReclaimed;
 static volatile SInt32 gGpuFreezes, gGpuResumes;
+volatile SInt32 gMemDeadMaps, gMemDeadTotal, gMemMapWaits, gMemMapRefused;
 static bool gWdtSuspended;
 static uint64_t gAliveNs;
 static void wdtStop(const char*){}
@@ -170,6 +172,7 @@ public:
  uint64_t ackAtNs=0;
  uint32_t ackMask=1u<<8;
  bool dmaSafe() const {return __atomic_load_n(&gDmaUnsafe,__ATOMIC_ACQUIRE)==0;}
+ bool gpuParked() const {return suspended||isSleeping;}
  bool gpuReady() const {return ready;}
  int published=-1;   // what debug.phx_gpu_state last saw (queue bits as one: both queues follow `ready` here)
  struct GpuQueue {bool ready=false,stale=false;} gq[2];   // only the sleep freeze's stale marks
@@ -230,11 +233,13 @@ public:
  bool ensureVmid() {return vmid!=0;}
  bool reapDeadMaps(uint64_t);
  bool waitRetired(uint64_t);
+ void dropDeadCount();
 };
 void phxClientRegister(IOAccelPhxNativeClient*,bool) {}
 void reset() {
  gDmaUnsafe=gTlbTimeouts=gMemQuarantined=gMemCloseBusy=gMemDeferred=0;
  gMemQuarantineTotal=gMemReclaimed=0;gGpuFreezes=gGpuResumes=0;
+ gMemDeadMaps=gMemDeadTotal=gMemMapWaits=gMemMapRefused=0;
  sleeps=delays=regWrites=releases=completes=failures=0;uncharged=0;sleepHook=nullptr;
  timeNs=readCostNs=0;gTlbSlowAcks=gTlbMaxUs=0;
  assert(!gpuDepth&&!clientDepth);metadataFrees=0;unlockHook=nullptr;releaseHook=nullptr;
@@ -304,7 +309,8 @@ int main() {
   assert(c.nZombies==2&&releases==0&&uncharged==0&&regWrites==0);++cases;}
  {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);IOExternalMethodArguments a{{1}};
   p.ack=false;p.done=10;c.bos[1]={&md,4096,0,0,nullptr,true};c.maps[0]={true,1,4096,4096};
-  assert(c.doBoFree(&a)==kIOReturnTimeout);   // retired: unmapped at once, and the failed flush keeps everythingassert(c.bos[1].md==&md&&c.maps[0].used&&c.hostUsed==4096);
+  assert(c.doBoFree(&a)==kIOReturnTimeout);   // retired: unmapped at once, and the failed flush keeps everything
+  assert(c.bos[1].md==&md&&c.maps[0].used&&c.hostUsed==4096);
   assert(gDmaUnsafe&&releases==0&&uncharged==0);++cases;}
  {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);IOExternalMethodArguments a{{1}};
   c.bos[1]={&md,4096,0,0,nullptr,true};c.maps[0]={true,1,4096,4096};
@@ -512,10 +518,10 @@ int main() {
   assert(p.ptes[1]==old);                       // UNMAP in flight: the entry stays
   v.handle=2;v.operation=PHX_AMDGPU_VA_OP_MAP;
   assert(c.doGemVa(&a)==kIOReturnBusy);         // never retires: the same VA is not handed to another BO
-  assert(p.ptes[1]==old&&!gDmaUnsafe);
+  assert(p.ptes[1]==old&&!gDmaUnsafe&&gMemMapWaits==1&&gMemMapRefused==1);
   interleavedProvider=&p;sleepHook=[](){interleavedProvider->done=10;};
   assert(c.doGemVa(&a)==0);sleepHook=nullptr;  // retires while the map waits: old entry removed, new one written
-  assert(p.ptes[1]&&p.ptes[1]!=old);
+  assert(p.ptes[1]&&p.ptes[1]!=old&&gMemMapWaits==2&&gMemMapRefused==1&&gMemDeadMaps==0);
   v.operation=PHX_AMDGPU_VA_OP_UNMAP;assert(c.doGemVa(&a)==0);assert(p.ptes[1]==0);   // retired: at once
   ++cases;}
  {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);IOExternalMethodArguments a{{1}};
@@ -547,6 +553,36 @@ int main() {
   assert(c.doBoFree(&a)==0);c.clientClose();            // closed in flight: quarantine takes the held pages
   assert(c.quarantined&&releases==0&&p.ptes[1]);
   p.done=10;assert(p.reapQuarantined());assert(releases==1);c.free();assert(releases==1);++cases;}
+ // Codex (b63 review): FREE in flight, the work retires, then the system sleeps. No TLB invalidation (MMIO) and no
+ // release while parked; both after the queues are adopted again.
+ for(int phase=0;phase<2;phase++){reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
+  IOExternalMethodArguments a{{1}};c.bos[1]={&md,4096,2,0,nullptr,false};c.maps[0]={true,1,4096,4096};
+  assert(p.vmMap(1,4096,&md,0,4096)==0);const uint64_t pte=p.ptes[1];c.lastSeq=10;p.done=0;
+  assert(c.doBoFree(&a)==0&&gMemDeadMaps==1&&gMemDeadTotal==1);p.done=10;
+  if(phase==0){p.isSleeping=true;}else{p.isSleeping=true;p.suspended=true;p.retiredAtSleep=10;}
+  const int writes=regWrites;c.reapZombies(false);
+  assert(regWrites==writes&&releases==0&&p.ptes[1]==pte&&c.nZombies==1&&gMemDeadMaps==1);
+  p.isSleeping=false;p.suspended=false;c.reapZombies(false);
+  assert(p.ptes[1]==0&&releases==1&&gMemDeadMaps==0&&regWrites==writes+1);++cases;}
+ // Parked and retired: an UNMAP is deferred, not refused, and its range is not reused while parked, even when it was
+ // dropped before any submission (deadSeq 0).
+ {reset();PhxBringup p;IOMemoryDescriptor m1,m2;m2.base=0x200000;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&m1,4096,2,0,nullptr,false};c.bos[2]={&m2,4096,2,0,nullptr,false};c.lastSeq=0;
+  phxn_gem_va v{};v.handle=1;v.operation=PHX_AMDGPU_VA_OP_MAP;v.va_address=0x11000;v.map_size=4096;
+  IOExternalMethodArguments g{};g.structureInput=&v;assert(c.doGemVa(&g)==0);const uint64_t old=p.ptes[1];
+  p.isSleeping=true;p.suspended=true;const int writes=regWrites;
+  v.operation=PHX_AMDGPU_VA_OP_UNMAP;assert(c.doGemVa(&g)==0);assert(p.ptes[1]==old&&regWrites==writes);
+  v.handle=2;v.operation=PHX_AMDGPU_VA_OP_MAP;
+  assert(c.doGemVa(&g)==kIOReturnNotReady);assert(p.ptes[1]==old&&regWrites==writes&&gMemMapRefused==1&&!sleeps);
+  p.isSleeping=false;p.suspended=false;
+  assert(c.doGemVa(&g)==0);assert(p.ptes[1]&&p.ptes[1]!=old&&gMemDeadMaps==0);++cases;}
+ // the gauge of dead mappings drops with a closed client, quarantined or not
+ for(int retired=0;retired<2;retired++){reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
+  IOExternalMethodArguments a{{1}};c.bos[1]={&md,4096,2,0,nullptr,false};c.maps[0]={true,1,4096,4096};
+  assert(p.vmMap(1,4096,&md,0,4096)==0);c.lastSeq=10;p.done=0;assert(c.doBoFree(&a)==0&&gMemDeadMaps==1);
+  p.done=retired?10:0;c.clientClose();assert(gMemDeadMaps==0&&c.quarantined==!retired);
+  if(!retired){p.done=10;assert(p.reapQuarantined());}
+  c.free();assert(releases==1);++cases;}
  printf("%d DMA lifetime scenarios passed (production method bodies, fake hardware).\n",cases);
 }
 '''
