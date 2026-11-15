@@ -1,0 +1,559 @@
+# RX16: DMA lifetime investigation, 2026-11-15
+
+Status: build 55 is a local candidate; it has not been installed or tested on the GPU.
+Base commit: `6b2c50887d25ba9b3bac4d4a25047626b036534a` (build 54).
+Full Claude archive remains at `/Users/batuhankaraca/Claude-Codex-Aktarim/20261115-012235`.
+This note supplements the archive and does not replace any raw record.
+
+## Test A evidence
+
+At 01:40:52 CET, the most recent reboot was still 00:39 and the most recent reset log entry was
+00:39:36. The heartbeat advanced to 01:40:51. `/Users/Shared/gpu/phxboot-off` remained present and
+phxboot's latest startup reported `kill switch present: nothing to do`. This gives approximately
+61 minutes without a logged reset, versus the preceding approximately 3–4 minute crash intervals.
+It supports investigating the acceleration path, without identifying one component or excluding
+hardware/power interactions. C6 and guard state were confirmed in the historical 00:44 output;
+After Full Access was enabled, live checks confirmed C6=0, watchdog=1 and code-guard hits=0.
+Test A ended deliberately at 01:52:04 CET when Test B began, after **72 min 34 s** without reboot.
+
+Selected raw logs and observation metadata are preserved in
+`/Users/batuhankaraca/rx16-build/out/codex-dma-20261115/`.
+
+## Confirmed source defects and candidate behavior
+
+- `vmFlushTlb` previously stopped polling after approximately 1 ms without reporting a missing ACK.
+  It now returns failure, records a counter, and latches `debug.phx_dma_unsafe`.
+- `vmidFree` previously cleared/recycled the context after a bounded wait even if work remained.
+  A failed drain or invalidation now retains the context, page tables and client memory until reboot.
+- A full deferred-BO list previously forced release of unfinished BOs. It now returns an error before
+  changing the requested BO's ownership, mappings or accounting.
+- Ordinary deferred reclamation no longer treats an unavailable GPU as proof of completion.
+- A partially failed `vmMap` previously left its mapped prefix behind after the caller dropped the
+  map record. That prefix is now removed and invalidated before returning the error.
+- Client close now takes the client lock before draining its context. Further requests and waits
+  that reach cleanup after closing are rejected.
+
+Diagnostics: `debug.phx_dma_unsafe`, `debug.phx_tlb_timeouts`, `debug.phx_mem_quarantined`.
+A safety stop records an IOLog message and a flight event. It stops new GPU submissions and queue
+adoption, and rejects new BO allocations/imports. It does not implement GPU reset or per-process
+recovery. Retained pages remain charged against the existing memory budget and stay wired until
+reboot. On an accelerated desktop, stopping all GPU submissions can still make the desktop unusable.
+This is containment of uncertain DMA ownership, not a guarantee that WindowServer survives.
+
+## Validation
+
+`python3 tests/phxbringup/test_dma_lifetime.py` compiles actual method bodies extracted from the
+production source with fake registers, fences, locks and memory descriptors. Twenty scenarios
+passed with AddressSanitizer and UndefinedBehaviorSanitizer: immediate/delayed/missing ACK,
+normal and timed-out context close, free without clientClose, a full deferred list, failed unmap,
+missing GPU, completed and pending fences, failed-map rollback and normal map/unmap.
+These tests do not model concurrent CPUs, IOKit termination, cache coherence, real GPU execution,
+or correctness of the existing lock-free global fence tracking.
+
+Builds of both HEAD and the candidate succeeded with MacKernelSDK. Both produced the same seven
+existing compiler warnings; the candidate adds no undefined symbols relative to HEAD. Info.plist
+passed `plutil -lint`; the diff passed whitespace validation. Build logs, patch, candidate kext,
+rebuilt baseline kext and SHA-256 manifest are in the artifact directory. The rebuilt baseline is
+not a backup of the currently installed EFI binary.
+
+## Remaining investigation and next live test
+
+1. Full Access and cached sudo now work. Live build 54, C6=0, watchdog=1, code guard=1/hits=0,
+   firmware framebuffer, no PhxAMDFB or NMXAccel, zero GPU BO memory/faults were verified before Test B.
+2. Preserve the currently installed kernel binary
+   before any installation. Do not run the historical deployment scripts unchanged: their rollback
+   target is build 49, and they select the first ESP rather than deriving it from the boot disk.
+3. Test B started at 01:52:04 CET using installed build 54, without changing C6 or AVX settings:
+   firmware framebuffer/WindowServer remains unaccelerated; only the built-in test processes get
+   Metal access. Keep the startup kill switch. Verify absence of PhxAMDFB and the headless accelerator
+   state, then run a small GPU test and record results before heavier workloads. This run also
+   corrects known physical-address mismatches below; it is not a clean test of display isolation alone.
+4. Prepare the bring-up commands with absolute paths and explicit error handling after inspecting
+   live state. The existing `full.sh` uses `~/gpu`, schedules a reboot and cancels shutdown processes;
+   it must not be invoked blindly from this user's Codex environment.
+5. If Test B is stable, separately isolate the display/copy path. Evaluate the candidate build in a
+   separate run with the same workload so code changes and acceleration modes are not confounded.
+
+Unresolved: the lock-free `gpuRetired`/queue-history concurrency; VA unmapping while submitted
+work still references it; BAR accesses that may stall CPU cores; real acknowledgement semantics
+and timing; recovery of a poisoned context; correctness of the CPU-slot flight recorder under
+preemption/migration. No claim that the recorded panics were caused by any one of these.
+
+The original code-text guard observes only mach_kernel __text at intervals; a zero count does not
+exclude corruption of data, stacks, page tables or short-lived code corruption. CPU-indexed flight
+slots are clues, not definitive evidence that the named function caused the hang.
+
+Reference checked: Linux amdgpu's `gmc_v11_0_flush_gpu_tlb` also requests invalidation and polls the
+VMID ACK, with explicit timeout reporting:
+https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/gmc_v11_0.c
+
+## B-36: installed bring-up uses another machine's addresses
+
+Live PhxBringup reports MC base `0x8000000000`, physical base `0x340000000`, size `0x100000000`
+(4 GiB). Source and disassembly of the installed mesboot confirm a hard-coded physical base
+`0x6A0000000`. Its GART PTE upper word is 6 instead of the RX16's 3. The old root is consequently
+`0x6A2400000`, whereas this machine needs `0x342400000`. The system aperture also described 6 GiB,
+and scratch/fault-default addresses were copied from a Linux trace rather than owned memory.
+
+Installed bringup5.sh sends TMR MC address `0x8008000000` / size 64 MiB but passes the physical
+address `0x6A0C000000`. For the same offset this RX16 needs `0x348000000`. The kext forwards those
+raw words unchanged. The patched test preserves firmware loading order and placement, but derives
+the physical words from the live layout. PSP accepted the corrected TMR and all 17 firmware loads.
+
+The new mesboot reads and validates the driver properties, builds every GART entry for that layout,
+sizes the aperture accordingly, and reserves a zeroed scratch page at carve-out offset `0x0F100000`
+(after the flight recorder, below the 256 MiB BAR limit). It stops on IOKit failures, a missing GART
+ACK, failed MES fences, or failed queue self-tests, before adopting unusable queues.
+The build-54 driver's fault-page setup later replaces the fault default with its own wired page.
+The source `bringup5.sh` now obtains the same layout before scheduling its legacy reboot timer,
+derives TOC/TMR MC words and TMR physical words, and uses `PHX_GPU_DIR` (default
+`/Users/Shared/gpu`). Both it and the new mesboot must be deployed together. The original installed
+bootstrap and mesboot remain unchanged during this experiment; the one-shot helper performed
+Test B using the separately built binary. The legacy bootstrap's other error/timer handling is
+outside this patch; use the logged helper for this RX16 experiment instead of invoking full.sh.
+
+`tests/phxbringup/test_mesboot_layout.py` exercises the production layout validation and GART
+function with fake register writes under ASan/UBSan: all 32,768 PTEs, root, aperture and default page
+for RX16/4 GiB and the old/6 GiB layout; the SYSTEM-PTE option; invalid layouts; and missing ACK.
+These checks pass. They do not prove hardware correctness or explain prior panics by themselves.
+The actual bootstrap address-calculation block is also tested with mocked layout output for two
+physical/MC bases; missing output aborts before any hardware call or reboot timer.
+
+`tools/phxctl/rx16_headless_test.py` performs read-only preflight by default; `--run` preserves the
+old scripts/tools/allow-list, restricts Metal to built-in tests and records each operation with fsync.
+It uses absolute paths and an explicit environment, checks command and firmware responses, leaves
+SDMA halted, keeps phxboot-off, and never arms the display or writes NVRAM. Original installed
+scripts/tools are under the artifact directory's `test-b/before/` with SHA-256 hashes.
+
+At 01:52:07 initialization completed: GART ACK=1; MES fences/status passed; compute scratch/test
+values `deadbeef/feedf00d`, graphics `deadbeef/6f7a6f7a`; both adoptions and claim returned success.
+GRBM was `0x0000302c` and CP_STAT zero after the graphics self-test. Headless publication and Metal
+workload results are recorded separately. No claim that B-36 caused the CPU panics yet.
+
+Headless publication was confirmed at 01:53:08 (`debug.nmxaccel_headless=1`, `nvaccelfb=0`,
+`nvaccel_iop=0`, no PhxAMDFB). Initial `mtlprobe list`, compute and render all returned success.
+Compute: 4096/4096 correct; render: 32640 red / 32896 blue / 0 other pixels, completed without error.
+The public MTLDevice description prints `headless=0`; the kernel headless mode and display ownership
+are verified separately rather than inferred from that API description.
+
+The Codex daemon restarted around 01:55:49. The computer did not reboot (boot time remained
+00:39:30), and the last nine recorded cycles had passed. The observer alone was resumed from its
+saved cycle counter, with a boot-identity check and a single-observer lock. GPU setup was not
+repeated. Final workload counts/results must come from `test-b-workloads.jsonl`.
+
+## Completed Test B observation
+
+The observer finished at **02:04:00 CET**: **40 compute + 40 render runs passed** in addition to
+the initial list/compute/render checks. The GPU had been initialized for **11 min 56 s** with no
+reboot. There were approximately ten minutes of scheduled repeated checks, with a short observer
+interruption during the Codex daemon restart. This is a small-workload smoke test, not sustained
+stress or a full desktop stability result.
+
+All 40 post-cycle samples showed GPU BO bytes=0, close-busy=0, deferred=0, GPUVM faults=0,
+kernel-text hits=0, watchdog=1, headless=1, framebuffer acceleration=0 and IOSurface display
+copy=0. The peak BO allocation stayed at 14,372,864 bytes. WindowServer stayed at PID 203.
+The observer exited normally. No new kernel was installed: build 55 remains a separate candidate.
+
+Current state is headless Test B, with Metal access restricted to built-in probes. The installed
+startup scripts and mesboot remain the backed-up originals, and startup remains disabled by
+`phxboot-off`; reboot therefore returns to Test A. Do not remove that marker to test the address
+fix: the source bootstrap/mesboot pair has not been installed. The live test used the explicit
+candidate path recorded in `test-b/bringup.log`. The prior allow-list is in `test-b/before/`.
+
+Conclusion: the hard-coded address mismatch is confirmed and corrected in the tested setup.
+This run supports continuing with corrected addresses, but does not distinguish address changes
+from display isolation as the reason it stayed up. The accelerated WindowServer/copy path and
+build-55 containment behavior still require separate hardware runs. Preserve this baseline and
+avoid enabling both at once.
+
+## Retrospective crash/logging audit (02:07 onward)
+
+Evidence snapshot: `/Users/batuhankaraca/rx16-build/out/crash-audit-20261115-0207/`.
+Four original Kernel panic reports were decoded (they contain consecutive JSON objects, not a
+single JSON document), with summaries and disassembly saved alongside the originals. The on-disk
+kernel UUID matches all four reports: `39CC2C26-3F72-3565-89C4-94DFE36DFDF2`. This validates the
+binary comparison, not the actual instruction bytes present in RAM at the instant of each panic.
+
+### Two observed failure modes
+
+1. **WindowServer GPU wait, 00:10.** The stackshot sampled 00:10:24–00:10:30, and the watchdog report
+   at 00:10:34 states its main thread had not checked in for 40 seconds. UUID-matched symbolication
+   of the installed NVMTLDriver and libvulkan_radeon shows the main thread in
+   `setFragmentTexture:atIndex:` → `nvmtl_surface_in_for_cb` → `nvmtlSurfaceIn` →
+   `nvmtl_vk_image_host_xfer` → `nvmtl_vk_submit_wait_at` → `nvmtl_vk_submit_finish` →
+   `vk_common_WaitForFences` → sync-object wait → `acd_kext_wait_seq` → IOKit.
+   The `nvmtl.execution` thread is also in the fence-wait chain. This directly establishes a GPU
+   completion wait blocking the compositor; it does not identify which shader or mapping first
+   stalled the GPU. At 00:09:54/00:10:55 GPU busy was 99%, hang-kill count rose 1→2, and the
+   WindowServer PID changed 203→3354. The registered fault status was zero in those snapshots;
+   sampled zero status alone does not rule out an earlier fault.
+   The source's default WindowServer wait budget is 5 s, but `nvmtl_vk_submit_finish` gives up after
+   ten budgets (50 s), using 10 s wait slices. That default exceeds the observed 40 s watchdog
+   window. Historical environment overrides are not captured, so the actual budget for that
+   process cannot be established from this alone. Reducing the timeout without safe resource
+   retention and recovery is not a sufficient fix.
+
+2. **Kernel/CPU failures.** The 13 Nov report faults at `_interrupt+0x12a` (file bytes decode to
+   `movq %rax,%r15`) with a data write page fault. The 14 Nov 15:14 report is a spinlock timeout
+   with owner printed as `0x2200000022`, active CPU -1, and incomplete NMI acknowledgements.
+   The 23:18 report faults at a function prologue `pushq %r12`, with CR2=0x52 and read-fault flags,
+   inconsistent with the stack write implied by those on-disk bytes and its recorded RSP.
+   The 15 Nov 00:17 report faults at `_thread_run_queue_remove+1`, whose file bytes are
+   `48 89 e5` (`movq %rsp,%rbp`), with invalid opcode; NMI pending on CPUs 0/2 is reported during
+   panic collection. The last two reports share the kevent/workqueue path. These are inconsistent
+   instruction/trap-state observations, not evidence that Terminal or corespotlightd caused the
+   corruption. Memory/control-state corruption, CPU/cache/platform behavior, and kernel patching
+   remain possibilities. The known DMA/address defects are strong investigation targets, but the
+   reports do not name the writer or establish that the on-disk bytes were executing unchanged.
+
+Dates in panic filenames are **report/capture times**, not reliable wall times for the first fault.
+For example, the 23:18 report follows the 23:17:06 end of both userspace logs, and the 00:17 report
+follows their 00:16:53 end. The flight records have matching previous-boot uptimes (~212 s and
+~318 s). `bootWallSec` is recorded when flight initialization runs, whereas event times are measured
+from kernel boot, so adding them naively introduces the initialization delay. Use a true boot-time
+anchor and monotonic event timestamps for future correlation.
+
+### What the logging does and does not establish
+
+- Disk logging uses full synchronization for the main telemetry and heartbeat, and fsync for reset
+  and decoded flight records. This is useful durability effort; it cannot write after a hard hang.
+- The reset register distinguishes mechanisms (watchdog, CPU-shutdown, requested reset). A watchdog
+  bit identifies what eventually reset the machine, not why it initially froze. MCA inspection is
+  on the boot CPU after reboot, not a preserved all-core machine-check dump; `no valid bank` cannot
+  exclude hardware faults.
+- **Duplicate records:** 16 decoded flight entries represent 12 distinct prior boot identities;
+  four were repeated when the logging daemon restarted. These are previous boots, not necessarily
+  12 crashes. Examples: 23:18:04/23:31:15 and 00:17:56/00:21:43 are the same prior records.
+  `last_reset()` currently appends on every daemon start and does not deduplicate by boot identity.
+- **Scope ambiguity and races:** `display pipe copy` surrounds the whole `performTransaction`,
+  including setup/early exits/synchronization, rather than just the copy instructions. Both recorder
+  implementations index slots by CPU/APIC, with unconditional end/clear and no ownership token or
+  nested-scope handling. An older scope can erase a newer occupant after preemption/migration.
+  In the 00:34:02 decoded record the *same thread* appears in APIC 0 and 4 slots, at +167.312 and
+  +167.278 s. Those markers are clues with ambiguous ownership, not two independently proven
+  stuck copies or a definitive guilty CPU.
+- Event indexes reserve entries before their fields are complete; there is no commit sequence or
+  checksum to identify an interrupted/torn final event. The decoder keeps only the last 40 bring-up
+  events and 12 accelerator events in an 8192-byte string, then clears the previous raw record.
+  Frequent submit/bind events can leave only a fraction of a second in the decoded history.
+  There is **no off-by-one finding** in the reservation index: OSIncrementAtomic64 returns the old
+  value, as documented in the local SDK and Apple's OSAtomic header.
+- **Missing diagnostic fields:** the main logger does not persist ktext on/hits/last, GPUVM
+  faults/last fault, C6 state, or watchdog state as regular samples. New build-55 safety counters
+  are also not included. Consequently a zero counter read in the current boot says nothing about
+  a prior boot. The text guard was introduced after the 00:17 panic and cannot retrospectively
+  clear that event; it watches only kernel text at intervals, not data/stacks/page tables.
+- The nominally independent heartbeat performs IORegistry queries, subprocess waits and full disk
+  sync before recording some ticks. Its loss is not proof that every CPU stopped. The separate
+  alive thread proves that that thread runs; it does not prove WindowServer or the logging thread
+  is healthy. The busy-hang trigger counts samples, whose spacing can exceed one second, rather
+  than measuring three seconds of continuous hardware state.
+
+### Prioritized diagnostic changes
+
+Record a true boot identity/epoch, monotonic timestamp, loaded-build/configuration identity and
+all safety counters; deduplicate prior-flight dumps by prior-boot identity. Keep the simple heartbeat
+separate from IORegistry/device probing. Preserve a raw previous-flight snapshot before clearing it,
+add committed sequence/generation/ownership to records, and split display scopes into wait/map/copy
+phases. Reserve history for faults and lifecycle transitions rather than allowing submits to overwrite
+everything. Correlate BO allocation/unmap/free with PID/context, fence retirement and invalidation
+ACK so that an unsafe release can be distinguished from an unrelated instruction-state failure.
+The live daemon and kernel were not changed during this audit; these are documented requirements,
+not claims of installed fixes.
+
+Primary reference for the checked atomic-return semantics:
+https://github.com/apple-oss-distributions/xnu/blob/main/libkern/libkern/OSAtomic.h
+
+Address/register references checked:
+- https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/gfxhub_v3_0.c
+- https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/amdgpu_psp.c
+
+
+## Applied fixes, 2026-11-15 02:40 CET
+
+The earlier candidate/audit-only statements above describe their timestamps. This deployment
+has now replaced the installed files, with verified original backups in
+`/Users/batuhankaraca/rx16-build/out/fixes-20261115-0226/before`.
+
+- `EFI/OCT-SLEEP/Kexts/PhxBringup.kext`: b56, containing b55 DMA retention/invalidation
+  safeguards and flight recorder v2. The exact installed b54 also remains beside it as
+  `PhxBringup.b54-backup`. The EFI partition was derived from the boot volume's physical
+  store (`disk0s1`), not from the removable Ventoy disk. OpenCore and Limine configs unchanged.
+- `/Library/Extensions/PhxAccel.kext` and its rebuilt, inspected Auxiliary KC: matching
+  flight writer, shared cached ownership locks, event commit sequences and display phases
+  (0 transaction, 1 surface wait, 2 source map, 3 destination setup, 4 copy, 5 accounting).
+  Nested entries are skipped and counted instead of overwriting an existing owner. The slot
+  identifies the CPU at entry, not necessarily the CPU at a later hang. This is not a full
+  nested-stack recorder. Slots can still contain incomplete entry metadata after sudden reset.
+- Raw flight evidence: complete immutable previous 1 MiB snapshot exposed as
+  `debug.phx_flight_prev_raw`, persisted under `/var/db/rx16-evidence/<boot UUID>/` with SHA256.
+  Allocation failure leaves previous UMA evidence intact and prevents the new accelerator
+  writer from modifying it. v1 decoding remains available, but cannot retroactively repair
+  its absent commit/ownership information. `tools/phxctl/decode_flight.py` reads the full
+  raw history, verifies v2 sequence commits and reports incomplete entries explicitly.
+  The ring remains finite; no dedicated critical-event ring or full BO lifecycle trace yet.
+- Recorder v7 is live at `/usr/local/libexec/rx16_karakutu.py`. Separate JSONL heartbeat,
+  telemetry and environment streams contain boot UUID, epoch, process monotonic time,
+  comparable Mach uptime, driver identity/configuration, C6/watchdog, ktext and GPUVM fields,
+  plus new DMA counters when available. Missing counters are null on b54. Previous boot
+  evidence is written once per current boot. Driver/MMIO probing was removed from heartbeat;
+  the old automatic busy-triggered MMIO dump is disabled. Disk stalls can still delay a
+  durable heartbeat, so its absence alone is not proof of a total CPU hang. The existing
+  opt-in C6/watchdog policy is preserved. Legacy text logs were not truncated or replaced.
+- `/Users/Shared/gpu/phxctl/mesboot`, `bringup5.sh`, `full.sh`, `phxboot.sh` and new
+  `phx_checked.py`: use verified RX16 physical layout, preserve command errors, check
+  PSP/IOKit/SMU results and truncated firmware, stop failed setup/claim, and keep full output.
+  No HOME override, silent tail pipeline or global `killall shutdown` remains in this chain.
+  Bring-up requires the existing hardware watchdog and refuses an already active accelerator.
+- Installed Metal plugin UUID `B4E24664-AF31-316D-8D8C-ADD424973104`: WindowServer's entire
+  fence wait is bounded by its <=5 s budget with <=250 ms slices, including environment
+  overrides. It retains uncertain in-flight resources on timeout. This assumes the lower
+  driver returns from its timed wait; it is not hardware reset or guaranteed desktop recovery.
+- Next boot runs the read-only `com.rx16.postbootcheck` daemon, writing
+  `/var/log/rx16_postboot.json` with b56/flight/raw snapshot/guard acceptance. It does not
+  initialize the GPU. The headless-test helper now requires b56 and zero safety counters.
+
+Validation: 20 production DMA-lifetime scenarios under ASAN/UBSAN; production GART/layout
+checks; real wait-loop fake-clock tests; nested/migrated recorder scopes, wrap/incomplete commits
+and concurrent lock ownership; bootstrap failure propagation; logger deduplication and independent
+heartbeat; raw decoder v1/v2 tests. Kexts compile with no new undefined symbols; PhxBringup keeps
+its baseline 7 warnings, PhxAccel has 0. Plugin baseline/new both have 336 existing warnings.
+Kext/plugin signatures verify. Auxiliary KC includes PhxAccel and the existing AppleHDA entries.
+New installed plugin passed 5 compute and 5 render probes on still-running b54; GPUVM faults,
+ktext hits, outstanding BOs, deferred frees, close-busy and hang kills stayed zero.
+
+**Pending:** the live kernel is still b54 from 00:39:30. The new b56/PhxAccel code has not yet
+run on hardware. Reboot is required before claiming that validation. `phxboot-off` and the
+tests-only allow list remain active, WindowServer remains pid 203 on the firmware framebuffer.
+The last test results do not establish that historical kernel panics have been cured. No forced
+reboot was issued. `rollback.py` in the deployment directory verifies backups by default and
+restores original drivers with `sudo .../rollback.py --apply`; recorder/address fixes stay installed
+and GPU startup stays disabled. Original Claude archives and user ZIP were not modified.
+
+## First b56 boot verification, 2026-11-15 02:43 CET
+
+The user restarted normally. Boot UUID `90D91CA1-30D1-4486-88A9-AB53C37B6F90`
+started at 02:43:17 CET. IORegistry reports build 56 and flight-ready=true.
+Loaded kext UUIDs match the installed candidates: PhxBringup
+`5C057632-D346-312A-ACE6-7B3F4CBA0B57`, PhxAccel
+`F50399CB-BE76-3395-8DA7-0AF47E433998`. No new kernel panic was found.
+
+The initial checker exposed a sequencing bug: PhxBringup registers its memory/DMA/PM
+BSD counters only on the first user-client connection. Reading counters before that
+returns missing OIDs, even with b56 successfully loaded. A nonprivileged `mesboot layout`
+connection, which only reads registry properties and Hello and does not initialize the GPU,
+published the counters. They are all zero; C6=0, watchdog=1 and ktext guard=1.
+The original checker then produced `passed=true` at 02:45:23. Its source has been corrected
+to make the diagnostic connection first and label its scope `boot_guards_and_logging`.
+Regression tests exercise lazy counter registration and reject a wrong build, truncated raw
+snapshot or nonzero DMA-stop counter. Privileged installation awaits renewed sudo authentication.
+
+The raw snapshot is exactly 1,048,576 bytes, SHA256
+`2f19886ca56185ca7d97354efc879825c1394fc18ef1053029ee060763d43ff3`.
+It contains previous boot #7, v1 (the expected b54-to-b56 transition), its last 4096
+bring-up events and no active slots. New v2 event commit semantics are not retroactively
+available for this v1 snapshot. The new shutdown-stall report sampled 02:42:53–54,
+after two seconds of shutdown delay; it includes surviving userspace processes and
+ordinary wait stacks, not a new kernel-panic report or proof of a GPU stall.
+
+Evidence is in `/Users/batuhankaraca/rx16-build/out/postboot-20261115-0244`.
+GPU startup remains disabled and NMXAccel/PhxAMDFB services are absent. The headless
+test's preflight was also corrected: display counters do not exist until accelerator claim;
+verify absence of the services before bring-up, then wait through the existing 60-second
+headless-publication timer and require headless=1/display arming=0 before workloads.
+The first live b56 GPU workload test is still pending; passing boot guards does not count
+as GPU/desktop stability validation.
+
+
+## b56 live GPU validation completed, 2026-11-15 02:58 CET
+
+Sudo authentication was renewed by the user. The corrected post-boot checker was installed
+atomically with its previous version backed up; the installed hash matches the tested source.
+It returned PASS immediately at 02:52:51, including the layout and boot-only scope. No additional
+kernel replacement or reboot was needed for this checker fix.
+
+The guarded helper verified b56, the RX16 layout, AC power, disabled startup/display arming,
+zero safety counters and firmware hashes identical to the earlier successful b54 experiment.
+Firmware, GART ACK, compute/gfx queue self-tests and claim succeeded at 02:53:02.
+The initial tool turn was interrupted by the user while the helper was running; the resumed
+turn inspected the existing process and log, and did not repeat GPU initialization. The normal
+60-second headless publication timer completed at 02:54:02.
+
+- Two initial probes (one compute, one render) passed and reported native ABI build 56.
+- Then 40 sequential compute + 40 sequential render probes passed across 200 seconds.
+- Five batches of four simultaneous clients (two compute + two render each) also passed:
+  another 20 workloads. Total: **102 successful workloads**, including the two initial probes.
+- The measured 100-workload phase lasted 202.5 seconds. All runs checked
+  actual compute output or rendered pixels, not merely process exit status.
+- DMA unsafe, TLB timeouts, quarantined clients, GPUVM faults, ktext hits, deferred BOs,
+  close-busy and hang-kill counters stayed zero at the recorded checkpoints. Held client BO
+  bytes returned to zero after every batch; peak was 44732416 bytes.
+- No new Kernel/WindowServer report, reboot or WindowServer PID change; pid 203 persisted.
+  Headless=1, nvaccelfb=0, nvaccel_iop=0, C6=0, watchdog=1, ktext guard=1 throughout workloads.
+- Maximum GPU temperature sampled at the checkpoints was 51.62 C; these are samples,
+  not a guaranteed capture of instantaneous peak temperature.
+- A small read-only BAR aperture sample verified the current flight record is v2/boot #8,
+  its initialization time anchor is valid, and eight completed event payloads have stable
+  matching commit sequences before and after reading. Event drops were zero. Nested-slot
+  skips are nonzero (24986 at the sample), as expected when an outer SMU scope owns a CPU
+  slot while its internal MMIO operations attempt to record; these are instrumentation skips,
+  not GPU errors. This validates a sample, not an atomic snapshot of the whole live ring.
+- The previously preserved v1 raw record remained durable with its SHA256 verified; no second
+  reboot was used to manufacture a v2 previous-record result.
+
+All evidence, exact source snapshots, per-workload outputs, recorder samples and hashes are in
+`/Users/batuhankaraca/rx16-build/out/b56-validation-20261115-0252`.
+The completed observer exited; there is no background workload generator left running.
+GPU startup remains disabled and the allow-list admits built-in test tools only. The GPU is
+initialized headlessly in this boot; WindowServer stays on the firmware framebuffer.
+
+This establishes successful b56 boot, normal DMA mapping/invalidation/retirement paths under
+sequential and concurrent test clients, and working diagnostics. It does **not** establish
+long-duration stability, safe hardware reset after a forced hang, accelerated desktop/display
+copy correctness, sleep/wake behavior, or a definitive common cause for the historical panics.
+
+## IOSurface transfer validation, 2026-11-15 03:13 CET
+
+New `tools/mtlprobe/surfaceprobe.m` changes every input pixel and IOSurface seed,
+samples that texture in a fragment shader, renders to another IOSurface, waits for completion,
+and checks every output pixel on the CPU. It uses the already allowed `mtlprobe` executable name;
+neither global Metal access nor display acceleration was enabled. Each surface is 257x193 BGRA.
+The 1152-byte row pitch selects the GPU copy fallback through
+`nvmtl_vk_image_host_xfer`, matching the historical WindowServer fence-wait path;
+1280-byte rows select direct host import. Driver logs confirm both routes.
+
+After two 2-second smoke tests, both variants ran concurrently for 300 seconds each:
+
+| Row bytes | Frames | Pixels checked | Longest observed frame |
+|---|---:|---:|---:|
+| 1152, copy fallback | 12711 | 630478311 | 3.388 ms |
+| 1280, direct import | 12902 | 639952102 | 2.403 ms |
+
+Total: 25613 frames and 1270430413 checked pixels. Frame timing includes CPU writing,
+encoding, waiting and verification, excludes the intentional 20 ms pacing sleep, and is not
+a desktop FPS benchmark. Sampled held BO memory stayed at 26152960 bytes while both
+clients ran and returned to zero on exit. DMA-unsafe, TLB timeout, quarantine, GPUVM fault,
+ktext-hit, hang-kill, close-busy and deferred-free counters remained zero. WindowServer pid 203
+and the boot UUID were unchanged; the supervisor detected no new crash report. Both workers
+and their supervisor exited. This is a targeted five-minute test, not long-duration stability
+or proof of timeout recovery, accelerated display correctness, or a common panic root cause.
+
+Evidence, driver logs, probe source/binary and results:
+`/Users/batuhankaraca/rx16-build/out/surface-validation-20261115-0306`.
+
+## Prepared one-boot desktop test (not armed)
+
+The installed `phxboot.sh` now supports an explicit `phxboot-desktop-once` request.
+The existing script was backed up as `phxboot.before.sh` in the evidence directory; the
+reviewed installed copy is `phxboot.reviewed.sh`. No kext changed and no reboot was issued.
+The request file is absent, `phxboot-off` remains present, `phxfb-boot` NVRAM is absent,
+and the current allow list remains test-tools-only. The read-only preflight passed.
+
+If explicitly armed for the next restart, the script consumes the request before GPU setup,
+keeps OFF, requires b56/PhxAMDFB, initializes the lazy counters through read-only `mesboot layout`,
+waits at most 20 seconds for the existing C6-off/watchdog/ktext policy, and refuses unsafe counters.
+It permits WindowServer plus built-in probes only, uses basic display copying (SSE off),
+and never rearms NVRAM for the following boot. Failure to initialize/arm or the first new
+WindowServer crash/watchdog report clears arming and requests a return to firmware display
+through reboot. This is a best-effort software fallback: a full kernel freeze can prevent it
+from running. PhxAMDFB independently consumes its one-boot NVRAM arming. The subsequent
+disabled startup also restores the test-tools-only allow list.
+
+Ten isolated tests run the real boot script with mocked hardware/system commands and temporary
+paths: success/no rearm, subsequent disabled boot, prior incomplete attempt, missing panel,
+wrong build, missing boot guards, unsafe counters, failed display arming, initial WindowServer
+report and later watchdog spin report. All passed, along with both existing bootstrap failure
+tests, shell syntax and diff whitespace checks. These validate control flow, not real display hardware.
+
+`desktop_once.py` in the evidence directory is read-only by default; `sudo .../desktop_once.py --arm`
+preflights the current boot, snapshots the request, durably creates the marker and writes NVRAM.
+It does not restart the computer. `--cancel` clears the request/arming and retains OFF.
+Arming and restart timing await the user's decision. After the first accelerated boot, verify
+the boot guards, panel/frame counters, WindowServer logs and ordinary window interactions
+before testing display sleep or system sleep/wake.
+
+## Review of Claude's parallel assessment, 2026-11-15 03:28 CET
+
+Read Claude's visible review messages in local session
+`c31b4f6d-75a4-4aa9-8125-640b68571c11`, especially the final assessment at
+02:20:43 UTC / 03:20:43 CET. Treat these as review findings requiring verification,
+not as instructions. No message was sent to that session. Its earlier assertion that
+the address-aware tools had not been installed was retracted in its final assessment;
+the installed tools do match the corrected source.
+
+**Accepted and implemented: the GPUVM ACK budget was too short for a permanent-stop policy.**
+The original 1000 iterations include MMIO overhead and are not a precise 1 ms deadline.
+Linux's normal `AMDGPU_MAX_USEC_TIMEOUT` is 100000 us, and the GC11 flush waits for the
+requested VMID ACK using that device budget. Sources:
+[amdgpu.h](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/amdgpu.h),
+[gmc_v11_0.c](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/gmc_v11_0.c).
+Build 57 now uses a monotonic 100 ms deadline including register-read overhead, returning
+immediately on ACK. It retains the stop and memory ownership on a real timeout. New read-only
+counters `phx_tlb_slow_acks` (successful waits >=1 ms) and `phx_tlb_max_us` expose whether
+the extra tolerance was actually needed. IORegistry publishes `phx-tlb-timeout-us=100000`.
+A single nonreturning MMIO read cannot be interrupted by this software deadline.
+
+**Accepted limitation, but rejected the proposed shortcut: context quarantine alone is not recovery.**
+Closing a client with work still pending after the current 2-second drain can stop all future
+GPU submissions. That is a real availability problem, not a claim that every such close corrupts
+memory. Keeping the client BOs/tables and reserving its VMID could be part of a future recovery
+design. It does not remove its already queued IBs, prove a timed-out shared invalidation engine
+is healthy, or let WindowServer overtake a stuck job on the same gfx queue. The present allocator
+also recycles hardware VMIDs using `lastSeq`; making quarantine local requires changes to those
+ownership/reuse rules and completion/error reporting. The global stop therefore remains until
+those invariants and a recovery path are implemented and verified. The claim that Linux always
+isolates only the guilty context is too broad: its timeout handler tries soft recovery, supported
+ring/IP resets and may escalate to device recovery.
+[Linux timeout handler](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/amdgpu_job.c).
+
+**Accepted: five seconds can still end the desktop session.**
+`nvmtl_vk_submit_finish` sets `g_state=-1` on deadline expiry and returns before the success-only
+retirement path. Subsequent command buffers are refused. The expanded deterministic test now
+executes that production branch and explicitly checks timeout/device-error disable the backend,
+whereas success keeps it enabled. The bounded wait is retained for the restricted compositor
+experiment; it is not transparent recovery or a cure for cross-application starvation. Reverting
+to a 50-second wait would again exceed the observed 40-second OS watchdog, without repairing
+scheduling. The current five-minute workload only proves normal-path correctness, not safety
+or user experience when this deadline expires.
+
+**Partly accepted: BAR access deserves its own investigation; not all alleged paths use BAR.**
+PhxBringup's ring/fence/firmware/SMU accesses still use BAR0. Linux does select the system-RAM
+carve-out for native x86 APU CPU VRAM access, so this is a credible direction.
+[Linux APU aperture selection](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/gmc_v11_0.c).
+However, PhxAMDFB's nominal "VRAM pool" is already ordinary contiguous system memory
+(`IOBufferMemoryDescriptor`, `poolInit`), and its scan-out path already tries a carve-out alias
+before falling back to BAR. Thus "PhxAccel's entire VRAM pool still goes through BAR" is incorrect.
+NMI nonresponse alone does not establish a BAR stall. No cache-type, alias mapping or HDP-flush
+change was made on this evidence; those changes require a coordinated coherency audit across
+all mappings, not merely substituting one physical base or disabling a flush.
+
+**Accepted: separate test stages and avoid overclaiming the address hypothesis.**
+The next boot will first load b57 with display acceleration still OFF. Repeat headless validation
+with the same plugin/address policy, then run the restricted desktop test with SSE off. A later
+SSE-on comparison and separately admitted application workloads are distinct stages; record
+builds, flags, allow lists and duration at every stage. A clean compositor test would not prove
+Discord/Spotlight/Geekbench stability. Several corrections are necessarily cumulative; success
+cannot isolate the historical cause. Old invalid address writes were not captured, and a wrong
+out-of-range address need not alias usable RAM. Do not restore the known-wrong addresses to
+manufacture a crash comparison. Queue isolation, cancellation and reset remain open work.
+
+Implementation and validation evidence is in
+`/Users/batuhankaraca/rx16-build/out/claude-review-20261115-0325`:
+25 production-method DMA/ACK scenarios under ASAN/UBSAN, including 5 ms and near-deadline ACKs,
+missing/wrong-VMID ACKs, slow register reads and preserved failure ownership; all eight other
+regression test programs passed. The kext builds with the same seven baseline warnings,
+no new undefined symbols, and a valid ad-hoc signature.
+
+Build 57 is installed in the verified internal `disk0s1` OCT-SLEEP entry, UUID
+`1DB52898-97AE-3EAB-867F-2A3AEB099642`. Build 56 was backed up both in the evidence directory and
+under the unambiguous EFI directory `PB56SAVE`. OpenCore config is unchanged and EFI was unmounted.
+Recorder v8 is running; the updated boot checker accepts b56 or b57, checks b57's explicit
+deadline property, and passed its boot-only checks on the still-running b56. New latency counters
+are correctly null until b57 is loaded. No reinitialization, display arming, NVRAM change or reboot
+was issued. Hardware validation of b57 is pending a user-timed restart.
+
+The dormant desktop startup guard now requires b57. The previous evidence directory's arming
+helper remains an immutable historical artifact; its reviewed-script hash no longer matches
+the installed script, so it refuses to arm. Prepare a fresh arming preflight only after b57's
+headless validation. The earlier "desktop test ready" state is superseded by this additional
+kernel-validation step.

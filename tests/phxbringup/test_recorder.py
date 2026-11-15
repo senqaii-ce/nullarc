@@ -1,0 +1,45 @@
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('recorder', Path(__file__).resolve().parents[2] / 'tools/phxctl/rx16_karakutu.py')
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+class RecorderTests(unittest.TestCase):
+    def test_restart_does_not_rewrite_previous_boot(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m, 'text_value', return_value='evidence'), patch.object(m, 'sysctl_bytes', return_value=None):
+            root = Path(tmp)
+            self.assertTrue(m.save_previous('BOOT', root))
+            path = root / 'BOOT/previous.json'
+            initial = path.stat().st_mtime_ns
+            m.save_previous('BOOT', root)
+            self.assertEqual(initial, path.stat().st_mtime_ns)
+            with patch.object(m, 'sysctl_bytes', return_value=b'raw-flight-record'):
+                m.save_previous('BOOT', root)
+            self.assertEqual((root / 'BOOT/flight-prev.bin').read_bytes(), b'raw-flight-record')
+
+    def test_missing_is_not_zero(self):
+        with patch.object(m, 'sysctl_bytes', return_value=None):
+            self.assertIsNone(m.counter('phx_dma_unsafe'))
+        with patch.object(m, 'sysctl_bytes', return_value=b'\0'*8):
+            self.assertEqual(m.counter('phx_dma_unsafe'), 0)
+
+    def test_heartbeat_independent_of_driver_and_subprocess(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m, 'LOGDIR', Path(tmp)), patch.object(m, 'sysctl_bytes', side_effect=AssertionError), patch.object(m.subprocess, 'run', side_effect=AssertionError):
+            m.Recorder('BOOT').heartbeat()
+            record = json.loads((Path(tmp) / 'rx16_heartbeat.jsonl').read_text())
+            self.assertEqual(record['boot_id'], 'BOOT')
+            self.assertGreater(record['monotonic_ns'], 0)
+            self.assertIn('T', record['time'])
+
+    def test_fullsync_fallback(self):
+        with patch.object(m.fcntl, 'fcntl', side_effect=OSError('unsupported')), patch.object(m.os, 'fsync') as fs:
+            m.sync_fd(123)
+            fs.assert_called_once_with(123)
+
+if __name__ == '__main__':
+    unittest.main()
