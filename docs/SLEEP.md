@@ -8,17 +8,19 @@ Verified on a MECHREVO WUJIE15XA (Ryzen 7 8745HS, Radeon 780M, macOS 26.7): slee
 the lid, power button to wake, the desktop is back with every window about 2 s after the kernel has resumed.
 
 **RX16 validation status (2026-11-15):** this WUJIE15XA result does not establish RX16 sleep/wake support.
-PhxBringup b58 passed normal headless workloads. The installed next-boot b60 preserves closed-client ownership
-and reclaims it only after fence retirement and a successful TLB invalidation. It also attempts this verified
-cleanup during the sleep drain, before acknowledging power-down. Contexts still held when queues are frozen
-remain quarantined across wake and still block queue re-adoption; there is no verified reset/power-cycle recovery
-contract. The 57 simulated memory-lifetime scenarios and 16 concurrent submission scenarios pass. b60 also
-releases the GPU lock during submission backpressure and holds new submissions from the start of the sleep
-drain until usable queues resume. b60 hardware validation and RX16 S4 acceptance
-remain pending under B-40/B-41 in [BUGS.md](../BUGS.md). The installed wake helper preserves errors and keeps display
-gates closed; its supervisor requests a normal restart after preparing startup OFF if the helper returns failure.
-That fallback is not successful GPU resume. A wake callback or zero GRBM_STATUS alone must not authorize releasing
-memory still potentially reachable by DMA. Validate b60 headlessly before testing RX16 sleep/wake.
+PhxBringup b60 is live and passed normal headless workloads plus 12 bounded killed-client reclamation
+cycles (six allocated BOs and six direct host imports). Every client was observed dead while its memory
+remained held; all memory was later released with kernel retirement/TLB-ACK messages. This verifies natural
+awake cleanup, not a power transition. The driver also attempts verified cleanup during the powered sleep
+drain, before acknowledging power-down. Contexts still held when queues are frozen remain quarantined across
+wake and still block queue re-adoption; there is no verified reset/power-cycle recovery contract.
+The 57 simulated memory-lifetime scenarios and 16 concurrent submission scenarios pass. b60 releases the GPU
+lock during submission backpressure and holds new submissions from the start of the sleep drain until usable
+queues resume. Forced hardware contention/recovery and RX16 S4 acceptance remain pending under B-44/B-41 in
+[BUGS.md](../BUGS.md). The installed wake helper preserves errors and keeps display gates closed; its supervisor
+requests a normal restart after preparing startup OFF if the helper returns failure. That fallback is not
+successful GPU resume. A wake callback or zero GRBM_STATUS alone must not authorize releasing memory still
+potentially reachable by DMA. Startup remains OFF; accelerated desktop and S4 were not exercised in this run.
 Canceled sleep also has an unresolved path (B-45): a still-powered GPU can make the helper report success
 while queues remain suspended, and the explicit sleep-cancellation notification does not invoke recovery.
 This is reproduced in isolated code tests; the corresponding RX16 hardware event sequence is unobserved.

@@ -1033,3 +1033,102 @@ state must be reported as failure to a bounded fallback, rather than accepted as
 clearing `suspended`, rerunning bring-up over an unverified live queue, or treating a nonzero
 GRBM_STATUS as proof would bypass the existing ownership protections. Actual canceled-sleep
 reproduction, retained-state recovery and the fallback's hardware behavior remain unvalidated.
+
+## b60 live baseline and busy-close reclamation, 2026-11-15
+
+**b60 is now loaded, and natural awake reclamation has passed on RX16.** Boot
+`DD96C13C-95A4-4027-B543-E26C289F2DAA` began at 12:18:24 CET. Loaded PhxBringup UUID is
+`2DAC9545-61C8-3680-8DAD-9BE96BF7FE36`, matching the signed installed binary from the b60
+review. b59 was never loaded separately. After refreshing sudo, the layout-checked headless
+helper initialized the GPU once at 12:24:03 and completed publication at 12:25:07. No second
+initialization, sleep, desktop arming or reboot was performed.
+
+The normal baseline passed:
+
+- Two initial compute/render probes, then 80 sequential and 20 four-client concurrent jobs:
+  **102 compute/render jobs**, with all expected values and pixels correct. The 100-job phase
+  lasted 202.3 seconds. BO memory returned to zero after each group.
+- Both IOSurface paths passed short probes and then **300 seconds concurrently**. The
+  1152-byte row exercised GPU copies: 11,758 frames / 583,208,558 checked pixels, maximum
+  frame time 4.028 ms. The 1280-byte row exercised direct host import: 11,952 frames /
+  592,831,152 pixels, maximum frame time 2.815 ms. Driver logs confirm both routes.
+- Combined soak: **23,710 frames / 1,176,039,710 checked pixels**. Sampled live BO memory
+  was 26,152,960 bytes during the soak and zero afterwards. No quarantine was induced in
+  this normal phase. Maximum TLB ACK wait was 4 us; slow ACKs and timeouts were zero.
+
+### Bounded process-death test
+
+`tools/mtlprobe/closeprobe.m` adds a finite atomic-increment compute probe, compiled as
+`mtlprobe` for the existing test allowlist. It accepts only NVMTL devices, 1–16 jobs and a
+bounded iteration count. It never spins waiting for a CPU flag. A supervisor outside the
+test process monitors safety counters and terminates only its own child. Its hold mode
+expires after 15 seconds and otherwise drains normally; a missing submission proof stops
+the experiment without blindly killing an uncalibrated workload.
+
+Each backing was calibrated from a short dispatch. At 20 million increments, a single job
+took 0.354409 s with allocated memory and 0.355063 s with direct host memory. Sixteen jobs
+drained normally in 4.597077 / 4.597919 s, and every output counter matched. Both driver logs
+showed 16 parts submitted ahead with a peak of 16 in flight. These are Vulkan submission
+receipts, not an assertion that Metal `commit` alone proves native queue publication.
+
+For the killed cases, the supervisor waited for those 16 submission receipts and the probe's
+hold marker, then sent SIGKILL to its own child. The kernel subsequently reported a closed
+context with outstanding work, holding its memory, and later reclaiming that same context,
+PID and sequence **after retirement and TLB ACK**. This independently establishes actual
+pending GPU work beyond the close drain. No hang kill was needed.
+
+**Twelve cases passed**, alternating six allocated-buffer clients and six direct host-import
+clients. Each host case imported the caller's aligned 65,536-byte allocation; the log explicitly
+confirmed `IMPORTED`, and copy fallback would have stopped the test. All 12 traces contain
+multiple samples with the child reaped as SIGKILL while active quarantine was one and its
+BO memory remained held. Allocated cases held 22,757,376 bytes; host cases held 22,822,912.
+All cases ended with zero active quarantine and zero BO bytes. Cumulative quarantine,
+reclaimed and busy-close counters each reached 12. Kernel messages identify the same reused
+context (1); this demonstrates successive reuse without exhausting the eight hardware VMIDs,
+not simultaneous pressure on all eight VMIDs.
+
+The repetition wrapper initially stopped after the fourth successful case because it required
+the **first** child-reap sample to already show active quarantine. In that trace, sysctls had
+been sampled just before ownership handoff, followed by `waitpid`; the next 19 observations
+showed the dead child and held memory together. No memory was prematurely released. The
+wrapper was corrected to require a witnessed dead-and-held interval, and the remaining eight
+cases completed. Original logs and the observation audit are preserved; no failed GPU run was
+discarded or silently replayed.
+
+After all 12 cases, fresh compute, render and both surface-route probes passed. This brings
+the ordinary compute/render total to **104**. Final DMA-unsafe, TLB-timeout, VM-fault,
+kernel-text-hit, hang-kill, slow-ACK and deferred-free counters remained zero. Maximum TLB
+ACK wait was 25 us. Peak BO accounting across the whole run was 49,573,888 bytes; current
+accounting was zero. WindowServer remained PID 203 and no new Kernel/WindowServer diagnostic
+report appeared in this boot. Startup OFF remains present, the desktop one-shot and
+`phxfb-boot` are absent, headless is one and both display acceleration gates are zero.
+
+### Logging evidence and remaining limits
+
+Recorder v9 (PID 332) has fresh heartbeat and telemetry for this boot. Its saved samples include
+the real quarantine transitions and the final **12 total / 12 reclaimed / 0 active / 0 bytes**
+state. These cumulative totals are expected history, not twelve currently held contexts.
+Kernel hold/reclaim messages were captured from `dmesg`; the equivalent query through unified
+logging returned no matching messages. Per-case copies preserve the messages before the kernel
+ring overwrites them.
+
+The previous **b58** boot's 1 MiB raw flight record is preserved with SHA256
+`08c941e75eeb177420600594b648fcee7254566e1d7e443d7353918f1122f103`, unchanged after all tests.
+All retained 4096 events have committed markers; incomplete events, active CPU slots and event
+drops are zero. Its 224,315 slot skips are distinct from event-ring drops and still limit access
+coverage. The current ABI exports previous-boot raw data only: current-boot raw
+`CTX_HOLD`/`CTX_RECLAIM` entries were **not** decoded in this run. Kernel messages and persisted
+counters validate the exercised cleanup path; flight-event persistence remains a separate
+diagnostic check. B-37's nested/skipped-access classification is still open.
+
+**Scope:** B-40's natural awake reclamation, including process death with direct host imports,
+is verified. Forced delayed/missing ACK, stalled-work recovery, ring/VMID-pressure recovery,
+accelerated desktop/WindowServer deadlines, canceled sleep (B-45), pending quarantine across
+S4 (B-41), and the wake-failure reboot fallback remain unvalidated on hardware. These results
+do not prove the cause of the historical crashes or establish S4/desktop acceptance.
+
+Evidence: `/Users/batuhankaraca/rx16-build/out/b60-validation-20261115-121939`.
+`validation-result.json` indexes all cases and their kernel evidence; `compute/`, `surfaces/`,
+`close/` and `after/` contain the probe binaries/sources, calibration, original supervisors,
+per-case logs, observer audit, post-reclamation checks and recorder samples. `SHA256SUMS`
+covers the finalized evidence. The user's untracked `RX16_DEVIR_2026-11-13.zip` was untouched.
