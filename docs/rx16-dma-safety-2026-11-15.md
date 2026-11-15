@@ -715,11 +715,22 @@ execution covers success, exit failure, signal, launch/wait failure, and failed 
 restart failures. The existing seven wake-helper scenarios also pass. The real daemon builds
 with `-Wall -Wextra -Werror`. All power and NVRAM actions in these tests are mocked.
 
-**Deployment status:** installation was attempted but `sudo -n` reported that a password is
-required before executing the installer. No installed files changed in that attempt. The
-three staged files and original daemon/wake-script backups are under
+**Initial deployment attempt:** `sudo -n` reported that a password was required before executing
+the installer. No installed files changed in that attempt. The three staged files and original
+daemon/wake-script backups are under
 `/Users/batuhankaraca/rx16-build/out/claude-wake-recovery-20261115-100422`.
-After installation, reload only `local.phxwake`; no live wake test or reboot is part of deployment.
+
+**Installed at 10:43:40 CET after the user refreshed sudo.** The reviewed installer verified
+the candidate and original hashes, atomically installed `phxwake-recover.sh`, `phxwake.sh`, and
+`phxwaked`, and reloaded only `local.phxwake`. New daemon PID 18556 is running and reports waiting
+for wake notifications. Both installed shell scripts passed their isolated tests (23 total,
+including the compiled production C callback). Boot UUID remains
+`90D91CA1-30D1-4486-88A9-AB53C37B6F90`, live kernel is b56, and WindowServer PID remains 203.
+DMA unsafe, TLB timeouts, quarantined clients, VM faults, and kernel-text hits are zero. GPU
+startup remains OFF; no desktop request is armed. No sleep, GPU setup, or reboot was triggered
+by deployment. The log does contain an earlier 10:42:55 wake, whose old helper returned because
+startup was OFF; that is not validation of accelerated GPU sleep/resume or the new recovery path.
+The installer also provides a hash-checked `--rollback` for the original daemon and wake script.
 
 This is a bounded fallback for a helper that returns failure. A helper stuck in GPU MMIO, a
 blocked filesystem sync, or a kernel unable to complete normal shutdown can still prevent
