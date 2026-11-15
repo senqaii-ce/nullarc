@@ -1240,3 +1240,11 @@ superseded. Not installed.
 is unchanged since the staged build (b61 UUID `B2B8BA5A-D7C2-35CE-B450-44310124D2FC`); helper, daemon and
 plan were re-staged (commit `93a5ca5`), and the installer check passed again on the real ESP. Not installed.
 B-46 (killed work reported as completed) remains open: the probe now detects it, the driver still causes it.
+
+### b61 installed (14:08 CET)
+
+Codex's third review (13:00 UTC) closed its findings and found b61 ready for hardware validation, not for
+daily use (B-46 open, sleep/wake unproven). With the user's explicit approval, `install.py --apply`
+installed b61 on the internal ESP (b60 kept as `EFI/OCT-SLEEP/Kexts/PB60SAVE`), replaced the five userland
+files and restarted `local.phxwake` and the recorder; all five hashes verified, ESP unmounted. Startup stays
+OFF and no display arming exists. The next boot loads b61.
