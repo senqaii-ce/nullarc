@@ -146,6 +146,11 @@ static void power(void *ref, io_service_t svc, natural_t type, void *arg) {
         break;
     case kIOMessageSystemWillNotSleep:
         resumeClear("sleep called off");
+        // Normally sent before any driver powered down, and the helper then finds nothing held. If PhxBringup did
+        // freeze its queues, the helper must see that too (B-45): it decides from the driver's state, not from this
+        // message, and a repeated notification finds the queues adopted or the recovery latch already set.
+        stamp("sleep called off: checking the GPU state");
+        runWake();
         break;
     case kIOMessageSystemHasPoweredOn:
         stamp("system has powered on");

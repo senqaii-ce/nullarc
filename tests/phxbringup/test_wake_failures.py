@@ -13,18 +13,36 @@ SCRIPT = SOURCE.replace('G=/Users/Shared/gpu;', 'G="$TEST_ROOT/gpu";')
 SCRIPT = SCRIPT.replace('/var/log/phxwake.log', '"$TEST_ROOT/wake.log"')
 SCRIPT = SCRIPT.replace('/usr/local/libexec/gpucg.sh', '"$TEST_ROOT/gpucg.sh"')
 
+# debug.phx_gpu_state: 1 compute, 2 gfx, 4 sleeping, 8 held for re-adoption, 16 DMA unsafe, 64 valid.
+HELD = 64 | 8 | 3        # what a hibernation wake leaves before the bring-up
+RUNNING = 64 | 3
+
+# phxctl prints exactly what the real tool prints: "0x02004: 0x........", and on a failed read
+# "0x02004: (error) 0x00000000" with exit status 0.
 MOCK = '''#!/bin/bash
 name=${0##*/}
-printf '%s %s\\n' "$name" "$*" >> "$TEST_ROOT/calls"
+printf '%%s %%s\\n' "$name" "$*" >> "$TEST_ROOT/calls"
 case "$name" in
  ioreg) [[ "${NO_ACCEL:-0}" == 1 ]] || echo NMXAccel ;;
- phxctl) echo "0x2004 ${GPU_STATUS:-0x00000000}" ;;
+ phxctl)
+   if [[ "$1" == regs ]]; then
+     [[ "${PHXCTL_OPEN_FAIL:-0}" == 1 ]] && { echo "cannot open PhxBringup" >&2; exit 1; }
+     [[ "${PHXCTL_READ_ERROR:-0}" == 1 ]] && { echo "0x02004: (error) 0x00000000"; exit 0; }
+     echo "0x02004: ${GPU_STATUS-0x00000000}"
+   else
+     echo "smu ok"
+   fi ;;
  sysctl)
    [[ "$*" == *"${FAIL_SETTING:-NOT_A_SETTING}"* ]] && exit 1
+   if [[ "$*" == "-n debug.phx_gpu_state" ]]; then
+     [[ "${NO_STATE:-0}" == 1 ]] && { echo "unknown oid" >&2; exit 1; }
+     if [[ -e "$TEST_ROOT/adopted" ]]; then echo "${GPU_STATE_AFTER-%d}"; else echo "${GPU_STATE-%d}"; fi
+     exit 0
+   fi
    echo 1 ;;
  killall) exit 0 ;;
 esac
-'''
+''' % (RUNNING, HELD)
 
 
 class WakeFailureTests(unittest.TestCase):
@@ -46,26 +64,34 @@ class WakeFailureTests(unittest.TestCase):
 echo "full $*" >> "$TEST_ROOT/calls"
 echo "${BRINGUP_OUTPUT:-adopt: requested}"
 echo "unfiltered diagnostic" >&2
-exit "${BRINGUP_STATUS:-0}"
+status=${BRINGUP_STATUS:-0}
+[ "$status" -eq 0 ] && touch "$TEST_ROOT/adopted"
+exit "$status"
 ''')
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def run_script(self, **extra):
+    def run_script(self, timeout=5, **extra):
         env = {**os.environ, 'TEST_ROOT': str(self.root),
                'PATH': str(self.root / 'bin') + ':/usr/bin:/bin', **extra}
         result = subprocess.run(['/bin/bash', str(self.root / 'wake.sh')],
-                                env=env, capture_output=True, text=True, timeout=5)
+                                env=env, capture_output=True, text=True, timeout=timeout)
         calls = self.root / 'calls'
         return result.returncode, calls.read_text() if calls.exists() else '', (self.root / 'wake.log').read_text()
+
+    def assertNoBringupOrGates(self, calls):
+        self.assertNotIn('full ', calls)
+        self.assertNotIn('sysctl -w', calls)
+
+    # --- the bring-up path (hibernation wake: queues held, GPU in its power-on state)
 
     def test_failure_after_matching_output_preserves_status_and_log(self):
         code, calls, log = self.run_script(BRINGUP_STATUS='42')
         self.assertEqual(code, 42)
         self.assertIn('unfiltered diagnostic', log)
         self.assertIn('leaving wake gates closed', log)
-        self.assertNotIn('sysctl ', calls)
+        self.assertNotIn('sysctl -w', calls)
         self.assertNotIn('killall ', calls)
         self.assertNotIn('done in ', log)
 
@@ -90,23 +116,103 @@ exit "${BRINGUP_STATUS:-0}"
         self.assertIn('accelerator wake failed', log)
         self.assertNotIn('done in ', log)
 
+    def test_bringup_success_with_queues_still_held_keeps_gates_closed(self):
+        code, calls, log = self.run_script(GPU_STATE_AFTER=str(HELD))
+        self.assertEqual(code, 9)
+        self.assertIn('full kiqsched', calls)
+        self.assertNotIn('sysctl -w', calls)
+        self.assertNotIn('done in ', log)
+
+    def test_bringup_success_with_one_queue_keeps_gates_closed(self):
+        code, calls, _ = self.run_script(GPU_STATE_AFTER=str(64 | 1))
+        self.assertEqual(code, 9)
+        self.assertNotIn('sysctl -w', calls)
+
+    # --- nothing to do
+
     def test_kill_switch_never_touches_gpu(self):
         (self.gpu / 'phxboot-off').touch()
-        code, calls, _ = self.run_script()
+        code, calls, log = self.run_script(GPU_STATE=str(RUNNING))
         self.assertEqual(code, 0)
-        self.assertEqual(calls, '')
+        self.assertNotIn('phxctl ', calls)
+        self.assertNoBringupOrGates(calls)
+        self.assertIn('nothing to do', log)
+
+    def test_kill_switch_reports_a_held_test_gpu_without_recovery(self):
+        (self.gpu / 'phxboot-off').touch()
+        code, calls, log = self.run_script()
+        self.assertEqual(code, 0)
+        self.assertNotIn('phxctl ', calls)
+        self.assertNoBringupOrGates(calls)
+        self.assertIn('stays held until a restart', log)
 
     def test_no_accelerator_never_starts_bringup(self):
         code, calls, _ = self.run_script(NO_ACCEL='1')
         self.assertEqual(code, 0)
-        self.assertNotIn('full ', calls)
-        self.assertNotIn('sysctl ', calls)
+        self.assertNotIn('phxctl ', calls)
+        self.assertNoBringupOrGates(calls)
 
-    def test_already_running_gpu_is_not_reinitialized(self):
-        code, calls, _ = self.run_script(GPU_STATUS='0x00000001')
+    def test_queues_not_held_is_not_reinitialized(self):
+        code, calls, log = self.run_script(GPU_STATE=str(RUNNING))
         self.assertEqual(code, 0)
-        self.assertNotIn('full ', calls)
-        self.assertNotIn('sysctl ', calls)
+        self.assertNotIn('phxctl ', calls)
+        self.assertNoBringupOrGates(calls)
+        self.assertIn('not held', log)
+
+    # --- B-45 and unreadable state: never success
+
+    def test_held_queues_on_a_powered_gpu_fail(self):
+        code, calls, log = self.run_script(GPU_STATUS='0x00000001')
+        self.assertEqual(code, 8)
+        self.assertNoBringupOrGates(calls)
+        self.assertIn('retained-state resume is not supported', log)
+
+    def test_failed_register_read_is_not_a_running_gpu(self):
+        code, calls, _ = self.run_script(PHXCTL_READ_ERROR='1')
+        self.assertEqual(code, 7)
+        self.assertNoBringupOrGates(calls)
+
+    def test_unopenable_driver_is_not_a_running_gpu(self):
+        code, calls, _ = self.run_script(PHXCTL_OPEN_FAIL='1')
+        self.assertEqual(code, 7)
+        self.assertNoBringupOrGates(calls)
+
+    def test_malformed_register_output_fails(self):
+        code, calls, _ = self.run_script(GPU_STATUS='')
+        self.assertEqual(code, 7)
+        self.assertNoBringupOrGates(calls)
+
+    def test_missing_driver_state_fails(self):
+        code, calls, _ = self.run_script(NO_STATE='1')
+        self.assertEqual(code, 3)
+        self.assertNotIn('phxctl ', calls)
+        self.assertNoBringupOrGates(calls)
+
+    def test_invalid_driver_state_fails(self):
+        for bad in ('abc', '', str(HELD & ~64)):
+            with self.subTest(state=bad):
+                (self.root / 'calls').unlink(missing_ok=True)
+                (self.root / 'adopted').unlink(missing_ok=True)
+                code, calls, _ = self.run_script(GPU_STATE=bad)
+                self.assertEqual(code, 3)
+                self.assertNoBringupOrGates(calls)
+
+    def test_dma_unsafe_fails(self):
+        code, calls, _ = self.run_script(GPU_STATE=str(HELD | 16))
+        self.assertEqual(code, 6)
+        self.assertNoBringupOrGates(calls)
+
+    def test_accelerator_without_adopted_or_held_queues_fails(self):
+        code, calls, _ = self.run_script(GPU_STATE='64')
+        self.assertEqual(code, 5)
+        self.assertNoBringupOrGates(calls)
+
+    def test_driver_still_sleeping_fails_after_grace(self):
+        code, calls, log = self.run_script(timeout=15, GPU_STATE=str(HELD | 4))
+        self.assertEqual(code, 4)
+        self.assertNotIn('phxctl ', calls)
+        self.assertNoBringupOrGates(calls)
+        self.assertIn('sleep drain', log)
 
 
 if __name__ == '__main__':

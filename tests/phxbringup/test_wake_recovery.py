@@ -147,10 +147,12 @@ static int fake_system(const char *command) {
     abort();
 }
 int main(int argc, char **argv) {
-    if (argc != 4) return 2;
+    if (argc != 4 && argc != 5) return 2;
     wake_status = atoi(argv[1]); recovery_status = atoi(argv[2]);
+    /* argv[4]: one letter per callback, w = system has powered on, c = sleep called off */
+    const char *seq = argc == 5 ? argv[4] : NULL;
     for (int i = 0; i < atoi(argv[3]); i++)
-        power(NULL, 0, kIOMessageSystemHasPoweredOn, NULL);
+        power(NULL, 0, seq && seq[i] == 'c' ? kIOMessageSystemWillNotSleep : kIOMessageSystemHasPoweredOn, NULL);
     printf("%d %d\n", wake_calls, recovery_calls);
     return 0;
 }
@@ -173,8 +175,9 @@ class DaemonCallbackTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def invoke(self, status, recovery=0, callbacks=2):
-        result = subprocess.run([str(self.binary), str(status), str(recovery), str(callbacks)],
+    def invoke(self, status, recovery=0, callbacks=2, sequence=None):
+        extra = [sequence] if sequence else []
+        result = subprocess.run([str(self.binary), str(status), str(recovery), str(callbacks), *extra],
                                 capture_output=True, text=True, check=True, timeout=5)
         return result.stdout.strip(), result.stderr
 
@@ -197,6 +200,18 @@ class DaemonCallbackTests(unittest.TestCase):
         counts, log = self.invoke(-1)
         self.assertEqual(counts, '1 1')
         self.assertIn('could not run/wait', log)
+
+    def test_canceled_sleep_checks_the_gpu_state(self):
+        # B-45: the helper decides from the driver's state; a canceled sleep must reach it too
+        counts, log = self.invoke(0, callbacks=1, sequence='c')
+        self.assertEqual(counts, '1 0')
+        self.assertIn('sleep called off: checking the GPU state', log)
+
+    def test_canceled_sleep_failure_recovers_once_and_blocks_later_wakes(self):
+        counts, log = self.invoke(8 << 8, callbacks=3, sequence='cwc')
+        self.assertEqual(counts, '1 1')
+        self.assertIn('exited 8', log)
+        self.assertEqual(log.count('refusing another GPU bring-up'), 2)
 
     def test_failed_recovery_is_logged_without_retry(self):
         counts, log = self.invoke(1 << 8, recovery=1 << 8)
