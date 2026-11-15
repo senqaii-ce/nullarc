@@ -141,14 +141,14 @@ void nvmtl_vk_submit_wait_stats(uint64_t *total_ns, uint64_t *waits)
 }
 static long nvmtl_gpu_wait_budget_ms(void)
 {
-    static long cached;
-    if (cached) return cached;
     const char *e = getenv("NVRM_FLUSH_TIMEOUT_MS");
-    long v = e ? atol(e) : 0;
-    if (v > 0) { cached = v; return cached; }
+    char *end = NULL;
+    long v = e ? strtol(e, &end, 10) : 0;
+    if (e && (!end || *end)) v = 0;
     const char *me = getprogname();
-    cached = (me && strcmp(me, "WindowServer") == 0) ? 5000 : 60000;
-    return cached;
+    const int ws = me && strcmp(me, "WindowServer") == 0;
+    const long cap = ws ? 5000 : 60000;
+    return v > 0 && v < cap ? v : cap;
 }
 static size_t g_alloc_bytes;
 static uint64_t g_buf_made, g_buf_gone, g_img_made, g_img_gone;
@@ -690,10 +690,10 @@ static int nvmtl_vk_initialize(void)
 {
     if (g_state) return g_state == 1 ? 0 : -1;
     g_state = -1;
-    if (!getenv("NVRM_FLUSH_TIMEOUT_MS")) {
+    {
         char budget[32]; snprintf(budget, sizeof budget, "%ld", nvmtl_gpu_wait_budget_ms());
         setenv("NVRM_FLUSH_TIMEOUT_MS", budget, 1);
-        nvlog("vk: GPU wait budget %s ms for %s (WindowServer keeps 5000 - a frozen desktop is worse than a dropped frame)", budget, getprogname());
+        nvlog("vk: GPU wait budget %s ms for %s (WindowServer total fence wait capped at 5000 ms)", budget, getprogname());
     }
     if (!getenv("MESA_SHADER_CACHE_DIR") && !getenv("XDG_CACHE_HOME") && !getenv("NVMTL_NO_MESA_CACHE_DIR")) {
         const char *home = getenv("HOME");
@@ -5846,16 +5846,15 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     const long budget_ms = nvmtl_gpu_wait_budget_ms();
     const uint64_t w0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     VkResult wr; long waited_ms = 0, said_ms = 0;
-    // A fence that is late is a GPU that is busy, not a GPU that is gone. Giving up at the budget used to disable the
-    // backend for the rest of the process; in WindowServer every later command buffer was then refused and CoreDisplay
-    // aborted the session, which is what three Macs on macOS 26 reported as a crash. The wait now runs on past the
-    // budget, in calls twice as long as the budget: the Vulkan driver's own no-progress detector is armed per call
-    // with a five-second threshold, checked after the call's own deadline, so it turns a stalled channel into
-    // VK_ERROR_DEVICE_LOST only when a single call outlasts that threshold. A fence that neither signals nor errors
-    // for ten budgets (50 s in WindowServer, ten minutes elsewhere) is given up as lost, so a stall nothing reports still ends.
-    const long give_up_ms = budget_ms * 10;
+    // The observed WindowServer watchdog fires after 40 s. Its 5 s budget must
+    // bound the whole wait, including a configured override, not grow to 50 s.
+    // A timeout still retains uncertain in-flight resources below; it is not a reset.
+    const char *me = getprogname();
+    const int ws = me && strcmp(me, "WindowServer") == 0;
+    const long give_up_ms = ws ? budget_ms : budget_ms * 10;
     for (;;) {
-        const long slice_ms = budget_ms < 250 ? 500 : budget_ms * 2;
+        long slice_ms = ws ? 250 : (budget_ms < 250 ? 500 : budget_ms * 2);
+        if (slice_ms > give_up_ms - waited_ms) slice_ms = give_up_ms - waited_ms;
         wr = pvkWaitForFences(g_dev, 1, &fence, VK_TRUE, (uint64_t)slice_ms * 1000 * 1000);
         waited_ms = (long)((clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0) / 1000000ull);
         if (wr != VK_TIMEOUT) break;
@@ -5875,7 +5874,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     if (waited_ms > g_slow_submit_ms) {
         g_slow_submit_ms = waited_ms;
         if (waited_ms >= 1000)
-            nvlog("vk: slowest submit so far %ld ms (budget %ld ms) - this is the wait the old 5 s watchdog called a dead device", waited_ms, budget_ms);
+            nvlog("vk: slowest submit so far %ld ms (budget %ld ms)", waited_ms, budget_ms);
     }
     if (wr != VK_SUCCESS || g_state != 1) {
         g_state = -1;
