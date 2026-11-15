@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 59u
+#define PHX_KEXT_BUILD 60u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -1608,6 +1608,8 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
             IOLockLock(gpuLock);
         isSleeping = false;
         if (gpuLock)
+            IOLockWakeup(gpuLock, &resumeEvent, false);
+        if (gpuLock)
             IOLockUnlock(gpuLock);
         gAliveNs = 0;             // re-armed only once user space says it is alive again after the wake
         gWdtSuspended = false;
@@ -1890,9 +1892,10 @@ uint32_t PhxBringup::vmidAlloc() {
 }
 
 // Points a hardware VMID at the context's tables for a submission (gpuLock held): the one it already has, a free one,
-// or the least recently used one whose submissions the GPU has all finished (waits for one, bounded ~2 s). 0 on timeout.
+// or the least recently used one whose submissions the GPU has all finished. One attempt only:
+// gpuSubmit drops gpuLock between retries so hang recovery can make the fences advance.
 uint32_t PhxBringup::vmBind(uint32_t handle) {
-    if (!vmCtx(handle))
+    if (!dmaSafe() || suspended || isSleeping || !vmCtx(handle))
         return 0;
     VmCtx &c = vm[handle - 1];
     const uint64_t now = ++hwTick;
@@ -1901,27 +1904,22 @@ uint32_t PhxBringup::vmBind(uint32_t handle) {
         return c.hw;
     }
     int pick = -1;
-    for (int spin = 0; pick < 0; spin++) {
-        const uint64_t done = gpuRetired();
-        uint64_t oldest = ~0ull;
-        for (uint32_t i = 0; i < kNumUserVmids; i++) {
-            if (hwv[i].ctx && (vm[hwv[i].ctx - 1].quarantined || vm[hwv[i].ctx - 1].held.active))
-                continue;   // even a later fence must not recycle a quarantined binding
-            if (!hwv[i].ctx) {
-                pick = static_cast<int>(i);
-                break;
-            }
-            if (hwv[i].lastSeq <= done && hwv[i].lastUse < oldest) {
-                oldest = hwv[i].lastUse;
-                pick = static_cast<int>(i);
-            }
-        }
-        if (pick >= 0)
+    const uint64_t done = gpuRetired();
+    uint64_t oldest = ~0ull;
+    for (uint32_t i = 0; i < kNumUserVmids; i++) {
+        if (hwv[i].ctx && (vm[hwv[i].ctx - 1].quarantined || vm[hwv[i].ctx - 1].held.active))
+            continue;   // even a later fence must not recycle a quarantined binding
+        if (!hwv[i].ctx) {
+            pick = static_cast<int>(i);
             break;
-        if (spin > 40000)
-            return 0;
-        IODelay(50);
+        }
+        if (hwv[i].lastSeq <= done && hwv[i].lastUse < oldest) {
+            oldest = hwv[i].lastUse;
+            pick = static_cast<int>(i);
+        }
     }
+    if (pick < 0)
+        return 0;
     HwVmid &h = hwv[pick];
     if (h.ctx)
         vm[h.ctx - 1].hw = 0;
@@ -2263,45 +2261,58 @@ uint64_t PhxBringup::gpuRetired() const {
 }
 
 IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seqOut) {
-    if (suspended) {   // asleep, or awake with the GPU not brought up again yet
-        IOLockLock(gpuLock);
-        while (suspended)
-            IOLockSleep(gpuLock, &resumeEvent, THREAD_UNINT);
-        IOLockUnlock(gpuLock);
-    }
-    // graphics IBs go to the gfx queue and compute IBs to the compute queue; with one of them missing, the other runs both
-    GpuQueue *qp = gfx ? (gq[1].ready ? &gq[1] : &gq[0]) : (gq[0].ready ? &gq[0] : &gq[1]);
-    if (!qp->ready || !vmCtx(handle))
+    if (!gpuLock)
         return kIOReturnNotReady;
-    GpuQueue &q = *qp;
     const uint32_t need = n * 4 + 8;
-    if (need + 16 > q.ringDw)
-        return kIOReturnBadArgument;
     IOLockLock(gpuLock);
-    if (!dmaSafe()) {
-        IOLockUnlock(gpuLock);
-        return kIOReturnNotReady;
-    }
-    // Ring space and the 64-entry history: retire finished entries, wait for the oldest one if needed (bounded, ~2 s).
-    for (int spin = 0;; spin++) {
+    uint64_t waitStart = fltNs();
+    GpuQueue *qp = nullptr;
+    uint32_t vmid = 0;
+    // A single two-second elapsed-time budget covers both ring/history and VMID pressure.
+    // No polling delay holds gpuLock: recovery/reclamation must be able to advance those fences.
+    for (;;) {
+        while ((suspended || isSleeping) && dmaSafe()) {
+            IOLockSleep(gpuLock, &resumeEvent, THREAD_UNINT);
+            waitStart = fltNs();   // power suspension is not queue backpressure
+        }
+        if (!dmaSafe() || !vmCtx(handle)) {
+            IOLockUnlock(gpuLock);
+            return kIOReturnNotReady;
+        }
+        // Re-select after every unlocked wait; adoption/power/context state may have changed.
+        qp = gfx ? (gq[1].ready ? &gq[1] : &gq[0]) : (gq[0].ready ? &gq[0] : &gq[1]);
+        GpuQueue &q = *qp;
+        if (!q.ready) {
+            IOLockUnlock(gpuLock);
+            return kIOReturnNotReady;
+        }
+        if (need + 16 > q.ringDw) {
+            IOLockUnlock(gpuLock);
+            return kIOReturnBadArgument;
+        }
         const uint64_t done = queueFence(q);
         while (q.head != q.tail && q.fseq[q.head & 63] <= done) {
             q.doneEnd = q.fend[q.head & 63];
             q.head++;
         }
-        if (q.tail - q.head < 63 && q.wptr + need - q.doneEnd <= q.ringDw - 16)
-            break;
-        if (spin > 40000) {
+        if (q.tail - q.head < 63 && q.wptr + need - q.doneEnd <= q.ringDw - 16) {
+            vmid = vmBind(handle);
+            if (vmid)
+                break;
+            if (!dmaSafe()) {
+                IOLockUnlock(gpuLock);
+                return kIOReturnNotReady;
+            }
+        }
+        if (fltNs() - waitStart >= 2000000000ull) {
             IOLockUnlock(gpuLock);
             return kIOReturnBusy;
         }
-        IODelay(50);
-    }
-    const uint32_t vmid = vmBind(handle);
-    if (!vmid) {
         IOLockUnlock(gpuLock);
-        return kIOReturnBusy;
+        IOSleep(1);
+        IOLockLock(gpuLock);
     }
+    GpuQueue &q = *qp;   // ring capacity and VMID remain reserved under this lock through doorbell publication
     // One scope for the packet batch, not a barrier/recorder write per dword.
     const unsigned ringRecord = fltBegin(q.ringOff, 5);
     uint32_t k = 0;

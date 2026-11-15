@@ -886,3 +886,102 @@ be missing. The current record cannot attribute those 1165246 skips by access ty
 they were all harmless SMU polling would be unsupported. Classifying skipped access types or
 adding bounded secondary slots remains a B-37 diagnostics follow-up before desktop experiments;
 neither full flight coverage nor a historical root cause is established by b59.
+
+## b60 response to Claude's locking review, installed for next boot at 12:02 CET
+
+Reviewed the complete local report
+`/Users/batuhankaraca/Documents/RX16-codex-devir/claude_b59_inceleme_2026-11-15.md`
+(visible reply at 10:47:26 UTC). The machine had not restarted: b58 was still loaded, while b59
+was the pending EFI bundle. The report correctly found an interaction missed by the earlier
+single-threaded tests. This is now tracked as B-44; no physical watchdog reset from this specific
+interaction was observed.
+
+**Finding 1 accepted and fixed.** b59 correctly serialized hang decisions against VMID reuse, but
+`gpuSubmit` and `vmBind` still polled fences while holding that same lock, each for about two
+seconds. b60 keeps serialization through the recovery decision and doorbell publication, makes
+VMID selection a single nonblocking attempt, and moves submission polling into `IOSleep(1)`
+outside `gpuLock`. Ring/history capacity and VMID availability share one two-second elapsed-time
+budget. After every unlocked wait, the sender rechecks DMA safety, context reservation, selected
+queue, ring capacity and power state. A failed TLB ACK returns NotReady immediately after the
+existing global stop; it does not masquerade as ordinary queue pressure.
+
+The review also exposed a power-state gap: previously, submissions could still enter during
+`isSleeping`, before `suspended` was set at the end of the drain. b60 sleeps senders on the existing
+resume event throughout both states, releasing the mutex while asleep. The wake callback notifies
+waiters, but they recheck the flags and remain asleep until queue adoption clears `suspended`.
+Power suspension does not consume the active backpressure budget. Existing uninterruptible
+power waits remain dependent on resume/recovery; b60 does not promise recovery from a failed wake.
+
+The watchdog remains on the same timer with the same 30-second policy. Moving its feed to another
+thread could conceal a wedged recovery path by keeping the machine alive indefinitely; that
+policy was not changed. Removing these two locked polling loops does not establish a strict
+upper bound for every other lock holder, scheduler delay or stalled hardware access. Recovery's
+normal 3/6-second stages remain unchanged.
+
+**Finding 2 deferred as a separate hardware experiment.** An extra wave kill before sleep could
+help a closed context retire, but this has not been tested during RX16's power transition. The
+existing periodic recovery already kills waves at its configured stages, and later dispatches
+can launch new waves after a kill. No new unconditional pre-sleep or immediate-on-close kill was
+added. Fence retirement and TLB acknowledgement remain mandatory. Pending quarantine across
+power-down still blocks adoption, so B-41 remains open; B-43's normal-restart fallback is unchanged.
+
+**Finding 3 accepted as a required hardware test, not a confirmed lifetime bug.** In Apple's
+published XNU source, preparation creates UPLs retained in the descriptor, and completion commits
+and deallocates those saved UPLs without consulting the original task's address map. This supports
+the deferred-completion design but does not replace testing this installation's kernel. The
+inspected revision is `f6217f891ac0bb64f3d375211650a4c1ff8ca1ea`; the running kernel is
+`xnu-12377.161.14~5`, which was absent from the first 100 published tags (latest listed 12377 tag:
+12377.121.6). We therefore do not claim an exact source/binary match. See Apple's
+[preparation and completion implementation](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/iokit/Kernel/IOMemoryDescriptor.cpp#L4173).
+
+**Finding 4 retained intentionally.** Losing a live client's reservation is an invariant failure;
+global DMA stop and retention are preferable to releasing possibly reachable memory. Duplicate
+close/free remains covered and does not trigger this path.
+
+The new regression test extracts the real `gpuSubmit`, `vmBind`, `hangCheck`, fence, retirement
+and ring-write methods. It uses real mutexes/condition variables and two submitter threads with
+fake BAR memory. **16 scenarios** cover full history, ring-byte pressure, all hardware VMIDs busy,
+recovery running while senders wait, independent and combined deadlines, changed ownership,
+global stop, queue reselection, power transitions, missing ACK and the immediate-success path.
+All pass with AddressSanitizer/UndefinedBehaviorSanitizer and separately with ThreadSanitizer.
+The b59 negative control compiles, then fails specifically at the locked-polling assertion.
+These are host-side concurrency tests; they do not emulate XNU scheduling or prove hardware
+recovery timing. All **13 regression programs pass**, plus the separate TSan run, including the
+existing 57 lifetime scenarios. The kernel build passes with the same seven existing warnings;
+undefined kernel imports are unchanged from b59.
+
+Next-boot b60 was installed at **12:02:33 CET**:
+
+- UUID `2DAC9545-61C8-3680-8DAD-9BE96BF7FE36`.
+- Signed binary SHA256 `7fd3f287868c3b3449c3f02bf5ba653af939bfd3609b5607242b47be753593bd`.
+- Previous b59 retained as internal ESP `EFI/OCT-SLEEP/Kexts/PB59SAVE`; b58 remains `PB58SAVE`.
+  An independent exact b59 copy is also in the evidence directory.
+- OpenCore config hash unchanged; candidate and installed bundle signatures/plists verified.
+  The checked internal ESP was unmounted after installation.
+- Only the post-boot checker and dormant startup helper changed in userland. Recorder v9, the
+  Metal plugin, PhxAccel and the wake daemon remain unchanged. Startup remains OFF.
+
+Evidence, the original report, pinned XNU source, exact test/source snapshots, negative control,
+signed candidate, backups and reviewed installer/rollback:
+`/Users/batuhankaraca/rx16-build/out/b60-review-20261115-115532`.
+
+The next hardware stage now loads **b60**, superseding the pending b59 boot. First verify a clean
+boot and normal headless baseline, then test bounded busy close with both allocated BOs and a
+direct host import. To exercise natural reclamation, enqueue the entire bounded workload before
+terminating the test client, measure completed versus remaining fences, and ensure remaining
+work exceeds the two-second close drain while individual fence progress stays below the hang
+threshold. Killing after only two 0.5-second submissions would not reliably create quarantine.
+Require quarantine-total/reclaimed increments, active quarantine returning to zero, memory back
+at baseline, CTX_HOLD/CTX_RECLAIM evidence and repeated VMID reuse. A long/stalled workload and
+multiple-sender contention are separate later experiments; an infinite loop is not the initial
+test. Imported-memory release after process death, b60 hardware recovery, accelerated desktop,
+S4 and B-37's skipped-access classification remain unvalidated. No GPU initialization or reboot
+was performed during this review.
+
+Post-install checks passed on the unchanged b58 boot
+`D6CE4C8E-7457-479D-8C5B-0EE3E8CE37B5`. WindowServer remains PID 203 and recorder v9 PID 6837
+has fresh heartbeat/telemetry. Held BO memory, DMA unsafe, TLB timeouts, active quarantine, busy
+closes, hang kills, VM faults and kernel-text hits are zero. Headless=1, display arming/pipe=0;
+the b59/b60-only recovery counters remain correctly null on b58. The previous raw flight record
+retains SHA256 `3aedad5c7157692b58ddbe69e6aab27d62afb5d429dcdd007b37b75b22db1d36`. No new
+Kernel/WindowServer diagnostic report appeared after this review began.

@@ -39,7 +39,7 @@ class PostbootTests(unittest.TestCase):
         self.assertEqual(result['scope'], 'boot_guards_and_logging')
 
     def test_wrong_build_truncated_raw_or_dma_stop_fail(self):
-        for kwargs in ({'build': 54}, {'build': 60}, {'build': 57, 'tlb_timeout_us': 1000}, {'raw_size': 8192}, {'unsafe': 1}):
+        for kwargs in ({'build': 54}, {'build': 61}, {'build': 57, 'tlb_timeout_us': 1000}, {'raw_size': 8192}, {'unsafe': 1}):
             self.assertFalse(self.check(**kwargs)['passed'])
 
     def test_b58_reports_explicit_timeout_policy(self):
@@ -47,12 +47,13 @@ class PostbootTests(unittest.TestCase):
         self.assertTrue(result['passed'])
         self.assertEqual(result['tlb_timeout_us'], 100000)
 
-    def test_b59_requires_fresh_reclamation_counters(self):
-        result = self.check(build=59)
-        self.assertTrue(result['passed'])
-        self.assertEqual(result['recovery'], dict.fromkeys(m.RECOVERY_KEYS, 0))
-        for changes in ({'quarantine_total': 1}, {'reclaimed': 1}, {'reclaimed': None}):
-            self.assertFalse(self.check(build=59, **changes)['passed'])
+    def test_b59_and_b60_require_fresh_reclamation_counters(self):
+        for build in (59, 60):
+            result = self.check(build=build)
+            self.assertTrue(result['passed'])
+            self.assertEqual(result['recovery'], dict.fromkeys(m.RECOVERY_KEYS, 0))
+            for changes in ({'quarantine_total': 1}, {'reclaimed': 1}, {'reclaimed': None}):
+                self.assertFalse(self.check(build=build, **changes)['passed'])
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Actual submission/binding/recovery code with real contending threads and fake BARs.
+
+No GPU or privileged interface is used. PHX_SUBMIT_SOURCE can point at an older
+source snapshot to verify that this regression test rejects the former locked waits.
+"""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE = Path(os.environ.get('PHX_SUBMIT_SOURCE', ROOT/'src/phxbringup/PhxBringup.cpp')).read_text()
+
+def method(signature):
+    start = SOURCE.index(signature)
+    end = SOURCE.index('{', start) + 1
+    depth = 1
+    while depth:
+        depth += (SOURCE[end] == '{') - (SOURCE[end] == '}')
+        end += 1
+    return SOURCE[start:end]
+
+queue_start = SOURCE.index('    struct GpuQueue {')
+queue_end = SOURCE.index('    GpuQueue gq[2]', queue_start)
+
+PRELUDE = r'''
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
+using IOReturn=int;
+constexpr int kIOReturnSuccess=0,kIOReturnNotReady=1,kIOReturnBusy=2,kIOReturnBadArgument=3,THREAD_UNINT=0;
+constexpr unsigned kFirstUserVmid=8,kNumUserVmids=8,kFltEvSubmit=3,kFltEvHang=10;
+constexpr unsigned kRegCtx0BaseLo=0,kRegCtx0Cntl=64,kRegCtx0StartLo=128,kRegCtx0EndLo=192;
+static int gHangMs=3000;
+static std::atomic<uint64_t> now{0};
+static std::atomic<unsigned> pollSleeps{0},powerSleeps{0};
+static std::function<void()> pollHook;
+static thread_local unsigned gpuDepth=0;
+struct IOLock {std::mutex mutex;std::condition_variable cv;};
+static void IOLockLock(IOLock *p){assert(!gpuDepth);p->mutex.lock();gpuDepth=1;}
+static void IOLockUnlock(IOLock *p){assert(gpuDepth==1);gpuDepth=0;p->mutex.unlock();}
+static void IOLockSleep(IOLock *p,void*,int){
+ assert(gpuDepth==1);std::unique_lock<std::mutex> lock(p->mutex,std::adopt_lock);
+ gpuDepth=0;++powerSleeps;p->cv.wait(lock);gpuDepth=1;lock.release();
+}
+[[maybe_unused]] static void IODelay(unsigned){assert(!gpuDepth && "polling while holding gpuLock blocks recovery");}
+[[maybe_unused]] static void IOSleep(unsigned ms){assert(!gpuDepth);++pollSleeps;if(pollHook)pollHook();now+=uint64_t(ms)*1000000;std::this_thread::yield();}
+[[maybe_unused]] static uint64_t fltNs(){return now.load();}
+static uint64_t mach_absolute_time(){return now.load();}
+static void nanoseconds_to_absolutetime(uint64_t n,uint64_t *v){*v=n;}
+static unsigned fltBegin(uint32_t,uint32_t){assert(gpuDepth==1);return 0;}
+static void fltEnd(unsigned){}
+static void fltEvent(unsigned,unsigned,uint64_t,uint64_t){}
+static void IOLog(const char*,...){}
+struct Gate {
+ std::mutex mutex;std::condition_variable cv;unsigned waiting=0;bool released=false;
+ void park(){std::unique_lock<std::mutex> l(mutex);++waiting;cv.notify_all();cv.wait(l,[&]{return released;});}
+ void await(unsigned n){std::unique_lock<std::mutex> l(mutex);assert(cv.wait_for(l,std::chrono::seconds(2),[&]{return waiting>=n;}));}
+ void release(){std::lock_guard<std::mutex> l(mutex);released=true;cv.notify_all();}
+};
+class PhxBringup {
+public:
+QUEUE_TYPE
+ GpuQueue gq[2]{};
+ struct Held {bool active=false;};
+ struct VmCtx {bool busy=true,quarantined=false;uint32_t hw=0;uint64_t phys=0x100000;Held held;};
+ VmCtx vm[96];
+ struct HwVmid {uint32_t ctx=0;uint64_t lastSeq=0,lastUse=0;} hwv[8];
+ struct Map {alignas(8) uint8_t bytes[32768]{};uintptr_t getVirtualAddress() const{return reinterpret_cast<uintptr_t>(bytes);}} aperture,doorbell;
+ Map *fbAper=&aperture,*doorbellMap=&doorbell;
+ IOLock mutex;IOLock *gpuLock=&mutex;
+ bool mmio=true,suspended=false,isSleeping=false,safe=true,ack=true,completeOnKill=true;
+ char resumeEvent=0;
+ uint64_t fbMcBase=0x8000000000ull,gSeq=0,hwTick=0,retiredAtSleep=0;
+ unsigned binds=0,kills=0,registerWrites=0;
+ std::vector<unsigned> killedVmids;
+ PhxBringup(){gq[0].ready=true;gq[0].ringDw=4096;gq[0].wbOff=20000;gq[0].fenceOff=21000;}
+ bool dmaSafe() const{return safe;}
+ VmCtx *vmCtx(uint32_t h){return h&&h<=96&&vm[h-1].busy&&!vm[h-1].quarantined&&!vm[h-1].held.active?&vm[h-1]:nullptr;}
+ struct GfxGuard {explicit GfxGuard(PhxBringup*){assert(gpuDepth==1);}};
+ void wreg(unsigned,unsigned){assert(gpuDepth==1);++registerWrites;}
+ bool vmFlushTlb(unsigned){assert(gpuDepth==1);++binds;if(!ack)safe=false;return ack;}
+ void hdpFlush(){assert(gpuDepth==1);}
+ void fence(GpuQueue &q,uint64_t n){assert(gpuDepth==1);auto *f=reinterpret_cast<uint64_t*>(aperture.bytes+q.fenceOff);*f=n;}
+ void killWaves(unsigned vmid,bool){assert(gpuDepth==1);++kills;killedVmids.push_back(vmid);if(completeOnKill)for(auto &q:gq)if(q.ready)fence(q,gSeq);}
+ uint32_t vmBind(uint32_t);
+ void ringPut(GpuQueue&,uint32_t,uint32_t);
+ uint64_t queueFence(const GpuQueue&) const;
+ uint64_t gpuRetired() const;
+ IOReturn gpuSubmit(uint32_t,bool,const uint64_t*,const uint32_t*,uint32_t,uint64_t*);
+ void hangCheck();
+};
+'''.replace('QUEUE_TYPE', SOURCE[queue_start:queue_end])
+
+TESTS = r'''
+static void reset(){assert(!gpuDepth);now=0;pollSleeps=powerSleeps=0;pollHook={};}
+static IOReturn submit(PhxBringup &p,unsigned handle,uint64_t *seq){const uint64_t va=0x100000;const uint32_t dw=8;return p.gpuSubmit(handle,false,&va,&dw,1,seq);}
+static void pending(PhxBringup &p,unsigned count){
+ auto &q=p.gq[0];q.tail=count;q.wptr=count*12;p.gSeq=count;
+ for(unsigned i=0;i<count;i++){q.fseq[i]=i+1;q.fend[i]=(i+1)*12;q.fvmid[i]=8;}
+ p.vm[0].hw=8;p.hwv[0]={1,count,1};p.hwTick=1;
+}
+static void fullVmids(PhxBringup &p){
+ pending(p,8);p.hwTick=8;
+ for(unsigned i=0;i<8;i++){p.vm[i].hw=8+i;p.hwv[i]={i+1,i+1,i+1};p.gq[0].fvmid[i]=8+i;}
+}
+static void waitPower(unsigned n){
+ const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+ while(powerSleeps<n&&std::chrono::steady_clock::now()<end)std::this_thread::yield();
+ assert(powerSleeps>=n);
+}
+int main(){unsigned cases=0;
+ // Two actual submitter threads stop outside gpuLock. Recovery must acquire it and
+ // advance the mocked fences before either submitter is released to revalidate.
+ for(unsigned kind=0;kind<3;kind++){
+  reset();PhxBringup p;unsigned h1=2,h2=3;
+  if(kind==0)pending(p,63);
+  if(kind==1){pending(p,1);p.gq[0].ringDw=256;p.gq[0].wptr=p.gq[0].fend[0]=240;}
+  if(kind==2){fullVmids(p);h1=9;h2=10;}
+  now=3100000000ull;Gate gate;pollHook=[&]{gate.park();};uint64_t a=0,b=0;int ra=-1,rb=-1;
+  std::thread one([&]{ra=submit(p,h1,&a);});std::thread two([&]{rb=submit(p,h2,&b);});
+  gate.await(2);p.hangCheck();assert(p.kills==1&&p.killedVmids[0]==8);
+  gate.release();one.join();two.join();pollHook={};
+  assert(ra==0&&rb==0&&a!=b&&p.gq[0].tail-p.gq[0].head==2);
+  assert(p.vm[h1-1].hw&&p.vm[h2-1].hw&&p.vm[h1-1].hw!=p.vm[h2-1].hw);++cases;
+ }
+ // Each type of pressure has a two-second elapsed-time budget, without locked delay.
+ for(unsigned kind=0;kind<2;kind++){
+  reset();PhxBringup p;if(kind)fullVmids(p);else pending(p,63);uint64_t seq=999;
+  assert(submit(p,kind?9:2,&seq)==kIOReturnBusy&&seq==999);
+  assert(now==2000000000ull&&pollSleeps==2000&&p.binds==0);++cases;
+ }
+ // Releasing ring capacity must not restart the budget for subsequent VMID pressure.
+ {reset();PhxBringup p;pending(p,63);p.hwTick=8;
+  for(unsigned i=0;i<8;i++){p.vm[i].hw=8+i;p.hwv[i]={i+1,63,i+1};}
+  pollHook=[&]{if(now==1000000000ull){IOLockLock(p.gpuLock);p.fence(p.gq[0],10);IOLockUnlock(p.gpuLock);}};
+  uint64_t seq=999;assert(submit(p,9,&seq)==kIOReturnBusy&&seq==999&&now==2000000000ull);
+  assert(p.gq[0].head==10&&p.binds==0);++cases;}
+ // Recheck global stop, context ownership, queue readiness and ring size after waiting.
+ for(unsigned change=0;change<6;change++){
+  reset();PhxBringup p;pending(p,63);uint64_t seq=999;bool changed=false;
+  pollHook=[&]{assert(!changed);changed=true;IOLockLock(p.gpuLock);
+   if(change==0)p.safe=false;if(change==1)p.vm[1].quarantined=true;
+   if(change==2)p.gq[0].ready=false;if(change==3)p.gq[0].ringDw=16;
+   if(change==4)p.vm[1].busy=false;if(change==5)p.vm[1].held.active=true;
+   IOLockUnlock(p.gpuLock);};
+  assert(submit(p,2,&seq)==(change==3?kIOReturnBadArgument:kIOReturnNotReady));
+  assert(seq==999&&p.gSeq==63&&p.binds==0&&changed);++cases;
+ }
+ {reset();PhxBringup p;pending(p,63);uint64_t seq=0;
+  pollHook=[&]{IOLockLock(p.gpuLock);p.gq[0].ready=false;
+   p.gq[1].ready=true;p.gq[1].gfx=true;p.gq[1].ringDw=4096;p.gq[1].ringOff=1024;
+   p.gq[1].fenceOff=22000;p.gq[1].wbOff=23000;p.gq[1].dbByte=8;IOLockUnlock(p.gpuLock);};
+  assert(submit(p,2,&seq)==0&&seq==64&&p.gq[0].tail==63&&p.gq[1].tail==1);++cases;}
+ // Power begins while a sender is waiting: no ring write during drain or suspended
+ // wake. A wake notification alone cannot release the sender before queue adoption.
+ {reset();PhxBringup p;pending(p,63);Gate gate;pollHook=[&]{gate.park();};uint64_t seq=0;int result=-1;
+  std::thread sender([&]{result=submit(p,2,&seq);});gate.await(1);
+  IOLockLock(p.gpuLock);p.isSleeping=true;IOLockUnlock(p.gpuLock);gate.release();waitPower(1);
+  IOLockLock(p.gpuLock);assert(p.gSeq==63&&p.binds==0);p.suspended=true;p.isSleeping=false;
+  p.mutex.cv.notify_all();IOLockUnlock(p.gpuLock);waitPower(2);
+  IOLockLock(p.gpuLock);assert(p.gSeq==63&&p.binds==0);p.suspended=false;p.fence(p.gq[0],63);
+  p.mutex.cv.notify_all();IOLockUnlock(p.gpuLock);sender.join();assert(result==0&&seq==64);++cases;}
+ {reset();PhxBringup p;p.ack=false;uint64_t seq=999;
+  assert(submit(p,1,&seq)==kIOReturnNotReady&&!p.safe&&p.gSeq==0&&seq==999&&pollSleeps==0);++cases;}
+ {reset();PhxBringup p;uint64_t seq=0;assert(submit(p,1,&seq)==0&&seq==1&&pollSleeps==0&&p.binds==1);++cases;}
+ printf("%u submission contention/state scenarios passed (production methods, real threads, fake hardware).\n",cases);
+}
+'''
+
+methods = ['uint32_t PhxBringup::vmBind(', 'void PhxBringup::ringPut(',
+           'uint64_t PhxBringup::queueFence(', 'uint64_t PhxBringup::gpuRetired(',
+           'IOReturn PhxBringup::gpuSubmit(', 'void PhxBringup::hangCheck(']
+with tempfile.TemporaryDirectory() as tmp:
+    p = Path(tmp)
+    (p/'test.cpp').write_text(PRELUDE + '\n'.join(method(s) for s in methods) + TESTS)
+    subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
+                    '-fsanitize='+os.environ.get('PHX_SANITIZERS', 'address,undefined'),
+                    str(p/'test.cpp'), '-o', str(p/'test')], check=True)
+    subprocess.run([str(p/'test')], check=True, timeout=15)

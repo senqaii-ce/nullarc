@@ -8,15 +8,17 @@ Verified on a MECHREVO WUJIE15XA (Ryzen 7 8745HS, Radeon 780M, macOS 26.7): slee
 the lid, power button to wake, the desktop is back with every window about 2 s after the kernel has resumed.
 
 **RX16 validation status (2026-11-15):** this WUJIE15XA result does not establish RX16 sleep/wake support.
-PhxBringup b58 passed normal headless workloads. The installed next-boot b59 preserves closed-client ownership
+PhxBringup b58 passed normal headless workloads. The installed next-boot b60 preserves closed-client ownership
 and reclaims it only after fence retirement and a successful TLB invalidation. It also attempts this verified
 cleanup during the sleep drain, before acknowledging power-down. Contexts still held when queues are frozen
 remain quarantined across wake and still block queue re-adoption; there is no verified reset/power-cycle recovery
-contract. b59's 57 simulated memory-lifetime scenarios pass, but b59 hardware validation and RX16 S4 acceptance
+contract. The 57 simulated memory-lifetime scenarios and 16 concurrent submission scenarios pass. b60 also
+releases the GPU lock during submission backpressure and holds new submissions from the start of the sleep
+drain until usable queues resume. b60 hardware validation and RX16 S4 acceptance
 remain pending under B-40/B-41 in [BUGS.md](../BUGS.md). The installed wake helper preserves errors and keeps display
 gates closed; its supervisor requests a normal restart after preparing startup OFF if the helper returns failure.
 That fallback is not successful GPU resume. A wake callback or zero GRBM_STATUS alone must not authorize releasing
-memory still potentially reachable by DMA. Validate b59 headlessly before testing RX16 sleep/wake.
+memory still potentially reachable by DMA. Validate b60 headlessly before testing RX16 sleep/wake.
 
 ## What each piece does
 

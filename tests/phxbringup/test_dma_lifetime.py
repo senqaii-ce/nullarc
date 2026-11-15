@@ -86,6 +86,7 @@ void IOLockUnlock(void *p) {
  if(p==reinterpret_cast<void*>(2)){assert(clientDepth==1);--clientDepth;}
 }
 void IOLockFree(void*) {}
+void IOLockWakeup(void*,void*,bool) {assert(gpuDepth==1);}
 void IOFree(void *p, size_t) {assert(!gpuDepth);++metadataFrees;std::free(p);}
 void flushLine(void*) {}
 void fltEvent(uint32_t,uint32_t,uint64_t,uint64_t) {}
@@ -128,6 +129,7 @@ public:
  uint64_t done=0, ptes[8]{};
  bool ready=true, ack=true,isSleeping=false,suspended=false;
  bool pmResync=false;
+ char resumeEvent=0;
  void *gfxLock=nullptr;
  uint64_t gSeq=10,retiredAtSleep=0;
  mutable int fenceReads=0;
