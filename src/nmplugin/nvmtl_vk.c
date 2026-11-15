@@ -147,7 +147,7 @@ static long nvmtl_gpu_wait_budget_ms(void)
     if (e && (!end || *end)) v = 0;
     const char *me = getprogname();
     const int ws = me && strcmp(me, "WindowServer") == 0;
-    const long cap = ws ? 5000 : 60000;
+    const long cap = ws ? 20000 : 60000;
     return v > 0 && v < cap ? v : cap;
 }
 static size_t g_alloc_bytes;
@@ -693,7 +693,7 @@ static int nvmtl_vk_initialize(void)
     {
         char budget[32]; snprintf(budget, sizeof budget, "%ld", nvmtl_gpu_wait_budget_ms());
         setenv("NVRM_FLUSH_TIMEOUT_MS", budget, 1);
-        nvlog("vk: GPU wait budget %s ms for %s (WindowServer total fence wait capped at 5000 ms)", budget, getprogname());
+        nvlog("vk: GPU wait budget %s ms for %s (WindowServer total fence wait capped at 20000 ms)", budget, getprogname());
     }
     if (!getenv("MESA_SHADER_CACHE_DIR") && !getenv("XDG_CACHE_HOME") && !getenv("NVMTL_NO_MESA_CACHE_DIR")) {
         const char *home = getenv("HOME");
@@ -5846,9 +5846,10 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     const long budget_ms = nvmtl_gpu_wait_budget_ms();
     const uint64_t w0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     VkResult wr; long waited_ms = 0, said_ms = 0;
-    // The observed WindowServer watchdog fires after 40 s. Its 5 s budget must
-    // bound the whole wait, including a configured override, not grow to 50 s.
-    // A timeout still retains uncertain in-flight resources below; it is not a reset.
+    // The kernel's default two-stage wave recovery can reach ~6 s plus polling
+    // delay. Allow 20 s total, below the observed 40 s WindowServer watchdog.
+    // This is per fence, not a bound on several consecutive waits. Expiry still
+    // disables this process's backend and retains uncertain resources; no reset.
     const char *me = getprogname();
     const int ws = me && strcmp(me, "WindowServer") == 0;
     const long give_up_ms = ws ? budget_ms : budget_ms * 10;
