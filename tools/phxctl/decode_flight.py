@@ -6,6 +6,8 @@ from pathlib import Path
 import struct
 
 MAGIC = 0x31544c4636315852
+BRINGUP_EVENTS = ['?', 'open', 'close', 'submit', 'kill', 'vmfault', 'power', 'adopt',
+                  'smu', 'bind', 'hang', 'wdt', 'cc6', 'KTEXT', 'DMA_STOP', 'CTX_HOLD', 'CTX_RECLAIM']
 
 def decode(data):
     if len(data) != 1048576:
@@ -46,6 +48,8 @@ def decode(data):
             ns, cpu, kind, a, b, c = struct.unpack_from('<QHHIQQ', data, events + index*32)
             epoch_us = meta[1] + (ns-meta[0])//1000 if version == 2 and meta[0] else None
             yield {'kind': 'event', 'writer': name, 'sequence': sequence, 'committed': committed,
+                   'type_name': (BRINGUP_EVENTS[kind] if name == 'bringup' and kind < len(BRINGUP_EVENTS)
+                                 else 'unknown' if name == 'bringup' else 'accel_event'),
                    'ns': ns, 'estimated_epoch_us': epoch_us, 'cpu': cpu, 'type': kind, 'a': a, 'b': b, 'c': c}
 
 if __name__ == '__main__':

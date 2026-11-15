@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 58u
+#define PHX_KEXT_BUILD 59u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -186,6 +186,7 @@ static int gMemCapMb = 6144;
 static volatile SInt32 gMemRefVis, gMemRefHi, gMemRefGtt, gMemRefCap, gMemRefHandles, gMemRefMaps, gMemRefPt,
     gMemRefAlloc, gMemRefHost, gMemRefLogged, gMemDeferred, gMemCloseBusy;
 static volatile SInt32 gDmaUnsafe, gTlbTimeouts, gMemQuarantined;
+static volatile SInt32 gMemQuarantineTotal, gMemReclaimed;
 static constexpr uint32_t kTlbTimeoutUs = 100000; // amdgpu's normal ACK budget, measured by elapsed time here
 static volatile SInt32 gTlbSlowAcks, gTlbMaxUs;
 SYSCTL_QUAD(_debug, OID_AUTO, phx_mem_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gMemBytes,
@@ -203,16 +204,19 @@ PHX_MEM_RO(phx_mem_ref_maps, gMemRefMaps, "GPU mappings refused: the client had 
 PHX_MEM_RO(phx_mem_ref_pt, gMemRefPt, "GPU mappings refused: the client's page tables were full");
 PHX_MEM_RO(phx_mem_ref_alloc, gMemRefAlloc, "BOs refused: the kernel had no memory for them");
 PHX_MEM_RO(phx_mem_ref_host, gMemRefHost, "host imports refused: the client's import budget was full");
-PHX_MEM_RO(phx_mem_deferred, gMemDeferred, "BOs freed while the GPU still had the client's work: released once it retired");
+PHX_MEM_RO(phx_mem_deferred, gMemDeferred, "BO frees deferred since boot (cumulative, not currently held BOs)");
 PHX_MEM_RO(phx_mem_close_busy, gMemCloseBusy, "clients closed while the GPU was still running their work after the wait");
 PHX_MEM_RO(phx_dma_unsafe, gDmaUnsafe, "1: DMA safety lost; submissions stopped and memory held until reboot");
 PHX_MEM_RO(phx_tlb_timeouts, gTlbTimeouts, "GPUVM invalidations without an acknowledgement");
 PHX_MEM_RO(phx_tlb_slow_acks, gTlbSlowAcks, "successful GPUVM invalidations taking at least 1 ms");
 PHX_MEM_RO(phx_tlb_max_us, gTlbMaxUs, "longest observed GPUVM acknowledgement wait, microseconds");
-PHX_MEM_RO(phx_mem_quarantined, gMemQuarantined, "closed clients whose memory is held until reboot");
+PHX_MEM_RO(phx_mem_quarantined, gMemQuarantined, "closed clients whose GPU memory is still held");
+PHX_MEM_RO(phx_mem_quarantine_total, gMemQuarantineTotal, "closed clients placed in quarantine since boot");
+PHX_MEM_RO(phx_mem_reclaimed, gMemReclaimed, "quarantined clients reclaimed after retirement and TLB acknowledgement");
 static struct sysctl_oid *const kMemOids[] = {
     &sysctl__debug_phx_dma_unsafe, &sysctl__debug_phx_tlb_timeouts, &sysctl__debug_phx_mem_quarantined,
     &sysctl__debug_phx_tlb_slow_acks, &sysctl__debug_phx_tlb_max_us,
+    &sysctl__debug_phx_mem_quarantine_total, &sysctl__debug_phx_mem_reclaimed,
     &sysctl__debug_phx_mem_bytes, &sysctl__debug_phx_mem_peak, &sysctl__debug_phx_mem_cap_mb,
     &sysctl__debug_phx_mem_ref_vis, &sysctl__debug_phx_mem_ref_hi, &sysctl__debug_phx_mem_ref_gtt,
     &sysctl__debug_phx_mem_ref_cap, &sysctl__debug_phx_mem_ref_handles, &sysctl__debug_phx_mem_ref_maps,
@@ -254,6 +258,58 @@ static bool vaCanonical(uint64_t va) {
     return top == 0 || top == 0x1FFFF;
 }
 
+// These ownership records outlive a closed user client. Moving its existing arrays
+// into VmCtx needs no allocation, retains host-page wiring, and avoids a client/provider
+// retain cycle. Mapping metadata is unnecessary once the whole context is invalidated.
+struct PhxBo {
+    IOMemoryDescriptor *md;
+    uint64_t size;
+    uint32_t domain, bits;
+    uint8_t *kva;
+    bool host;
+};
+struct PhxZombie {
+    IOMemoryDescriptor *md;
+    uint64_t size, seq;
+    bool host;
+};
+static constexpr uint32_t kPhxMaxZombies = 1024;
+struct PhxHeldMemory {
+    PhxBo *bos;
+    PhxZombie *zombies;
+    uint32_t nZombies;
+    uint64_t lastSeq;
+    int pid;
+    bool active;
+};
+
+// Called only after the provider has proved retirement + invalidation and detached
+// this record under gpuLock. Descriptor completion/release must happen outside that lock.
+static void releaseHeldMemory(const PhxHeldMemory &held) {
+    if (held.bos) {
+        for (uint32_t h = 1; h < PHXN_MAX_BOS; h++) {
+            const PhxBo &b = held.bos[h];
+            if (!b.md)
+                continue;
+            if (b.host)
+                b.md->complete();
+            b.md->release();
+            memUncharge(b.size);
+        }
+        IOFree(held.bos, sizeof(PhxBo) * PHXN_MAX_BOS);
+    }
+    if (held.zombies) {
+        for (uint32_t i = 0; i < held.nZombies; i++) {
+            const PhxZombie &z = held.zombies[i];
+            if (z.host)
+                z.md->complete();
+            z.md->release();
+            memUncharge(z.size);
+        }
+        IOFree(held.zombies, sizeof(PhxZombie) * kPhxMaxZombies);
+    }
+}
+
 class PhxBringup : public IOService {
     OSDeclareDefaultStructors(PhxBringup)
 public:
@@ -285,6 +341,8 @@ public:
     // one GPUVM context (VMID 8..15) per client process: RADV instances allocate VAs independently
     uint32_t vmidAlloc();
     bool vmidFree(uint32_t vmid, uint64_t lastSeq);
+    bool holdVmMemory(uint32_t handle, uint64_t lastSeq, int pid,
+                      PhxBo *&bos, PhxZombie *&zombies, uint32_t &nZombies);
     bool dmaSafe() const { return __atomic_load_n(&gDmaUnsafe, __ATOMIC_ACQUIRE) == 0; }
     void failDma(uint32_t handle, const char *reason);
     IOReturn vmMap(uint32_t vmid, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size);
@@ -378,8 +436,9 @@ private:
         uint64_t chunkPhys[kPtChunks];
         uint64_t phys;                    // the root table
         uint32_t pages, used;
-        bool busy, quarantined;          // closed with unfinished work: retain tables and reserve its VMID until reboot
+        bool busy, quarantined;          // reserve tables and hardware VMID until verified reclamation
         uint32_t hw;                      // the hardware VMID pointed at these tables, 0 = none
+        PhxHeldMemory held;
     };
     static constexpr uint32_t kMaxCtx = 96;
     VmCtx vm[kMaxCtx]{};
@@ -390,8 +449,10 @@ private:
     HwVmid hwv[8]{};
     uint64_t hwTick{0};
     uint32_t vmBind(uint32_t handle);
-    VmCtx *vmCtx(uint32_t handle) { return handle && handle <= kMaxCtx && vm[handle - 1].busy && !vm[handle - 1].quarantined ? &vm[handle - 1] : nullptr; }
+    VmCtx *vmCtx(uint32_t handle) { return handle && handle <= kMaxCtx && vm[handle - 1].busy && !vm[handle - 1].quarantined && !vm[handle - 1].held.active ? &vm[handle - 1] : nullptr; }
     bool hasQuarantinedVm() const;
+    bool clearVmLocked(VmCtx &c);
+    bool reapQuarantined(bool preparingSleep = false);
     uint64_t *ptTable(const VmCtx &c, uint64_t phys) const;
     uint64_t ptTablePhys(VmCtx &c, uint32_t i);
     uint64_t *vmPte(VmCtx &c, uint64_t va, bool alloc);
@@ -459,14 +520,7 @@ public:
 private:
     int pid{0};
     char pname[32]{};
-    struct Bo {
-        IOMemoryDescriptor *md;   // an IOBufferMemoryDescriptor, or the caller's own pages (host, prepared)
-        uint64_t size;
-        uint32_t domain;
-        uint32_t bits;
-        uint8_t *kva;             // the kernel's view of the BO; NULL for host imports, which the kernel never reads
-        bool host;
-    };
+    using Bo = PhxBo;
     struct Map {
         bool used;
         uint32_t handle;
@@ -487,12 +541,8 @@ private:
     // A BO freed while the GPU may still run this client's work: its memory is held until the GPU retires lastSeq,
     // as amdgpu keeps a BO until its fences signal. Releasing it at once let the GPU (and its L2's write-backs) land in
     // pages the kernel had already handed to someone else.
-    struct Zombie {
-        IOMemoryDescriptor *md;
-        uint64_t size, seq;
-        bool host;
-    };
-    static constexpr uint32_t kMaxZombies = 1024;
+    using Zombie = PhxZombie;
+    static constexpr uint32_t kMaxZombies = kPhxMaxZombies;
     Zombie *zombies{nullptr};
     uint32_t nZombies{0};
     IOReturn doGemVa(IOExternalMethodArguments *a);
@@ -518,6 +568,7 @@ private:
     Bo *findBo(uint32_t h);
     bool ibCovered(uint64_t vaCanon, uint64_t bytes);
     void freeAll();
+    void closeVm();
 
     PhxBringup *owner{nullptr};
     IOLock *lock{nullptr};
@@ -678,7 +729,7 @@ static void fltInit(uint64_t carvePhys) {
                      static_cast<unsigned long long>(s->thread), static_cast<unsigned long long>(s->count));
         }
         static const char *const kType[] = {"?", "open", "close", "submit", "kill", "vmfault", "power", "adopt", "smu",
-                                            "bind", "hang", "wdt", "cc6", "KTEXT", "DMA_STOP", "CTX_HOLD"};
+                                            "bind", "hang", "wdt", "cc6", "KTEXT", "DMA_STOP", "CTX_HOLD", "CTX_RECLAIM"};
         if (oh->version == 2) {
             const auto meta = reinterpret_cast<const volatile uint64_t *>(p + 0x80);
             FPUT("v2 anchor: init_ns %llu epoch_us %llu; skipped nested slots %llu, busy event slots %llu\n",
@@ -692,7 +743,7 @@ static void fltInit(uint64_t carvePhys) {
             const volatile FltEvt *e = reinterpret_cast<const volatile FltEvt *>(p + 0x900) + (i % kFltEvts);
             FPUT("+%llu.%03llus cpu%u %s a=0x%x b=0x%llx c=0x%llx\n", static_cast<unsigned long long>(e->ns / 1000000000ull),
                  static_cast<unsigned long long>(e->ns / 1000000ull % 1000), e->cpu,
-                 e->type <= kFltEvHang + 4 ? kType[e->type] : "?", e->a, static_cast<unsigned long long>(e->b),
+                 e->type < sizeof(kType) / sizeof(kType[0]) ? kType[e->type] : "?", e->a, static_cast<unsigned long long>(e->b),
                  static_cast<unsigned long long>(e->c));
         }
         // the hang watchdog (+0x60 last user-space alive, +0x68 state)
@@ -1468,7 +1519,7 @@ void PhxBringup::stop(IOService *provider) {
     }
     gq[0].ready = gq[1].ready = false;
     for (VmCtx &c : vm) {
-        if (c.busy || !dmaSafe())
+        if (c.busy || c.quarantined || c.held.active || !dmaSafe())
             continue;   // no verified DMA shutdown: these descriptors must remain retained
         for (IOBufferMemoryDescriptor *b : c.chunk)
             if (b)
@@ -1527,7 +1578,11 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
         // nothing may reach the hardware: a submission into the dead ring made its client wait out the ring-space
         // timeout and fail (loginwindow died in RenderBox one second after a wake, and WindowServer closed with it).
         // Let the GPU finish what it has, then hold new submissions in gpuSubmit().
+        if (gpuLock)
+            IOLockLock(gpuLock);
         isSleeping = true;
+        if (gpuLock)
+            IOLockUnlock(gpuLock);
         // GFX goes into the sleep powered up, with GFXOFF disallowed (isSleeping keeps gfxoffPolicy from allowing it
         // again): closing the lid with GFX powered down reset the machine before the hibernation image was written
         // (seen on a WUJIE15XA, luuumi-dev/nullarc#25).
@@ -1537,6 +1592,9 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
         if (gpuLock && gpuReady()) {
             for (int i = 0; i < 2000 && gpuRetired() < gSeq; i++)
                 IOSleep(1);
+            // This callback has not acknowledged power-down yet: completed closed
+            // contexts can still obtain a real TLB ACK now. Never infer it on wake.
+            for (uint32_t i = 0; i < kMaxCtx && reapQuarantined(true); i++) {}
             IOLockLock(gpuLock);
             retiredAtSleep = gpuRetired();
             suspended = true;
@@ -1546,7 +1604,11 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
         }
     } else {
         pmResync = true;          // the SMU may have lost the driver table address and our limits
+        if (gpuLock)
+            IOLockLock(gpuLock);
         isSleeping = false;
+        if (gpuLock)
+            IOLockUnlock(gpuLock);
         gAliveNs = 0;             // re-armed only once user space says it is alive again after the wake
         gWdtSuspended = false;
         IOLog("PhxBringup: wake: %s\n", suspended ? "waiting for the bring-up to adopt the queues again" : "nothing held");
@@ -1808,7 +1870,7 @@ uint32_t PhxBringup::vmidAlloc() {
     }
     for (uint32_t i = 0; i < kMaxCtx; i++) {
         VmCtx &c = vm[i];
-        if (c.busy)
+        if (c.busy || c.quarantined || c.held.active)
             continue;
         if (!c.chunk[0]) {
             c.phys = ptTablePhys(c, 0);
@@ -1843,7 +1905,7 @@ uint32_t PhxBringup::vmBind(uint32_t handle) {
         const uint64_t done = gpuRetired();
         uint64_t oldest = ~0ull;
         for (uint32_t i = 0; i < kNumUserVmids; i++) {
-            if (hwv[i].ctx && vm[hwv[i].ctx - 1].quarantined)
+            if (hwv[i].ctx && (vm[hwv[i].ctx - 1].quarantined || vm[hwv[i].ctx - 1].held.active))
                 continue;   // even a later fence must not recycle a quarantined binding
             if (!hwv[i].ctx) {
                 pick = static_cast<int>(i);
@@ -1882,30 +1944,65 @@ uint32_t PhxBringup::vmBind(uint32_t handle) {
 // Release only after both execution and invalidation have completed. On failure the context stays busy,
 // so neither its hardware VMID nor its page tables can be reused while old accesses might still reach them.
 bool PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq) {
-    if (handle && handle <= kMaxCtx && vm[handle - 1].quarantined)
+    if (!gpuLock) {
+        failDma(handle, "client closed without GPU serialization");
         return false;
-    if (!vmCtx(handle))
-        return dmaSafe();
-    for (int i = 0; i < 2000 && dmaSafe() && gpuRetired() < lastSeq; i++)
+    }
+    // Check queue/power state under the same lock as the final proof. Do not poll
+    // fence memory after sleep has frozen the queues or while they are unavailable.
+    for (int i = 0; i < 2000; i++) {
+        IOLockLock(gpuLock);
+        const bool pending = vmCtx(handle) && dmaSafe() && !isSleeping && !suspended && gpuReady() &&
+                             gpuRetired() < lastSeq;
+        if (pending && i == 0)
+            OSIncrementAtomic(&gMemCloseBusy);
+        IOLockUnlock(gpuLock);
+        if (!pending)
+            break;
         IOSleep(1);
+    }
     IOLockLock(gpuLock);
+    if (handle && handle <= kMaxCtx && vm[handle - 1].quarantined) {
+        IOLockUnlock(gpuLock);
+        return false;
+    }
+    if (!vmCtx(handle)) {
+        failDma(handle, "closing context lost its reservation");
+        IOLockUnlock(gpuLock);
+        return false;
+    }
+    VmCtx &c = vm[handle - 1];
+    if (suspended || (isSleeping && !gpuReady())) {
+        c.quarantined = true;   // no invalidation across an unverified power transition
+        IOLockUnlock(gpuLock);
+        return false;
+    }
     if (!dmaSafe() || (lastSeq && !gpuReady())) {
         failDma(handle, "client closed with unavailable or unsafe GPU");
         IOLockUnlock(gpuLock);
         return false;
     }
-    VmCtx &c = vm[handle - 1];
     if (gpuRetired() < lastSeq) {
         // Pending work on a healthy queue is not a failed invalidation. The client
         // keeps every BO/import/zombie, and we retain unchanged tables and VMID.
         // Other clients may proceed once the shared queue makes progress.
         c.quarantined = true;
-        fltEvent(kFltEvHang + 5, handle, lastSeq, c.hw);
         IOLog("PhxBringup: closed ctx %u quarantined at seq %llu; other contexts remain enabled\n",
               handle, static_cast<unsigned long long>(lastSeq));
         IOLockUnlock(gpuLock);
         return false;
     }
+    // Even during the sleep drain, this lock prevents the power callback from
+    // freezing queues/acknowledging power-down until this verified close finishes.
+    const bool cleared = clearVmLocked(c);
+    IOLockUnlock(gpuLock);
+    return cleared;
+}
+
+// gpuLock held; caller has proved retirement while the GPU is powered and usable.
+// A failed ACK leaves the context and every descriptor reserved, even though its
+// CPU page tables have already been cleared. No new owner may reuse the VMID.
+bool PhxBringup::clearVmLocked(VmCtx &c) {
     for (uint32_t k = 0; k < kPtChunks && c.chunk[k] && k * kPtChunkPages < c.used; k++) {
         const uint32_t n = c.used - k * kPtChunkPages < kPtChunkPages ? c.used - k * kPtChunkPages : kPtChunkPages;
         uint8_t *p = static_cast<uint8_t *>(c.chunk[k]->getBytesNoCopy());
@@ -1914,22 +2011,86 @@ bool PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq) {
             flushLine(p + o);
     }
     if (c.hw) {
-        if (!vmFlushTlb(c.hw)) {
-            IOLockUnlock(gpuLock);
+        if (!vmFlushTlb(c.hw))
             return false;
-        }
         hwv[c.hw - kFirstUserVmid].ctx = 0;
         c.hw = 0;
     }
     c.used = 1;
     c.busy = false;
+    c.quarantined = false;
+    return true;
+}
+
+bool PhxBringup::holdVmMemory(uint32_t handle, uint64_t lastSeq, int pid,
+                              PhxBo *&bos, PhxZombie *&zombies, uint32_t &nZombies) {
+    if (!gpuLock)
+        return false;
+    IOLockLock(gpuLock);
+    if (!handle || handle > kMaxCtx || !vm[handle - 1].busy || vm[handle - 1].held.active) {
+        failDma(handle, "invalid quarantine ownership transfer");
+        IOLockUnlock(gpuLock);
+        return false;
+    }
+    VmCtx &c = vm[handle - 1];
+    c.quarantined = true;
+    c.held = PhxHeldMemory{bos, zombies, nZombies, lastSeq, pid, true};
+    bos = nullptr;
+    zombies = nullptr;
+    nZombies = 0;
+    OSIncrementAtomic(&gMemQuarantined);
+    OSIncrementAtomic(&gMemQuarantineTotal);
+    fltEvent(kFltEvHang + 5, handle, lastSeq, c.hw);
     IOLockUnlock(gpuLock);
+    return true;
+}
+
+// One context per tick bounds cleanup work. The sleep callback may repeat this
+// while hardware is still powered, before acknowledging power-down. A wake,
+// queue adoption, or late fence value after suspend never authorizes reclamation.
+bool PhxBringup::reapQuarantined(bool preparingSleep) {
+    if (!gpuLock)
+        return false;
+    PhxHeldMemory held{};
+    uint32_t handle = 0;
+    IOLockLock(gpuLock);
+    if (!dmaSafe() || !gpuReady() || suspended || (isSleeping && !preparingSleep)) {
+        IOLockUnlock(gpuLock);
+        return false;
+    }
+    // Avoid a BAR read on the normal tick when there is no ownership to reclaim.
+    for (uint32_t i = 0; i < kMaxCtx; i++) {
+        VmCtx &c = vm[i];
+        if (!c.held.active)
+            continue;
+        if (!c.busy || !c.quarantined) {
+            failDma(i + 1, "quarantine context lost its reservation");
+            break;
+        }
+        if (gpuRetired() < c.held.lastSeq)
+            continue;
+        if (!clearVmLocked(c))
+            break;
+        held = c.held;
+        c.held = PhxHeldMemory{};
+        handle = i + 1;
+        break;
+    }
+    IOLockUnlock(gpuLock);
+    if (!held.active)
+        return false;
+    releaseHeldMemory(held);
+    OSDecrementAtomic(&gMemQuarantined);
+    OSIncrementAtomic(&gMemReclaimed);
+    fltEvent(kFltEvHang + 6, handle, held.lastSeq, static_cast<uint64_t>(held.pid));
+    IOLog("PhxBringup: reclaimed closed ctx %u pid %d after seq %llu and TLB ACK\n",
+          handle, held.pid, static_cast<unsigned long long>(held.lastSeq));
     return true;
 }
 
 bool PhxBringup::hasQuarantinedVm() const {
     for (const VmCtx &c : vm)
-        if (c.quarantined)
+        if (c.quarantined || c.held.active)
             return true;
     return false;
 }
@@ -2211,6 +2372,7 @@ void PhxBringup::hangTick(thread_call_param_t self, thread_call_param_t) {
     }
     me->vmFaultCheck();
     me->hangCheck();
+    me->reapQuarantined();
     if (me->hangStop)
         return;
     uint64_t d;
@@ -2220,8 +2382,13 @@ void PhxBringup::hangTick(thread_call_param_t self, thread_call_param_t) {
 
 void PhxBringup::hangCheck() {
     const int limitMs = gHangMs;
-    if (limitMs <= 0 || !mmio || suspended)
+    if (limitMs <= 0 || !mmio || !gpuLock)
         return;
+    IOLockLock(gpuLock);
+    if (suspended || isSleeping || !dmaSafe()) {
+        IOLockUnlock(gpuLock);
+        return;
+    }
     uint64_t limit, now = mach_absolute_time();
     nanoseconds_to_absolutetime(static_cast<uint64_t>(limitMs) * 1000000ull, &limit);
     for (GpuQueue &q : gq) {
@@ -2258,6 +2425,7 @@ void PhxBringup::hangCheck() {
                   static_cast<unsigned long long>(q.fseq[oldest]));
         }
     }
+    IOLockUnlock(gpuLock);
 }
 
 // gfx_v11_0_ring_soft_recovery: SQ_CMD kill (CMD 3) broadcast (MODE 1), limited to one VMID unless `all`, inside RLC
@@ -3014,8 +3182,8 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
     return true;
 }
 
-// Only after a successful vmidFree. A failed drain/invalidation deliberately retains descriptor references,
-// their host-page wiring and memory accounting until reboot; the user-client metadata can still be destroyed.
+// Only after a successful vmidFree. Otherwise ownership belongs to the provider's
+// quarantine record; this client must neither release nor dereference those arrays.
 void IOAccelPhxNativeClient::freeAll() {
     if (quarantined)
         return;
@@ -3026,21 +3194,29 @@ void IOAccelPhxNativeClient::freeAll() {
     reapZombies(true);
 }
 
+void IOAccelPhxNativeClient::closeVm() {
+    if (vmid && owner) {
+        quarantined = !owner->vmidFree(vmid, lastSeq);
+        if (quarantined) {
+            if (!owner->holdVmMemory(vmid, lastSeq, pid, bos, zombies, nZombies)) {
+                // Unsupported teardown/invariant failure: retain descriptors forever,
+                // as before, rather than releasing memory without a valid reservation.
+                owner->failDma(vmid, "could not preserve quarantine ownership");
+                OSIncrementAtomic(&gMemQuarantined);
+                OSIncrementAtomic(&gMemQuarantineTotal);
+            }
+            IOLog("PhxBringup: retaining GPU memory for closed pid %d (%s), ctx %u\n", pid, pname, vmid);
+        }
+        vmid = 0;   // closed clients cannot use the provider's retained context again
+    }
+}
+
 IOReturn IOAccelPhxNativeClient::clientClose() {
     phxClientRegister(this, false);
     if (lock)
         IOLockLock(lock);
     closing = true;   // serialize teardown against submissions and BO/VA changes
-    if (vmid && owner) {
-        if (owner->gpuReady() && owner->gpuRetired() < lastSeq)
-            OSIncrementAtomic(&gMemCloseBusy);
-        quarantined = !owner->vmidFree(vmid, lastSeq);
-        if (quarantined) {
-            OSIncrementAtomic(&gMemQuarantined);
-            IOLog("PhxBringup: retaining GPU memory for closed pid %d (%s), ctx %u\n", pid, pname, vmid);
-        }
-        vmid = 0;   // on failure, the provider keeps the context busy permanently
-    }
+    closeVm();
     freeAll();
     if (lock)
         IOLockUnlock(lock);
@@ -3054,34 +3230,37 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
 
 void IOAccelPhxNativeClient::free() {
     phxClientRegister(this, false);
-    if (vmid && owner) {
-        quarantined = !owner->vmidFree(vmid, lastSeq);
-        if (quarantined)
-            OSIncrementAtomic(&gMemQuarantined);
-        vmid = 0;
-    }
+    closing = true;
+    closeVm();
     freeAll();
     if (sessionClaimed && owner)
         owner->releaseSession();
     if (bos)
         IOFree(bos, sizeof(Bo) * PHXN_MAX_BOS);
+    bos = nullptr;
     if (maps)
         IOFree(maps, sizeof(Map) * kMaxMaps);
+    maps = nullptr;
     if (zombies)
         IOFree(zombies, sizeof(Zombie) * kMaxZombies);
+    zombies = nullptr;
     if (lock)
         IOLockFree(lock);
     IOUserClient::free();
 }
 
 IOAccelPhxNativeClient::Bo *IOAccelPhxNativeClient::findBo(uint32_t h) {
-    if (h == 0 || h >= PHXN_MAX_BOS || !bos[h].md)
+    if (!bos || h == 0 || h >= PHXN_MAX_BOS || !bos[h].md)
         return nullptr;
     return &bos[h];
 }
 
 IOReturn IOAccelPhxNativeClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
     IOLockLock(lock);
+    if (closing) {
+        IOLockUnlock(lock);
+        return kIOReturnNotReady;
+    }
     Bo *b = findBo(type);
     if (!b) {
         IOLockUnlock(lock);

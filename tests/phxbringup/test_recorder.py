@@ -41,5 +41,13 @@ class RecorderTests(unittest.TestCase):
             m.sync_fd(123)
             fs.assert_called_once_with(123)
 
+    def test_reclaimed_history_is_distinct_from_currently_held_clients(self):
+        counters={'phx_mem_quarantined': 0, 'phx_mem_quarantine_total': 2, 'phx_mem_reclaimed': 2}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m, 'LOGDIR', Path(tmp)), patch.object(m, 'counter', side_effect=lambda name: counters.get(name)), patch.object(m, 'text_value', return_value=''):
+            m.Recorder('BOOT').telemetry()
+            row=json.loads((Path(tmp)/'rx16_telemetry.jsonl').read_text())
+            self.assertEqual(row['schema'], 9)
+            for key,value in counters.items():self.assertEqual(row['values'][key], value)
+
 if __name__ == '__main__':
     unittest.main()

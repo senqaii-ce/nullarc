@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RX16 recorder v7: independent heartbeat, cached counters, durable boot evidence.
+"""RX16 recorder v9: independent heartbeat, cached counters, durable boot evidence.
 
 Never polls MMIO or phx_cppc_dump. The only writes to the driver preserve the
 existing opt-in C6/watchdog policy. Missing counters are null, never zero.
@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 
-VERSION = 8
+VERSION = 9
 LOGDIR = Path('/var/log')
 EVIDENCE = Path('/var/db/rx16-evidence')
 KEYS = '''phx_pm_gfxclk phx_pm_busy phx_pm_socket_mw phx_pm_apu_mw
@@ -26,7 +26,8 @@ phx_pm_core_mw_avg phx_pm_gfx_temp phx_pm_soc_temp phx_pm_throttler
 phx_pm_errors phx_pm_cg_state phx_mem_bytes phx_mem_deferred phx_mem_close_busy
 phx_hang_kills phx_mem_ref_alloc phx_mem_ref_cap phx_cc6 phx_wdt_enable
 phx_wdt_state phx_ktext_on phx_ktext_hits phx_vm_faults phx_dma_unsafe
-phx_tlb_timeouts phx_tlb_slow_acks phx_tlb_max_us phx_mem_quarantined nmxaccel_headless nvaccelfb nvaccel_iop
+phx_tlb_timeouts phx_tlb_slow_acks phx_tlb_max_us phx_mem_quarantined
+phx_mem_quarantine_total phx_mem_reclaimed nmxaccel_headless nvaccelfb nvaccel_iop
 phxbos_flush'''.split()
 STRINGS = ['phx_ktext_last', 'phx_vm_last_fault', 'phx_wdt_info']
 libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)

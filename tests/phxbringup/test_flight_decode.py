@@ -27,6 +27,16 @@ class FlightDecodeTests(unittest.TestCase):
         for data in (b'', bytes(1048576)):
             with self.assertRaises(ValueError):list(m.decode(data))
 
+    def test_hold_and_reclaim_events_are_named_without_guessing_unknown_types(self):
+        data=bytearray(1048576)
+        struct.pack_into('<QIIQQQQ',data,0,m.MAGIC,2,3,100,30,2,3)
+        for i,kind in enumerate((15,16,65535)):
+            struct.pack_into('<QHHIQQ',data,0x900+i*32,100,1,kind,7,99,1234)
+            struct.pack_into('<Q',data,0x70000+i*8,i+1)
+        events=[r for r in m.decode(data) if r['kind']=='event']
+        self.assertEqual([r['type_name'] for r in events], ['CTX_HOLD','CTX_RECLAIM','unknown'])
+        self.assertTrue(all(r['committed'] and r['a']==7 and r['b']==99 for r in events))
+
     def test_bar_scopes_keep_byte_offset_and_writer_identity(self):
         data=bytearray(1048576)
         struct.pack_into('<QIIQQQQ',data,0,m.MAGIC,2,3,100,30,2,0)

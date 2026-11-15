@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One-shot, logged RX16 headless bring-up. Default is read-only preflight.
 
-Uses installed build 58 and firmware with the layout-aware mesboot. Never arms
+Uses installed build 59 and firmware with the layout-aware mesboot. Never arms
 the display, changes NVRAM, removes phxboot-off, or schedules a reboot. A failed
 run must be inspected and the machine rebooted before another bring-up attempt.
 """
@@ -65,9 +65,10 @@ def preflight(mesboot):
     if 'physical=0x340000000 size=0x100000000 GART-root=0x342400000' not in output:
         raise RuntimeError('mesboot layout disagrees with live registry')
     values = {}
-    for key, expected in [('phx_cc6', 0), ('phx_wdt_state', 1), ('phx_ktext_hits', 0),
+    for key, expected in [('phx_cc6', 0), ('phx_wdt_state', 1), ('phx_ktext_on', 1), ('phx_ktext_hits', 0),
                           ('phx_mem_bytes', 0), ('phx_vm_faults', 0), ('phxbos_flush', 0),
-                          ('phx_dma_unsafe', 0), ('phx_tlb_timeouts', 0), ('phx_mem_quarantined', 0)]:
+                          ('phx_dma_unsafe', 0), ('phx_tlb_timeouts', 0), ('phx_mem_quarantined', 0),
+                          ('phx_mem_quarantine_total', 0), ('phx_mem_reclaimed', 0)]:
         values[key] = int(read('/usr/sbin/sysctl', '-n', 'debug.' + key))
         if values[key] != expected:
             raise RuntimeError(f'unexpected {key}: {values[key]}')
@@ -75,8 +76,8 @@ def preflight(mesboot):
     p = entries[0]
     layout = {k: p[k] for k in ('phx-build', 'phx-fb-mc-base', 'phx-fb-phys', 'phx-fb-size')}
     if p.get('phx-tlb-timeout-us') != 100000:
-        raise RuntimeError('expected b58 100 ms GPUVM acknowledgement policy')
-    if layout != {'phx-build': 58, 'phx-fb-mc-base': 0x8000000000,
+        raise RuntimeError('expected b59 100 ms GPUVM acknowledgement policy')
+    if layout != {'phx-build': 59, 'phx-fb-mc-base': 0x8000000000,
                   'phx-fb-phys': 0x340000000, 'phx-fb-size': 0x100000000}:
         raise RuntimeError(f'this experiment is scoped to the inspected RX16: {layout}')
     # NMXAccel's display counters do not exist until claim starts the service.
@@ -139,7 +140,7 @@ def main():
             json.dump({'boot': state['boot'], 'output': str(args.output.resolve())}, marker)
             marker.flush()
             os.fsync(marker.fileno())
-        record('BEGIN headless validation: installed b58, 100 ms TLB deadline, tests only')
+        record('BEGIN headless validation: installed b59, deferred reclamation, tests only')
         # Atomic, root-owned replacement; backup above is the exact previous list.
         temp = ALLOW.with_name(ALLOW.name + '.rx16-test-new')
         with temp.open('x') as f:

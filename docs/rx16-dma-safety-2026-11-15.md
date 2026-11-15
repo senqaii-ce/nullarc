@@ -800,3 +800,89 @@ Evidence, exact test helpers/binaries, per-workload output, recorder samples and
 was induced, no missing ACK/hang was forced, and accelerated desktop, reset and S4 recovery are
 not validated. B-40/B-41 remain prerequisites for long-use/S4 acceptance. B-43's installed failure
 fallback has not been exercised by a real failed wake. Historical panic causality remains unproven.
+
+## b59 deferred quarantine reclamation, installed for next boot at 11:37 CET
+
+The b58 headless baseline exposed no quarantine, so it could not validate the unresolved B-40
+lifetime path. b59 now transfers the closing client's existing BO and zombie arrays into its
+provider-owned VM context. This needs no allocation during teardown and retains no user-client
+object. Host imports remain prepared, descriptor references remain held, and memory stays charged
+after the client itself is destroyed. Invalid ownership/reservation state stops DMA and retains
+the resources instead of allowing reuse.
+
+The existing 500 ms recovery tick can reclaim one held context after its last fence retires.
+Retirement, page-table clearing, TLB acknowledgement and reservation detachment happen under
+`gpuLock`; descriptor completion/release and metadata freeing happen outside that lock. A failed
+ACK preserves reservations and enters the existing global DMA-stop state. Hardware-VMID selection
+and hang recovery now share this serialization, preventing a stale hang decision from killing a
+new owner of a recycled VMID. No fence/BAR read is added by reclamation when no held record exists.
+
+The sleep callback may repeat this cleanup while the GPU is still powered, before acknowledging
+power-down. If a context remains pending when queues are frozen, it stays held across wake and
+queue re-adoption remains refused. A wake notification, adoption request or later fence read is
+not proof of a reset. This reduces B-41's completed-context case; it does **not** implement a
+verified reset contract or establish RX16 S4 support. The previously installed B-43 returned-error
+restart fallback is unchanged.
+
+Diagnostics now distinguish `phx_mem_quarantined` (currently held closed clients),
+`phx_mem_quarantine_total` (cumulative holds) and `phx_mem_reclaimed` (cumulative verified releases).
+`phx_mem_deferred` remains the existing cumulative BO-defer counter, not an active-memory gauge.
+Flight events 15/16 decode as CTX_HOLD/CTX_RECLAIM; the old kernel text decoder's off-by-one bound
+also no longer hides CTX_HOLD. Recorder v9 persists the new counters and keeps them null when the
+loaded kernel does not provide them. Post-boot and one-shot helpers require clean b59 recovery
+counters before a new b59 hardware test.
+
+All **12 regression programs passed**. The production-method DMA suite now passes **57 scenarios**
+with AddressSanitizer/UndefinedBehaviorSanitizer, including client destruction before reclamation,
+mixed imported/allocated/zombie BOs, failed/late ACK, suspended and unavailable queues, immediate
+reclamation during ownership handoff, context reuse before the old close returns, duplicate
+teardown, pre-sleep drain, pending work across wake, and 20 quarantine/reuse cycles. Hardware is
+simulated in these tests. Recovery-window tests preserve the 3/6-second stages; all existing
+bootstrap, flight, recorder, startup, wait-deadline and wake-error suites also pass.
+
+The release build succeeded with the same seven existing shadow/signedness warnings. Its only
+new undefined symbol is `_OSDecrementAtomic`, declared in MacKernelSDK and verified as an export
+of this installation's `/System/Library/Kernels/kernel`; the existing libkern dependency covers
+it. The staged and installed bundle passed ad-hoc signature verification and plist validation.
+
+- Next-boot b59 UUID: `1E74EB80-71FE-3F3F-BB15-B382E73C60E1`.
+- Signed binary SHA256: `9c3001073a1f75686c76859b052dae129e69b2bb24b6c7f8530f79976a0f1234`.
+- Exact b58 backup: internal ESP `EFI/OCT-SLEEP/Kexts/PB58SAVE`, plus an independent copy in the
+  evidence directory. Existing b54/b56/b57 backups remain intact.
+- OpenCore config SHA256 remains
+  `8db09bc95c2f7ce982104a27b89f1bb6f5e2807994e3cf1de6464269d97911ce`; only the reviewed kext bundle
+  was replaced. The internal ESP identity/root physical store were checked and the ESP unmounted.
+- Recorder, post-boot checker and dormant startup helper were replaced with hash-checked copies;
+  recorder v9 restarted gracefully as PID 6837. No plugin or PhxAccel change was made.
+
+The post-install check at 11:38:04 CET passed on the **still-loaded b58** and unchanged boot UUID
+`D6CE4C8E-7457-479D-8C5B-0EE3E8CE37B5`. Fresh v9 heartbeat/telemetry match this boot. Safety counters
+and held BO memory remain zero; the new b59-only counters are correctly null. Headless=1,
+display arming=0, display pipe=0, WindowServer PID=203. Startup stays OFF, the allow list stays
+tests-only, and no desktop one-shot or `phxfb-boot` NVRAM value is armed. The previous 1 MiB raw
+flight record retains SHA256 `3aedad5c7157692b58ddbe69e6aab27d62afb5d429dcdd007b37b75b22db1d36`.
+No GPU setup, sleep or reboot was triggered by this deployment.
+
+Evidence, signed candidate, exact backups, source snapshot, test results, deployment manifest
+and hash-checked `install.py --rollback`:
+`/Users/batuhankaraca/rx16-build/out/b59-reclaim-20261115-112924`.
+The rollback helper requires the verified internal ESP mounted and startup still OFF; it retains
+the displaced b59 bundle as `PB59SAVE` and restores the previous three userland files.
+
+**Next gate:** restart normally to load b59, verify its live UUID and counters, initialize
+headlessly once, then repeat normal workloads before a bounded busy-close/reclamation experiment.
+The hardware experiment must observe hold/reclaim counters, memory returning to baseline and
+context reuse; a successful normal workload alone does not establish this path. b59 hardware
+validation, forced-failure behavior, accelerated desktop and RX16 S4 remain pending. Historical
+panic causality remains unproven.
+
+Claude's later visible review (10:07:28 UTC) was also checked. Its proposal to exercise busy close
+on hardware is accepted as the next gate after the b59 baseline; the proposed abrupt-client-exit
+experiment must be bounded and must verify both hold and reclamation. The diagnostic concern
+about nested-slot skips is valid, with a terminology correction: these count failed acquisitions
+of an active-access slot, not drops from the independent 4096-event ring (whose drop count was
+zero). The first owner's outer scope remains recorded, but nested/concurrent access detail can
+be missing. The current record cannot attribute those 1165246 skips by access type, so claiming
+they were all harmless SMU polling would be unsupported. Classifying skipped access types or
+adding bounded secondary slots remains a B-37 diagnostics follow-up before desktop experiments;
+neither full flight coverage nor a historical root cause is established by b59.

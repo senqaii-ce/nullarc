@@ -22,6 +22,11 @@ def method(signature):
 methods = [
     'void PhxBringup::failDma(', 'bool PhxBringup::vmFlushTlb(',
     'uint32_t PhxBringup::vmidAlloc(', 'uint32_t PhxBringup::vmBind(',
+    'bool PhxBringup::clearVmLocked(', 'bool PhxBringup::holdVmMemory(',
+    'bool PhxBringup::reapQuarantined(', 'void IOAccelPhxNativeClient::closeVm(',
+    'IOReturn PhxBringup::setPowerState(',
+    'IOAccelPhxNativeClient::Bo *IOAccelPhxNativeClient::findBo(',
+    'IOReturn IOAccelPhxNativeClient::clientMemoryForType(',
     'bool PhxBringup::hasQuarantinedVm(', 'bool PhxBringup::vmidFree(', 'IOReturn PhxBringup::vmMap(', 'IOReturn PhxBringup::vmUnmap(',
     'void IOAccelPhxNativeClient::freeAll(', 'IOReturn IOAccelPhxNativeClient::clientClose(',
     'void IOAccelPhxNativeClient::free(',
@@ -33,38 +38,61 @@ PRELUDE = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 using SInt32 = int32_t;
+using UInt32 = uint32_t;
+using IOOptionBits = uint32_t;
 using IOReturn = int;
 using IOByteCount = uint64_t;
 using addr64_t = uint64_t;
 constexpr int kIOReturnSuccess=0, kIOReturnNotReady=1, kIOReturnTimeout=2,
  kIOReturnBadArgument=3, kIOReturnNotFound=4, kIOReturnNoResources=5, kIOReturnNoMemory=6, kIOReturnVMError=7;
+constexpr int IOPMAckImplied=0;
 constexpr uint32_t PHXN_MAX_BOS=8, PHXN_PLACED_HI_POOL=1;
 constexpr int kMaxMaps=8;
 constexpr uint32_t kFirstUserVmid=8, kRegInvEng17Req=1, kRegInvEng17Ack=2, kFltEvHang=100, kFltEvAdopt=7;
+constexpr uint32_t kFltEvPower=6;
 constexpr uint32_t kNumUserVmids=8, kRegCtx0BaseLo=3, kRegCtx0Cntl=4, kRegCtx0StartLo=5, kRegCtx0EndLo=6;
 constexpr uint64_t kPtAddrMask=0xfffff000, kPteSysFlags=7;
 constexpr int kIOMemoryMapperNone=0;
 static volatile SInt32 gDmaUnsafe, gTlbTimeouts, gMemQuarantined, gMemCloseBusy, gMemDeferred;
+static volatile SInt32 gMemQuarantineTotal, gMemReclaimed;
+static bool gWdtSuspended;
+static uint64_t gAliveNs;
+static void wdtStop(const char*){}
+class IOService {};
 static constexpr uint32_t kTlbTimeoutUs = 100000;
 static volatile SInt32 gTlbSlowAcks, gTlbMaxUs;
 static uint64_t timeNs, readCostNs;
 static uint64_t fltNs() { return timeNs; }
-static int sleeps, delays, regWrites, releases, completes, failures;
+static int sleeps, delays, regWrites, releases, completes, failures, metadataFrees;
+static int gpuDepth, clientDepth;
 static uint64_t uncharged;
 static void (*sleepHook)() = nullptr;
+static void (*unlockHook)() = nullptr;
+static void (*releaseHook)() = nullptr;
 void IOSleep(int) { ++sleeps; if(sleepHook) sleepHook(); }
 void IODelay(int us) { ++delays; timeNs += uint64_t(us) * 1000; }
-void IOLockLock(void*) {}
-void IOLockUnlock(void*) {}
+void IOLockLock(void *p) {
+ if(p==reinterpret_cast<void*>(1)){assert(!gpuDepth);++gpuDepth;}
+ if(p==reinterpret_cast<void*>(2)){assert(!gpuDepth&&!clientDepth);++clientDepth;}
+}
+void IOLockUnlock(void *p) {
+ if(p==reinterpret_cast<void*>(1)){
+  assert(gpuDepth==1);--gpuDepth;
+  if(unlockHook){auto h=unlockHook;unlockHook=nullptr;h();}
+ }
+ if(p==reinterpret_cast<void*>(2)){assert(clientDepth==1);--clientDepth;}
+}
 void IOLockFree(void*) {}
-void IOFree(void*, size_t) {}
+void IOFree(void *p, size_t) {assert(!gpuDepth);++metadataFrees;std::free(p);}
 void flushLine(void*) {}
 void fltEvent(uint32_t,uint32_t,uint64_t,uint64_t) {}
 void IOLog(const char*, ...) {}
 void memUncharge(uint64_t n) { uncharged+=n; }
 int OSIncrementAtomic(volatile SInt32 *p) { return ++*p; }
+int OSDecrementAtomic(volatile SInt32 *p) { return --*p; }
 bool OSCompareAndSwap(int old, int n, volatile SInt32 *p) { if(*p!=old)return false;*p=n;return true; }
 struct IOMemoryDescriptor {
  uint8_t bytes[4096]{};
@@ -73,32 +101,42 @@ struct IOMemoryDescriptor {
  addr64_t getPhysicalSegment(uint64_t off, IOByteCount *len, int) {
    *len=4096; return int(off/4096)==failAt ? 0 : 0x100000+off;
  }
- void complete() { ++completes; }
- void release() { ++releases; }
+ int completed=0,released=0;
+ void retain() {}
+ void complete() { assert(!gpuDepth);++completed;++completes; }
+ void release() { assert(!gpuDepth);if(releaseHook)releaseHook();++released;++releases; }
 };
 using IOBufferMemoryDescriptor=IOMemoryDescriptor;
+SHARED_MEMORY_TYPES
+static constexpr uint32_t kPhxMaxZombies=2;
+RELEASE_HELD_MEMORY
 struct IOExternalMethodArguments { uint64_t scalarInput[1]; };
 bool shape(IOExternalMethodArguments*,int,int,int,int) { return true; }
 class PhxBringup {
 public:
  static constexpr uint32_t kPtChunks=1, kPtChunkPages=1, kMaxCtx=2;
- struct VmCtx { IOBufferMemoryDescriptor *chunk[1]{}; uint32_t used=1; bool busy=true,quarantined=false; uint32_t hw=8,pages=1; uint64_t phys=0x100000; };
+ struct VmCtx { IOBufferMemoryDescriptor *chunk[1]{}; uint32_t used=1; bool busy=true,quarantined=false; uint32_t hw=8,pages=1; uint64_t phys=0x100000; PhxHeldMemory held{}; };
  struct HwVmid { uint32_t ctx=0; uint64_t lastSeq=0,lastUse=0; } hwv[8];
  VmCtx vm[2];
  uint64_t hwTick=0;
  PhxBringup() {hwv[0].ctx=1;vm[1].busy=false;vm[1].hw=0;}
+ ~PhxBringup(){for(auto &c:vm){std::free(c.held.bos);std::free(c.held.zombies);}}
  struct FakeMap {uint64_t getLength() const {return 1u<<20;}} aperture;
  FakeMap *fbAper=&aperture,*doorbellMap=&aperture;
  bool mmio=true;uint64_t fbMcBase=0x8000000000ull,fbAperLen=1u<<20;
  void *gpuLock=reinterpret_cast<void*>(1);
  uint64_t done=0, ptes[8]{};
- bool ready=true, ack=true;
+ bool ready=true, ack=true,isSleeping=false,suspended=false;
+ bool pmResync=false;
+ void *gfxLock=nullptr;
+ uint64_t gSeq=10,retiredAtSleep=0;
+ mutable int fenceReads=0;
  int ackDelay=0, ackReads=0;
  uint64_t ackAtNs=0;
  uint32_t ackMask=1u<<8;
  bool dmaSafe() const {return __atomic_load_n(&gDmaUnsafe,__ATOMIC_ACQUIRE)==0;}
  bool gpuReady() const {return ready;}
- uint64_t gpuRetired() const {return done;}
+ uint64_t gpuRetired() const {++fenceReads;return suspended?retiredAtSleep:done;}
  VM_CTX_METHOD
  uint32_t hwVmidCtx(uint32_t id) {return hwv[id-8].ctx;}
  uint32_t rreg(uint32_t) {++ackReads;timeNs+=readCostNs;return ack && ackReads>ackDelay && timeNs>=ackAtNs ? ackMask : 0;}
@@ -109,6 +147,10 @@ public:
  uint32_t vmidAlloc();
  uint32_t vmBind(uint32_t);
  bool hasQuarantinedVm() const;
+ bool clearVmLocked(VmCtx &);
+ bool holdVmMemory(uint32_t,uint64_t,int,PhxBo *&,PhxZombie *&,uint32_t &);
+ bool reapQuarantined(bool preparingSleep=false);
+ IOReturn setPowerState(unsigned long,IOService*);
  IOReturn adoptQueue(const uint64_t[6]);
  void failDma(uint32_t,const char*);
  bool vmFlushTlb(uint32_t);
@@ -120,23 +162,26 @@ public:
 class IOUserClient {public: void free() {} };
 class IOAccelPhxNativeClient : public IOUserClient {
 public:
- struct Bo {IOMemoryDescriptor *md=nullptr; uint64_t size=0; uint32_t domain=0,bits=0; uint8_t*kva=nullptr; bool host=false;};
+ using Bo=PhxBo;
  struct Map {bool used=false;uint32_t handle=0;uint64_t va=0,size=0,off=0;uint32_t flags=0;};
- struct Zombie {IOMemoryDescriptor *md; uint64_t size,seq; bool host;};
- static constexpr uint32_t kMaxZombies=2;
- Bo boStorage[PHXN_MAX_BOS]{};Bo *bos=boStorage;
- Map mapStorage[kMaxMaps]{};Map *maps=mapStorage;
- Zombie zombieStorage[kMaxZombies]{};Zombie *zombies=zombieStorage;
+ using Zombie=PhxZombie;
+ static constexpr uint32_t kMaxZombies=kPhxMaxZombies;
+ Bo *bos=static_cast<Bo*>(std::calloc(PHXN_MAX_BOS,sizeof(Bo)));
+ Map *maps=static_cast<Map*>(std::calloc(kMaxMaps,sizeof(Map)));
+ Zombie *zombies=static_cast<Zombie*>(std::calloc(kMaxZombies,sizeof(Zombie)));
  uint32_t nZombies=0,vmid=1;
  PhxBringup *owner;
  bool closing=false,quarantined=false,sessionClaimed=false;
- void *lock=nullptr;
+ void *lock=reinterpret_cast<void*>(2);
  int pid=1;const char*pname="test";
  uint64_t lastSeq=10,hostUsed=4096,gttUsed=0,hiUsed=0,visUsed=0;
  explicit IOAccelPhxNativeClient(PhxBringup *p):owner(p){}
- Bo *findBo(uint32_t h){return h>0&&h<PHXN_MAX_BOS&&bos[h].md?&bos[h]:nullptr;}
+ ~IOAccelPhxNativeClient(){std::free(bos);std::free(maps);std::free(zombies);}
+ Bo *findBo(uint32_t h);
+ IOReturn clientMemoryForType(UInt32,IOOptionBits*,IOMemoryDescriptor**);
  void terminate() {}
  void freeAll();
+ void closeVm();
  void free();
  IOReturn clientClose();
  IOReturn doBoFree(IOExternalMethodArguments*);
@@ -147,12 +192,27 @@ public:
 void phxClientRegister(IOAccelPhxNativeClient*,bool) {}
 void reset() {
  gDmaUnsafe=gTlbTimeouts=gMemQuarantined=gMemCloseBusy=gMemDeferred=0;
+ gMemQuarantineTotal=gMemReclaimed=0;
  sleeps=delays=regWrites=releases=completes=failures=0;uncharged=0;sleepHook=nullptr;
  timeNs=readCostNs=0;gTlbSlowAcks=gTlbMaxUs=0;
+ assert(!gpuDepth&&!clientDepth);metadataFrees=0;unlockHook=nullptr;releaseHook=nullptr;
+ gWdtSuspended=false;gAliveNs=42;
 }
 '''
 
 TESTS = r'''
+static PhxBringup *interleavedProvider;
+static void reapOnHandoff() {
+ if(interleavedProvider->vm[0].held.active) {
+  interleavedProvider->done=10;
+  assert(interleavedProvider->reapQuarantined());
+  assert(interleavedProvider->vmidAlloc()==1); // reuse before old clientClose returns
+ } else unlockHook=reapOnHandoff;
+}
+static void checkReleaseProof() {
+ assert(!interleavedProvider->vm[0].busy&&!interleavedProvider->vm[0].held.active);
+ assert(interleavedProvider->hwv[0].ctx==0&&interleavedProvider->ackReads>0);
+}
 int main() {
  int cases=0;
  {reset();PhxBringup p;assert(p.vmFlushTlb(8));assert(!gDmaUnsafe&&regWrites==1);++cases;}
@@ -244,6 +304,129 @@ int main() {
   assert(p.adoptQueue(q)==kIOReturnSuccess);assert(!p.vmidFree(1,10));
   assert(p.adoptQueue(q)==kIOReturnNotReady);p.done=100;
   assert(p.adoptQueue(q)==kIOReturnNotReady&&!gDmaUnsafe);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor host,normal,z;
+  auto *c=new IOAccelPhxNativeClient(&p);
+  c->bos[1]={&host,4096,0,0,nullptr,true};c->bos[2]={&normal,8192,0,0,nullptr,false};
+  c->zombies[0]={&z,4096,10,true};c->nZombies=1;
+  auto *bos=c->bos;auto *zombies=c->zombies;
+  c->clientClose();assert(!c->bos&&!c->zombies&&!c->nZombies);
+  assert(p.vm[0].held.bos==bos&&p.vm[0].held.zombies==zombies&&p.vm[0].held.nZombies==1);
+  c->free();delete c;assert(releases==0&&metadataFrees==1&&gMemQuarantined==1&&gMemQuarantineTotal==1);
+  p.done=10;interleavedProvider=&p;releaseHook=checkReleaseProof;
+  assert(p.reapQuarantined());releaseHook=nullptr;
+  assert(host.released==1&&normal.released==1&&z.released==1&&completes==2&&uncharged==16384);
+  assert(metadataFrees==3&&gMemQuarantined==0&&gMemReclaimed==1&&!p.hasQuarantinedVm());
+  assert(p.vmidAlloc()==1);assert(p.vmBind(1)==8);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md,page;IOAccelPhxNativeClient c(&p);
+  page.bytes[0]=77;p.vm[0].chunk[0]=&page;c.bos[1]={&md,4096,0,0,nullptr,true};c.clientClose();
+  assert(!p.reapQuarantined());assert(page.bytes[0]==77&&regWrites==0&&metadataFrees==0&&releases==0);
+  p.done=9;assert(!p.reapQuarantined());p.done=10;assert(p.reapQuarantined());
+  assert(page.bytes[0]==0&&md.released==1&&gMemQuarantined==0);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&md,4096,0,0,nullptr,true};c.clientClose();p.done=10;p.ack=false;
+  assert(!p.reapQuarantined());assert(gDmaUnsafe&&gTlbTimeouts==1&&p.vm[0].held.active&&p.vm[0].busy);
+  assert(gMemQuarantined==1&&!gMemReclaimed&&releases==0&&completes==0&&metadataFrees==0);
+  int writes=regWrites;p.ack=true;assert(!p.reapQuarantined()&&regWrites==writes);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&md,4096,0,0,nullptr,true};c.clientClose();p.done=10;gDmaUnsafe=1;
+  int reads=p.fenceReads;assert(!p.reapQuarantined());
+  assert(p.fenceReads==reads&&regWrites==0&&releases==0&&p.vm[0].held.active);++cases;}
+ {reset();PhxBringup p;IOAccelPhxNativeClient c(&p);c.clientClose();p.ready=false;p.done=100;
+  int reads=p.fenceReads;assert(!p.reapQuarantined());
+  assert(!gDmaUnsafe&&p.fenceReads==reads&&regWrites==0&&p.vm[0].held.active);++cases;}
+ {reset();PhxBringup p;IOAccelPhxNativeClient c(&p);c.clientClose();p.done=100;p.isSleeping=true;
+  int reads=p.fenceReads;assert(!p.reapQuarantined()&&p.fenceReads==reads&&regWrites==0);
+  assert(p.reapQuarantined(true));assert(!gMemQuarantined&&gMemReclaimed==1);++cases;}
+ {reset();PhxBringup p;IOAccelPhxNativeClient c(&p);c.clientClose();p.done=100;p.suspended=true;
+  int reads=p.fenceReads;assert(!p.reapQuarantined()&&!p.reapQuarantined(true));
+  assert(p.fenceReads==reads&&regWrites==0&&gMemQuarantined==1);
+  const uint64_t q[6]={0x1000,256,0x2000,0,0,0x3000};
+  assert(p.adoptQueue(q)==kIOReturnNotReady);++cases;}
+ {reset();PhxBringup p;IOAccelPhxNativeClient c(&p);p.isSleeping=true;p.done=0;
+  c.clientClose();assert(!gDmaUnsafe&&gMemQuarantined==1&&sleeps==0&&regWrites==0);
+  assert(!p.reapQuarantined());p.done=10;assert(p.reapQuarantined(true));++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);p.isSleeping=true;p.done=10;
+  c.bos[1]={&md,4096,0,0,nullptr,true};c.clientClose();
+  assert(!c.quarantined&&!gMemQuarantined&&!gMemQuarantineTotal&&sleeps==0&&md.released==1);
+  assert(regWrites==1&&!p.vm[0].busy);++cases;}
+ {reset();PhxBringup p;IOAccelPhxNativeClient c(&p);p.suspended=true;p.done=10;
+  c.clientClose();assert(!gDmaUnsafe&&gMemQuarantined==1&&sleeps==0&&regWrites==0);
+  assert(!p.reapQuarantined());++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;auto *c=new IOAccelPhxNativeClient(&p);
+  c->bos[1]={&md,4096,0,0,nullptr,true};c->free();delete c;
+  assert(gMemQuarantined==1&&p.vm[0].held.active&&releases==0);
+  p.done=10;assert(p.reapQuarantined());assert(md.completed==1&&md.released==1);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&md,4096,0,0,nullptr,true};c.clientClose();c.clientClose();
+  assert(gMemQuarantined==1&&gMemQuarantineTotal==1);p.done=10;assert(p.reapQuarantined());
+  c.freeAll();assert(!p.reapQuarantined());c.free();
+  assert(releases==1&&uncharged==4096&&gMemQuarantined==0&&gMemReclaimed==1);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&md,4096,0,0,nullptr,true};interleavedProvider=&p;
+  sleepHook=[](){interleavedProvider->done=10;};c.clientClose();
+  assert(!gMemQuarantined&&!gMemQuarantineTotal&&!p.vm[0].busy&&releases==1&&sleeps==1);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&md,4096,0,0,nullptr,true};assert(!p.vmidFree(1,10));p.done=10;
+  assert(!p.reapQuarantined()&&p.vm[0].busy&&regWrites==0);
+  c.clientClose();assert(p.reapQuarantined()&&releases==1);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&md,4096,0,0,nullptr,true};interleavedProvider=&p;unlockHook=reapOnHandoff;
+  c.clientClose();assert(!c.bos&&!c.zombies&&c.vmid==0&&c.quarantined);
+  assert(gMemQuarantined==0&&gMemQuarantineTotal==1&&gMemReclaimed==1&&md.released==1);
+  assert(p.vm[0].busy&&!p.vm[0].quarantined);c.free();assert(md.released==1);++cases;}
+ {reset();PhxBringup p;IOAccelPhxNativeClient c(&p),second(&p);c.clientClose();
+  auto *original=p.vm[0].held.bos;auto *other=second.bos;
+  assert(!p.holdVmMemory(1,10,2,second.bos,second.zombies,second.nZombies));
+  assert(gDmaUnsafe&&p.vm[0].held.bos==original&&second.bos==other&&gMemQuarantined==1);++cases;}
+ {reset();PhxBringup p;assert(!p.reapQuarantined());assert(!p.fenceReads&&!regWrites);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
+  p.vm[0].hw=0;p.hwv[0].ctx=0;c.lastSeq=0;
+  c.bos[1]={&md,4096,0,0,nullptr,true};
+  assert(p.holdVmMemory(1,0,1,c.bos,c.zombies,c.nZombies));c.vmid=0;c.quarantined=true;
+  assert(p.reapQuarantined()&&regWrites==0&&md.released==1);++cases;}
+ {reset();PhxBringup p;IOAccelPhxNativeClient c(&p),second(&p);
+  second.vmid=2;p.vm[1].busy=true;p.vm[1].hw=9;p.hwv[1].ctx=2;p.ackMask=0xff00;
+  c.clientClose();second.clientClose();assert(gMemQuarantined==2);p.done=100;
+  assert(p.reapQuarantined()&&gMemQuarantined==1&&p.vm[1].held.active);
+  assert(p.reapQuarantined()&&gMemQuarantined==0&&gMemReclaimed==2);
+  assert(!p.reapQuarantined()&&!p.hasQuarantinedVm());++cases;}
+ {reset();PhxBringup p;p.vm[0].busy=false;p.hwv[0].ctx=0;p.ackMask=0xff00;
+  for(int i=0;i<20;i++) {
+   IOAccelPhxNativeClient c(&p);IOMemoryDescriptor md;
+   c.vmid=p.vmidAlloc();assert(c.vmid==1&&p.vmBind(c.vmid)==8);p.done=0;
+   c.bos[1]={&md,4096,0,0,nullptr,true};c.clientClose();assert(gMemQuarantined==1);
+   p.done=10;assert(p.reapQuarantined());assert(md.released==1&&gMemQuarantined==0);
+  }
+  assert(gMemQuarantineTotal==20&&gMemReclaimed==20&&releases==20&&uncharged==20*4096);++cases;}
+ {reset();PhxBringup p;IOAccelPhxNativeClient c(&p);c.clientClose();p.done=10;p.ackAtNs=5000000;
+  assert(p.reapQuarantined()&&gTlbSlowAcks==1&&gTlbMaxUs==5000&&!gDmaUnsafe);++cases;}
+ {reset();PhxBringup p;IOAccelPhxNativeClient c(&p);c.clientClose();p.done=10;
+  const uint64_t q[6]={0x1000,256,0x2000,0,0,0x3000};
+  assert(p.adoptQueue(q)==kIOReturnNotReady);assert(p.reapQuarantined());
+  assert(p.adoptQueue(q)==kIOReturnSuccess);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&md,4096,0,0,nullptr,true};c.clientClose();p.done=10;
+  assert(p.setPowerState(0,nullptr)==IOPMAckImplied);
+  assert(p.isSleeping&&p.suspended&&p.retiredAtSleep==10&&gWdtSuspended);
+  assert(md.released==1&&!p.hasQuarantinedVm()&&gMemQuarantined==0);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&md,4096,0,0,nullptr,true};c.clientClose();interleavedProvider=&p;sleeps=0;
+  sleepHook=[](){interleavedProvider->done=10;};p.setPowerState(0,nullptr);
+  assert(sleeps==1&&p.suspended&&md.released==1&&gMemReclaimed==1);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&md,4096,0,0,nullptr,true};c.clientClose();p.setPowerState(0,nullptr);
+  assert(p.suspended&&p.isSleeping&&gMemQuarantined==1&&releases==0&&regWrites==0);
+  p.done=100;p.setPowerState(1,nullptr);
+  assert(!p.isSleeping&&p.suspended&&!gWdtSuspended&&gAliveNs==0&&p.pmResync);
+  assert(!p.reapQuarantined()&&!p.reapQuarantined(true)&&releases==0);
+  const uint64_t q[6]={0x1000,256,0x2000,0,0,0x3000};assert(p.adoptQueue(q)==kIOReturnNotReady);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&md,4096,0,0,nullptr,true};c.clientClose();IOOptionBits options=0;IOMemoryDescriptor *out=nullptr;
+  assert(!c.findBo(1));assert(c.clientMemoryForType(1,&options,&out)==kIOReturnNotReady&&!out);
+  p.done=10;assert(p.reapQuarantined());assert(c.clientMemoryForType(1,&options,&out)==kIOReturnNotReady);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);p.vm[0].busy=false;
+  c.bos[1]={&md,4096,0,0,nullptr,true};c.clientClose();
+  assert(gDmaUnsafe&&c.quarantined&&gMemQuarantined==1&&md.released==0&&regWrites==0);++cases;}
  printf("%d DMA lifetime scenarios passed (production method bodies, fake hardware).\n",cases);
 }
 '''
@@ -254,7 +437,10 @@ adopt_gate = method('IOReturn PhxBringup::adoptQueue(').split('    GpuQueue &q =
 with tempfile.TemporaryDirectory(prefix='phx-dma-tests-') as folder:
     source = Path(folder) / 'dma_tests.cpp'
     binary = Path(folder) / 'dma_tests'
-    source.write_text(PRELUDE.replace('VM_CTX_METHOD', method('VmCtx *vmCtx(')) + '\n\n'.join(method(m) for m in methods) + adopt_gate + TESTS)
-    subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',
+    prelude = PRELUDE.replace('VM_CTX_METHOD', method('VmCtx *vmCtx('))
+    prelude = prelude.replace('SHARED_MEMORY_TYPES', '\n'.join(method('struct '+name+' {')+';' for name in ['PhxBo','PhxZombie','PhxHeldMemory']))
+    prelude = prelude.replace('RELEASE_HELD_MEMORY', method('static void releaseHeldMemory('))
+    source.write_text(prelude + '\n\n'.join(method(m) for m in methods) + adopt_gate + TESTS)
+    subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fsanitize=address,undefined',
                     str(source),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True)

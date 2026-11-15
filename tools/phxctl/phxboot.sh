@@ -80,7 +80,7 @@ touch "$MARK" || bringup_fail "cannot persist attempt marker"
 sync
 apps_only || bringup_fail "cannot restrict Metal allow list"
 if [ "$DESKTOP_ONCE" = 1 ]; then
-    ioreg -l | grep -Eq '"phx-build" = 58$' || bringup_fail "one-boot test requires b58"
+    ioreg -l | grep -Eq '"phx-build" = 59$' || bringup_fail "one-boot test requires b59"
     # Opens a read-only user client so the lazy safety counters exist. No GPU initialization.
     "$G/phxctl/mesboot" layout || bringup_fail "layout/counter registration"
     # The recorder establishes the existing C6/watchdog policy independently at boot.
@@ -93,7 +93,7 @@ if [ "$DESKTOP_ONCE" = 1 ]; then
         sleep 1
     done
     [ "$ready" = 1 ] || bringup_fail "boot guards not ready"
-    for key in phx_dma_unsafe phx_tlb_timeouts phx_mem_quarantined phx_vm_faults phx_ktext_hits; do
+    for key in phx_dma_unsafe phx_tlb_timeouts phx_mem_quarantined phx_mem_quarantine_total phx_mem_reclaimed phx_vm_faults phx_ktext_hits; do
         [ "$(sysctl -n debug.$key 2>/dev/null)" = 0 ] || bringup_fail "unsafe or unavailable $key"
     done
 fi
