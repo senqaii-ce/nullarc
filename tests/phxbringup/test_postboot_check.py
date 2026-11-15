@@ -38,11 +38,11 @@ class PostbootTests(unittest.TestCase):
         self.assertEqual(result['scope'], 'boot_guards_and_logging')
 
     def test_wrong_build_truncated_raw_or_dma_stop_fail(self):
-        for kwargs in ({'build': 54}, {'build': 58}, {'build': 57, 'tlb_timeout_us': 1000}, {'raw_size': 8192}, {'unsafe': 1}):
+        for kwargs in ({'build': 54}, {'build': 59}, {'build': 57, 'tlb_timeout_us': 1000}, {'raw_size': 8192}, {'unsafe': 1}):
             self.assertFalse(self.check(**kwargs)['passed'])
 
-    def test_b57_reports_explicit_timeout_policy(self):
-        result = self.check(build=57)
+    def test_b58_reports_explicit_timeout_policy(self):
+        result = self.check(build=58)
         self.assertTrue(result['passed'])
         self.assertEqual(result['tlb_timeout_us'], 100000)
 

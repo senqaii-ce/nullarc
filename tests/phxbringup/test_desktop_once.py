@@ -13,7 +13,7 @@ case "$name" in
    if [[ "$*" == *PhxAMDFB* ]]; then [[ "${NO_PANEL:-0}" != 1 ]] && echo PhxAMDFB
    elif [[ "$*" == *IOFramebuffer* ]]; then echo '<class IOFramebuffer>'
    elif [[ "$*" == *NMXAccel* ]]; then echo NMXAccel
-   else echo '\"phx-build\" = '${BUILD:-57}; fi; exit 0 ;;
+   else echo '\"phx-build\" = '${BUILD:-58}; fi; exit 0 ;;
  sysctl)
    [[ "$*" == *"${FAIL_SETTING:-NOT_A_SETTING}"* ]] && exit 1
    case "$*" in
@@ -79,7 +79,7 @@ class DesktopOnceTests(unittest.TestCase):
   self.run_script(C6='1')
   self.assertNotIn('GPU full.sh',self.calls());self.assertIn('shutdown -r now',self.calls())
  def test_wrong_build_never_opens_gpu_client(self):
-  self.run_script(BUILD='56')
+  self.run_script(BUILD='57')
   self.assertNotIn('GPU ',self.calls());self.assertIn('shutdown -r now',self.calls())
  def test_first_windowserver_report_falls_back(self):
   self.run_script(NEW_REPORT='1')

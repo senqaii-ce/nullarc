@@ -37,7 +37,7 @@ def main():
     boot = recorder.text_value('kern.bootsessionuuid')
     result.update(boot_id=boot, time=datetime.datetime.now().astimezone().isoformat())
     result['startup_disabled'] = Path('/Users/Shared/gpu/phxboot-off').exists()
-    result['passed'] = (result.get('build') in (56, 57) and result.get('flight_ready') is True and
+    result['passed'] = (result.get('build') in (56, 57, 58) and result.get('flight_ready') is True and
                         (result.get('build') == 56 or result.get('tlb_timeout_us') == 100000) and
                         result.get('values') == dict(zip(KEYS, [0, 1, 1, 0, 0, 0, 0, 0])) and
                         result['startup_disabled'])

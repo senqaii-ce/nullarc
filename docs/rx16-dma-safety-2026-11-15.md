@@ -557,3 +557,77 @@ helper remains an immutable historical artifact; its reviewed-script hash no lon
 the installed script, so it refuses to arm. Prepare a fresh arming preflight only after b57's
 headless validation. The earlier "desktop test ready" state is superseded by this additional
 kernel-validation step.
+
+## Follow-up review: close quarantine, recovery timing and BAR evidence
+
+Claude's response at 2026-11-15 02:33:30 UTC correctly separated an unavailable/unsafe
+invalidation engine from a healthy queue that still has a closing client's work pending.
+My earlier rejection conflated those cases. Preserving the latter client's full memory
+ownership and reserving its VMID can avoid a permanent global stop without pretending
+to solve queue starvation. The implementation now makes that distinction in **build 58**:
+
+- A close that still has unfinished work after the existing drain wait sets the provider
+  context's `quarantined` flag. The client retains every BO, imported descriptor and zombie;
+  the provider keeps its page tables unchanged. No `failDma` is called for this case.
+- The context stays busy and cannot map/unmap or submit again. Hardware VMID selection
+  skips its binding, even if its old fence later retires. It is not opportunistically recycled.
+- Queue re-adoption refuses while any such context exists, before clearing queue state or
+  hardware bindings. This prevents the existing wake/reinitialization path from erasing the
+  reservation. Verified reclamation after reset/sleep is not implemented; retained resources
+  and scarce VMIDs last until reboot. Repeated quarantine can exhaust those resources.
+- Failed TLB invalidation, an already latched safety stop, or disappearance of the GPU
+  while work remains still uses the global stop. Other healthy clients remain eligible
+  after a pure close quarantine, but a stuck shared queue can still delay them.
+
+The expanded harness runs actual allocation/binding/close/map/free methods and the real
+pre-mutation adoption gates. **30 scenarios pass under ASAN/UBSAN**, including another
+context binding/mapping after close quarantine, no reserved-VMID reuse after a late fence,
+all-VMID exhaustion, retained imports/zombies through final client destruction, denied
+re-adoption, and unchanged global stop on failed ACK. This does not yet prove hardware
+recovery after killing a live long-running application.
+
+Claude was also right that a **5-second process deadline precedes kernel recovery**.
+Executing the actual `hangCheck` state machine with a fake clock shows default wave-kill
+requests at **3.0 and 6.0 seconds**: the outer `now-lastProgress < limit` check prevents
+the nominal half-limit second-stage branch from executing at 4.5 seconds. Its timing was
+left unchanged. The Metal total per-fence deadline is now **20 seconds**, with 250 ms
+poll slices and overrides capped at 20 seconds for WindowServer. Deterministic tests
+verify completions at 6, 12 and 19.75 seconds succeed without disabling the backend,
+whereas actual deadline expiry/device loss still disables it without success retirement.
+The production recovery-window test guards against lowering the default deadline below
+that recovery window again. This is not a guarantee against the OS watchdog: multiple
+consecutive waits, other blocking work or a changed kernel timeout can still exhaust its
+40-second check-in window. Queue scheduling/cancellation/reset remain separate work.
+
+The proposed BAR evidence collection was useful and was implemented for the native queue
+path: fence reads (including `gpuRetired` polling), batched ring writes, ring readback,
+write-pointer writes/readback, and BAR2 doorbell writes now use the non-overwriting CPU
+slots. One scope covers a packet batch rather than adding a recorder barrier per dword.
+Bringup slot states 4/5/6 mean BAR0 read/BAR0 write/BAR2 doorbell, with the byte offset in
+`what`; the existing accelerator writer has a separate slot region and unchanged semantics.
+Both the boot summary and offline decoder label these states. Event 15 records local
+context quarantine. No CPU memory mapping/cache policy or HDP-flush behavior was changed.
+
+An old active BAR scope can help locate a stall, but is not proof of its cause. In particular,
+"no BAR scope means the hypothesis is eliminated" is too strong: nested scopes can be skipped,
+power loss can destroy the record, and the new scopes do not cover every firmware/SMU bulk
+access. CPU labels denote entry CPU, not a guarantee against migration. Instrumentation cost
+and coverage must be assessed in the next b58 hardware test.
+
+All **10 regression test programs** pass. The new kernel builds with the same seven warnings
+and no new undefined symbols; the new plugin retains its baseline 336 warnings. Signatures
+verify. Installed kernel UUID is `D3714925-7E7C-335A-AC06-B25554BF0577`; installed plugin UUID
+is `2DBD4D8A-1042-3D94-B9F1-DC0E2B9D0DAE`. b57 was backed up under `PB57SAVE` on the verified
+internal EFI (b56's `PB56SAVE` remains), and the five-second plugin bundle was backed up too.
+OpenCore config/allow list/NVRAM arming were not changed; EFI was unmounted.
+
+Two ordinary two-second IOSurface probes loaded the new plugin on the still-running **b56**:
+84 copy-path frames and 85 direct-import frames, 8382569 pixels checked, zero safety counters
+and held BO bytes at completion. Driver logs confirm the newly built policy. WindowServer pid
+203 and boot UUID remained unchanged, with no new crash report. This smoke test does not
+exercise WindowServer's timeout or b58's new kernel paths.
+
+Evidence: `/Users/batuhankaraca/rx16-build/out/claude-followup-20261115-0335`.
+**Next boot now targets b58, superseding the unbooted b57 candidate.** Startup remains OFF
+and the dormant desktop guard requires b58. First verify b58 headlessly; only then prepare
+a fresh one-boot desktop preflight. No GPU reinitialization, display arming or reboot was issued.
