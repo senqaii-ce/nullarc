@@ -1132,3 +1132,37 @@ Evidence: `/Users/batuhankaraca/rx16-build/out/b60-validation-20261115-121939`.
 `close/` and `after/` contain the probe binaries/sources, calibration, original supervisors,
 per-case logs, observer audit, post-reclamation checks and recorder samples. `SHA256SUMS`
 covers the finalized evidence. The user's untracked `RX16_DEVIR_2026-11-13.zip` was untouched.
+
+## b60 hang recovery on hardware (Claude), 2026-11-15
+
+Run on the live b60 headless GPU of boot `DD96C13C-95A4-4027-B543-E26C289F2DAA` (GPU initialized
+once at 12:24 by Codex's helper; startup OFF, WindowServer PID 203 not on the GPU). No kernel, EFI,
+NVRAM or installed-file change. Probe: `tools/mtlprobe/stallprobe.m`, built as `mtlprobe` (the
+built-in test allowlist). Every workload is finite: the `long` dispatch is one lane doing 450 M
+atomic increments, about 8 s if nothing recovers it, so a failed kill cannot wedge the GPU forever.
+
+| Phase | What | Result |
+|---|---|---|
+| cal | 4 short jobs | 4/4 correct, no kill |
+| h1 | one long dispatch alone | killed 3.14 s after commit (`gfx queue stuck 3000 ms at seq 48342: killed the waves of VMID 8`); counter 216.8 M of 450 M |
+| post1 | 16 short jobs | 16/16 correct |
+| h2 | long + 5 burst clients launched 0.5 s later | killed at 3.43 s; the clients' device setup waited behind the stall (`dummy zero-fill did not complete — vkWaitForFences -> 2`), then 80/80 correct after the kill. No back-pressure: the clients were still initializing during the stall |
+| post2 | 16 short jobs | 16/16 correct |
+| h3 | 5 clients prepared first (READY), long committed, gate opened 1.57 s later: 80 jobs committed during the stall | kill 3.10 s after the long commit, VMID 13 (the long client) only; all 80 burst jobs correct, finished just after the kill; no submit timeout |
+| post3 | 16 short jobs | 16/16 correct |
+
+Final: `phx_hang_kills` 3, DMA unsafe / TLB timeouts / VM faults / quarantine / BO bytes 0, TLB ACK
+max 25 us, watchdog state 1 throughout, no new Kernel/WindowServer report.
+
+What this shows: the 3 s kill stage works on RX16 with b60's lock changes, also while five other
+clients are committing, and targets only the stalled VMID; the GPU and later clients are healthy.
+What it does not show: that submissions actually waited inside `gpuSubmit` (81 submissions exceed
+the 63-entry history, but no counter exists; a b61 counter would settle it), the 6 s kill-all stage,
+an unrecoverable stall, VMID pressure, or a desktop/WindowServer deadline.
+
+New finding **B-46**: all three killed submissions completed with `MTLCommandBufferStatusCompleted`
+and no error, carrying a partial result (215–238 M of 450 M). The application is not told its work
+was cut short. Linux marks such a job guilty and its context lost.
+
+Evidence: `/Users/batuhankaraca/rx16-build/out/claude-hang-20261115-125714` (`run_stall.py`,
+`run_h3.py`, `samples.jsonl`, per-client stdout/stderr/driver logs, `result.json`, `SHA256SUMS`).

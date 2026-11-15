@@ -1,0 +1,104 @@
+// Bounded GPU-stall probe for the kernel hang recovery (PhxBringup hangCheck) and
+// submission back-pressure (B-44). Build as `mtlprobe` (the built-in test allowlist):
+//   clang -fobjc-arc -framework Foundation -framework Metal -framework QuartzCore stallprobe.m -o mtlprobe
+// Usage:
+//   mtlprobe long ITERATIONS          one single-lane dispatch; the fence does not move until it ends
+//   mtlprobe burst ITERATIONS JOBS [GATE]
+//                                     JOBS short dispatches committed at once, then waited for; with GATE, the
+//                                     device, pipeline and command buffers are prepared first, READY is printed,
+//                                     and the commit waits (at most 30 s) until the file GATE exists
+// Every workload is finite: if recovery does nothing, `long` still ends by itself
+// (~17.7 ns per iteration on the 780M), so a failed kill cannot wedge the GPU forever.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static NSString *const source = @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void finite(device atomic_uint *out [[buffer(0)]],\n"
+    "                   constant uint &iterations [[buffer(1)]]) {\n"
+    "  for (uint i=0; i<iterations; ++i)\n"
+    "    atomic_fetch_add_explicit(out, 1u, memory_order_relaxed);\n"
+    "}\n";
+
+static unsigned long parseBounded(const char *s, unsigned long limit) {
+    char *end = NULL;
+    unsigned long n = strtoul(s, &end, 10);
+    if (!*s || *end || n == 0 || n > limit) return 0;
+    return n;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    const bool isLong = argc == 3 && !strcmp(argv[1], "long");
+    const bool isBurst = (argc == 4 || argc == 5) && !strcmp(argv[1], "burst");
+    const char *gate = isBurst && argc == 5 ? argv[4] : NULL;
+    if (!isLong && !isBurst) return 64;
+    // long: at most ~16 s of GPU time unrecovered; burst: short jobs only
+    const uint32_t iterations = (uint32_t)parseBounded(argv[2], isLong ? 900000000ul : 2000000ul);
+    const unsigned jobs = isLong ? 1 : (unsigned)parseBounded(argv[3], 64);
+    if (!iterations || !jobs) return 64;
+    @autoreleasepool {
+        id<MTLDevice> dev = nil;
+        for (id<MTLDevice> candidate in MTLCopyAllDevices())
+            if ([NSStringFromClass(candidate.class) hasPrefix:@"NVMTL"]) dev = candidate;
+        if (!dev) { fprintf(stderr, "NVMTL device unavailable\n"); return 1; }
+        NSError *error = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:source options:nil error:&error];
+        id<MTLComputePipelineState> pipeline = lib ?
+            [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"finite"] error:&error] : nil;
+        if (!pipeline) { fprintf(stderr, "pipeline: %s\n", error.description.UTF8String); return 2; }
+        id<MTLBuffer> buffer = [dev newBufferWithLength:256 * 64 options:MTLResourceStorageModeShared];
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        if (!buffer || !buffer.contents || !queue) return 3;
+        memset(buffer.contents, 0, 256 * 64);
+        NSMutableArray<id<MTLCommandBuffer>> *commands = [NSMutableArray new];
+        for (unsigned i = 0; i < jobs; ++i) {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+            if (!cb || !encoder) return 4;
+            [encoder setComputePipelineState:pipeline];
+            [encoder setBuffer:buffer offset:256 * i atIndex:0];
+            [encoder setBytes:&iterations length:sizeof(iterations) atIndex:1];
+            [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [encoder endEncoding];
+            [commands addObject:cb];
+        }
+        if (gate) {
+            printf("READY pid=%d gate=%s\n", getpid(), gate);
+            const double t0 = CACurrentMediaTime();
+            while (access(gate, F_OK) != 0) {
+                if (CACurrentMediaTime() - t0 > 30) { fprintf(stderr, "gate never opened\n"); return 5; }
+                usleep(1000);
+            }
+        }
+        const double start = CACurrentMediaTime();
+        printf("START pid=%d mode=%s iterations=%u jobs=%u wall=%.6f\n", getpid(), argv[1], iterations, jobs,
+               [[NSDate date] timeIntervalSince1970]);
+        for (id<MTLCommandBuffer> cb in commands) [cb commit];
+        printf("COMMITTED jobs=%u elapsed=%.6f\n", jobs, CACurrentMediaTime() - start);
+        unsigned ok = 0, partial = 0, failed = 0;
+        double lastDone = 0;
+        for (unsigned i = 0; i < jobs; ++i) {
+            id<MTLCommandBuffer> cb = commands[i];
+            [cb waitUntilCompleted];
+            const double t = CACurrentMediaTime() - start;
+            if (t > lastDone) lastDone = t;
+            const uint32_t actual = *(uint32_t *)((char *)buffer.contents + 256 * i);
+            const bool complete = cb.status == MTLCommandBufferStatusCompleted && !cb.error;
+            if (complete && actual == iterations) ok++;
+            else if (complete) partial++;
+            else failed++;
+            if (isLong || !complete || actual != iterations)
+                printf("JOB %u status=%ld counter=%u expected=%u done=%.6f error=%s\n", i, (long)cb.status, actual,
+                       iterations, t, cb.error ? cb.error.description.UTF8String : "none");
+        }
+        printf("RESULT mode=%s ok=%u partial=%u failed=%u last_done=%.6f\n", argv[1], ok, partial, failed, lastDone);
+        return failed ? 10 : 0;
+    }
+}
