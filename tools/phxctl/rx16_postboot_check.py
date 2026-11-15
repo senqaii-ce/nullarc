@@ -26,7 +26,7 @@ def main():
             values = {k: int(run('/usr/sbin/sysctl', '-n', 'debug.' + k)) for k in KEYS}
             driver = entries[0]
             recovery = ({k: int(run('/usr/sbin/sysctl', '-n', 'debug.' + k)) for k in RECOVERY_KEYS}
-                        if driver.get('phx-build') in (59, 60, 61) else None)
+                        if driver.get('phx-build') in (59, 60, 61, 62) else None)
             result = {'build': driver.get('phx-build'), 'flight_ready': driver.get('phx-flight-ready'),
                       'tlb_timeout_us': driver.get('phx-tlb-timeout-us'),
                       'recovery': recovery,
@@ -41,10 +41,10 @@ def main():
     boot = recorder.text_value('kern.bootsessionuuid')
     result.update(boot_id=boot, time=datetime.datetime.now().astimezone().isoformat())
     result['startup_disabled'] = Path('/Users/Shared/gpu/phxboot-off').exists()
-    result['passed'] = (result.get('build') in (56, 57, 58, 59, 60, 61) and result.get('flight_ready') is True and
+    result['passed'] = (result.get('build') in (56, 57, 58, 59, 60, 61, 62) and result.get('flight_ready') is True and
                         (result.get('build') == 56 or result.get('tlb_timeout_us') == 100000) and
                         result.get('values') == dict(zip(KEYS, [0, 1, 1, 0, 0, 0, 0, 0])) and
-                        (result.get('build') not in (59, 60, 61) or result.get('recovery') == dict.fromkeys(RECOVERY_KEYS, 0)) and
+                        (result.get('build') not in (59, 60, 61, 62) or result.get('recovery') == dict.fromkeys(RECOVERY_KEYS, 0)) and
                         result['startup_disabled'])
     raw = recorder.sysctl_bytes('debug.phx_flight_prev_raw')
     result['previous_raw_bytes'] = len(raw) if raw else 0
