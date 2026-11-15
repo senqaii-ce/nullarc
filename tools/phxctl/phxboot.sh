@@ -128,6 +128,21 @@ if [ $M2 = 1 ]; then
     # a copied frame completes on the next VBL tick, as a flip latches: fewer frames presented twice within one refresh
     # and then a skipped one (2026-10-21)
     sysctl -w debug.nvaccel_iop_vsync=1 >/dev/null 2>&1
+    # One-boot experiments (RX16 freeze hunt): $G/phxboot-experiment holds name=value lines for a fixed set of display
+    # and PM settings, applied here as root before WindowServer opens the panel (a reboot drops the user's sudo, so
+    # setting them after login failed). Anything else in the file, or a failed setting, stops the test.
+    if [ "$DESKTOP_ONCE" = 1 ] && [ -f "$G/phxboot-experiment" ]; then
+        while IFS='=' read -r name value || [ -n "$name" ]; do
+            case "$name" in ''|'#'*) continue ;; esac
+            case "$name" in
+                nvaccel_iop_async|nvaccel_surface_gpu_on|nvaccel_iop_vsync|nvaccel_iop_sse|phxagdc|phxfb_alias|phx_pm_ms) ;;
+                *) m2_fail "experiment setting $name is not allowed" ;;
+            esac
+            [[ "$value" =~ ^[0-9]+$ ]] || m2_fail "experiment value for $name is not a number"
+            sysctl -w "debug.$name=$value" >/dev/null || m2_fail "experiment setting $name=$value"
+            echo "experiment: debug.$name=$value"
+        done < "$G/phxboot-experiment"
+    fi
     if [ "$DESKTOP_ONCE" = 1 ]; then desktop_only || m2_fail "cannot set compositor allow list"
     else all_apps "; WindowServer composites on the 780M (armed only)" '!WindowServer'; fi
     # WindowServer's process starts early but opens the panel only once GPUWrangler publishes the GPU, which the busy

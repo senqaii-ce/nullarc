@@ -72,6 +72,29 @@ class DesktopOnceTests(unittest.TestCase):
   (self.g/'phxfb-alias-off').touch()
   self.run_script(FAIL_SETTING='debug.phxfb_alias=0')
   self.assertIn('shutdown -r now',self.calls());self.assertNotIn('debug.nvaccelfb=1',self.calls())
+ def test_experiment_settings_are_applied_before_the_allow_list(self):
+  (self.g/'phxboot-experiment').write_text('# E8\nnvaccel_iop_async=0\n\nphxagdc=0\n')
+  self.assertEqual(self.run_script().returncode,0)
+  c=self.calls()
+  self.assertLess(c.index('debug.nvaccel_iop_async=0'),c.index('debug.phxagdc=0'))
+  self.assertLess(c.index('debug.phxagdc=1'),c.index('debug.phxagdc=0'))   # the experiment overrides the default
+  self.assertIn('experiment: debug.nvaccel_iop_async=0',(self.r/'phxboot.log').read_text())
+ def test_last_experiment_line_without_newline_is_applied(self):
+  (self.g/'phxboot-experiment').write_text('nvaccel_iop_async=0')
+  self.assertEqual(self.run_script().returncode,0)
+  self.assertIn('debug.nvaccel_iop_async=0',self.calls())
+ def test_unknown_experiment_setting_falls_back(self):
+  (self.g/'phxboot-experiment').write_text('kern.securelevel=0\n')
+  self.run_script()
+  self.assertIn('shutdown -r now',self.calls());self.assertNotIn('kern.securelevel',self.calls())
+ def test_non_numeric_experiment_value_falls_back(self):
+  (self.g/'phxboot-experiment').write_text('nvaccel_iop_async=0;reboot\n')
+  self.run_script()
+  self.assertIn('shutdown -r now',self.calls());self.assertNotIn('nvaccel_iop_async=0;',self.calls())
+ def test_experiment_file_ignored_without_one_shot(self):
+  (self.g/'phxboot-experiment').write_text('nvaccel_iop_async=0\n')
+  self.run_script(once=False)
+  self.assertNotIn('nvaccel_iop_async',self.calls())
  def test_pending_previous_attempt_fails_closed(self):
   (self.r/'pending').touch();self.run_script()
   self.assertNotIn('GPU ',self.calls());self.assertIn('nvram -d phxfb-boot',self.calls())
