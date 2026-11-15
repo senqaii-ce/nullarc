@@ -1363,3 +1363,10 @@ freezes. Next, single-variable desktop experiments on PhxAccel's WindowServer-on
 session, on the fast (alias) copy path where b61/E3 froze within 2.5–3.5 min. E8: `debug.nvaccel_iop_async=0`
 (synchronous swaps instead of the thread-call completion), set right after the desktop comes up. `phxfb-alias-off`
 was removed for these experiments and must be restored afterwards.
+
+**Baseline attempt (b62, alias, async on, 19:01):** the automatic run started, but the user closed the test tab
+while at the machine, so the copy rate fell to ~7/s and the run was stopped at 19:06 as invalid. The accelerated
+session then stayed up without a freeze until 19:51 (45 min, light use). The display had slept (19:44); at 19:51:25
+WindowServer aborted in CoreDisplay's display pipe (B-48) and the one-boot guard restarted normally, clearing the
+next E8 arming. A narrow `/etc/sudoers.d/rx16-gpu-tests` (exact commands only, added at the user's request) and
+`phxboot-experiment` now let the experiments run after a reboot without the user.
