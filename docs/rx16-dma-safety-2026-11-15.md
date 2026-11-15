@@ -743,3 +743,60 @@ reset covers, and correlate it with a trustworthy hibernation/reset epoch. A cha
 a generic wake notification is not sufficient. No scratch-register or kernel changes were made.
 
 The next hardware stage remains a normal boot into b58 followed by headless validation.
+
+## b58 headless hardware validation completed, 2026-11-15 11:02 CET
+
+The user restarted normally and renewed sudo for the guarded test. Boot UUID is
+`D6CE4C8E-7457-479D-8C5B-0EE3E8CE37B5`; the live PhxBringup UUID is the staged b58
+`D3714925-7E7C-335A-AC06-B25554BF0577`. IORegistry reports build 58 and the 100000 us
+TLB deadline. The automatic post-boot check passed at 10:47:25 with flight recording ready,
+C6 off, watchdog and kernel-text guard on, and all safety counters zero. Recorder v8's
+heartbeat/telemetry streams are fresh and match this boot. The installed Metal plugin remains
+UUID `2DBD4D8A-1042-3D94-B9F1-DC0E2B9D0DAE` (20-second WindowServer policy).
+
+The one-shot helper checked AC power, the live RX16 memory layout, unchanged firmware inputs,
+startup OFF, absent display arming/services, and zero BO/safety counters. Firmware, GART,
+compute/gfx queue self-tests and adoption succeeded; claim completed at 10:50:24. Headless
+publication completed at 10:51:24. GPU initialization was performed exactly once in this boot.
+
+The same probe binaries used for b56 were copied into the new evidence directory:
+
+- Initial compute and render probes passed and reported native ABI build 58.
+- Forty sequential compute/render pairs and five batches of four concurrent clients passed:
+  **102 successful workloads** including the initial probes. The 100-workload phase lasted
+  202.3 seconds. Compute values and rendered pixels were checked, rather than just exit codes.
+- Both IOSurface paths passed two-second smoke probes (83 copy-path frames and 86 direct-import
+  frames), then ran concurrently for five minutes with changing input pixels and full output checks:
+
+| Row bytes / path | Frames | Pixels checked | Longest observed frame |
+|---|---:|---:|---:|
+| 1152 / GPU copy fallback | 12696 | 629734296 | 3.681 ms |
+| 1280 / direct host import | 12885 | 639108885 | 2.409 ms |
+
+The five-minute run checked **25581 frames / 1268843181 pixels**. Driver logs confirm both
+transfer routes. These paced probes are not a desktop benchmark or an isolated measurement of
+the new BAR instrumentation's overhead.
+
+During the surface run, sampled BO memory stayed at 26152960 bytes, then returned to zero;
+deferred BOs also ended at zero. Overall BO peak was 49590272 bytes. DMA unsafe, TLB timeouts,
+quarantined clients, VM faults, kernel-text hits, hang kills, and busy closes remained zero at
+the recorded checkpoints. Maximum recorded TLB ACK wait was **1 us**, with zero slow ACKs.
+Headless=1, display arming=0 and display pipe=0 throughout. WindowServer PID 203 and the boot
+UUID did not change; the supervisors detected no new Kernel/WindowServer report. All probe and
+supervisor processes exited. Startup stays OFF and the allow list remains tests-only.
+
+The previous boot's **v2** flight record also survived this restart: 1048576 bytes, SHA256
+`3aedad5c7157692b58ddbe69e6aab27d62afb5d429dcdd007b37b75b22db1d36`, boot sequence 8.
+All 4096 retained events have matching commit markers, no incomplete events or active slots
+were decoded, and event drops are zero. The 1165246 nested-slot skips are reported, not hidden.
+The raw driver's snapshot hash remained unchanged after the b58 workloads. This validates
+preservation of that earlier b56 record; it does not prove complete current BAR coverage or
+exclude a stall hypothesis.
+
+Evidence, exact test helpers/binaries, per-workload output, recorder samples and results:
+`/Users/batuhankaraca/rx16-build/out/b58-validation-20261115-105001`.
+
+**Acceptance is limited to normal headless workloads and diagnostics.** No busy-close quarantine
+was induced, no missing ACK/hang was forced, and accelerated desktop, reset and S4 recovery are
+not validated. B-40/B-41 remain prerequisites for long-use/S4 acceptance. B-43's installed failure
+fallback has not been exercised by a real failed wake. Historical panic causality remains unproven.
