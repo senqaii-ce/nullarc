@@ -1292,3 +1292,27 @@ not freeze the machine in 15 min; it does not test the power/CPU-load hypothesis
 
 **b62** (`57a7636`, flight-record GPU progress) installed 15:16 with the user's approval (b61 kept as
 `PB61SAVE`); startup helpers gated on b62 (`837313a`) and installed; E2 armed (one-boot desktop, idle 15 min).
+
+## E2 and E3 on b62 (Claude), 2026-11-15 16:09–16:44
+
+**E2 (idle accelerated desktop):** armed 16:09:10, ran until the display slept (displaysleep 10 min, screen
+locked 16:32) with no freeze; only ~1167 frames were copied, since an idle desktop barely updates. So E2 says
+little about the active path.
+
+**E3 (moving window):** `tools/anim/wintest 900` (WT_MODE=plain, a window circling 120 times a second;
+started with `launchctl asuser`, display kept awake with `caffeinate -d`) began ~16:41:00 at ~55 copied frames
+a second. The system stopped ~16:43:25 (record: heartbeat +2092.957 s, user space +2092.799 s, VBL
++2093.176 s, last submit +2093.184 s). Next boot reset cause: `fch_s5=0x00080800 cf9=6` (a CF9 full reset,
+not the FCH watchdog); no machine check, no panic report, no `aapl,panic-info`.
+
+b62's progress record answers Codex's question: the GPU was not behind. `gpu_progress` at +2092.960 s:
+emitted 68037, gfx fence done 68037. Over the last 4022 submits the completed fence trailed the submitted
+sequence by at most 3; the last submit (68093) saw 68092 done.
+
+The record holds one **active PhxAccel slot**: CPU (APIC 0) in display transaction phase `0x204` = kIopCopy|4,
+"copying pixels", since +2093.193 s (9 ms after the last submit), after 57786 completed copies. That loop reads
+WindowServer's surface and writes the scan-out through PhxFB's system-RAM alias of the carve-out
+(`0x340000000`, which maps write-back; the loop uses movnti and an sfence). The b61 freeze record had no active
+slot, so the copy may be where the CPU happened to be rather than the trigger. Next: E4, the same moving-window
+load with `debug.phxfb_alias=0` (copies through the BAR) set right after the desktop comes up, compared by number
+of copies rather than time (E3 stopped after ~8000 motion copies, b61 after ~5900 total).
