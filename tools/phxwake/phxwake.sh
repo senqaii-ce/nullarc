@@ -12,11 +12,24 @@ ioreg -rc NMXAccel -d0 | grep -q NMXAccel || { echo "no accelerator: nothing to 
 v=$($P regs 0x2004 | awk '{print $2}')
 if [ "$v" != "0x00000000" ]; then echo "GPU still up (GRBM_STATUS $v): nothing to do"; exit 0; fi
 t0=$(date +%s)
-MC=1 CS=1 ADOPT=1 GFX=1 AG=1 bash $G/full.sh kiqsched | grep -E "^compute:|^gfx:|adopt"
-killall shutdown 2>/dev/null          # full.sh arms a reboot in case the bring-up hangs the bus
+# Keep the complete bring-up log and its exit status. A failed adoption must not
+# open the display gates, including when quarantine intentionally refuses it.
+MC=1 CS=1 ADOPT=1 GFX=1 AG=1 bash "$G/full.sh" kiqsched
+wake_bringup_status=$?
+if [ "$wake_bringup_status" -ne 0 ]; then
+    echo "GPU bring-up failed (status $wake_bringup_status): leaving wake gates closed"
+    exit "$wake_bringup_status"
+fi
+killall shutdown 2>/dev/null          # cancel any scheduled fallback only after successful bring-up
 sysctl -w debug.phxbos_flush=0 >/dev/null 2>&1
-sysctl -w debug.phxfb_wake=1 >/dev/null
-sysctl -w debug.nvaccelfb=9 >/dev/null
+if ! sysctl -w debug.phxfb_wake=1 >/dev/null; then
+    echo "framebuffer wake gate failed: accelerator remains disabled"
+    exit 1
+fi
+if ! sysctl -w debug.nvaccelfb=9 >/dev/null; then
+    echo "accelerator wake failed"
+    exit 1
+fi
 # what the boot does after the bring-up (gpuclk.sh): clock cap and clock gating
 $P smu 0x1b 800 | tail -1
 if [ -x /usr/local/libexec/gpucg.sh ] && [ ! -e $G/gpucg-off ]; then /usr/local/libexec/gpucg.sh all; fi

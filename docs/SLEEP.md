@@ -7,6 +7,14 @@ image, the machine powers off, and the next power-on restores the session, GPU i
 Verified on a MECHREVO WUJIE15XA (Ryzen 7 8745HS, Radeon 780M, macOS 26.7): sleep from the Apple menu or by closing
 the lid, power button to wake, the desktop is back with every window about 2 s after the kernel has resumed.
 
+**RX16 validation status (2026-11-15):** this WUJIE15XA result does not establish RX16 sleep/wake support.
+The installed next-boot PhxBringup b58 deliberately refuses queue re-adoption while a quarantined context exists;
+there is no deferred reclamation or verified power-cycle recovery yet. S4 acceptance is blocked by B-40/B-41 in
+[BUGS.md](../BUGS.md). The wake helper now preserves bring-up errors and leaves display gates closed on failure;
+that is error containment, not successful GPU recovery. A wake callback or zero GRBM_STATUS alone must not authorize
+releasing memory still potentially reachable by DMA. Test b58 headlessly first, then finish reclamation/recovery
+before RX16 S4 validation.
+
 ## What each piece does
 
 | Piece | Why |

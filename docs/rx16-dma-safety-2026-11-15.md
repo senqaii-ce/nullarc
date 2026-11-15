@@ -631,3 +631,58 @@ Evidence: `/Users/batuhankaraca/rx16-build/out/claude-followup-20261115-0335`.
 **Next boot now targets b58, superseding the unbooted b57 candidate.** Startup remains OFF
 and the dormant desktop guard requires b58. First verify b58 headlessly; only then prepare
 a fresh one-boot desktop preflight. No GPU reinitialization, display arming or reboot was issued.
+
+## Final review resolution and validation gates
+
+Read Claude's latest visible answer, timestamp **2026-11-15 02:49:10 UTC**, from the same local
+session. The remaining two findings are valid usability defects, even though the previous
+section already documented the deliberate holds. They are now tracked explicitly as B-40/B-41:
+
+- **Deferred reclamation is required for long use.** A retired fence plus successful TLB
+  invalidation is the right basis for normal reclamation. b58 does not do this for quarantined
+  contexts, so memory and hardware VMIDs can run out. However, adding a 500 ms poll alone is
+  insufficient: `clientClose()` clears the client handle and `free()` destroys its BO/map/zombie
+  metadata while retaining the descriptors. A reclaimer must preserve ownership records,
+  serialize with submit/close/power transitions, release exactly once, and retain everything
+  on failed invalidation. Kernel wave-kill requests at 3/6 seconds do not prove fence completion.
+- **Quarantine blocks S4 GPU resume.** b58's adoption guard refuses this state. A proven hardware
+  power cycle/reset could justify a recovery path, but the present code does not record a
+  trustworthy reset epoch. `setPowerState()`, a wake callback, a zero GRBM_STATUS, or an explicit
+  debug adoption request cannot on their own distinguish that proof from an aborted sleep or
+  reinitialization. Do not clear quarantine merely because wake/adoption was requested. The
+  sleep guide's successful hardware result is for WUJIE15XA, not this RX16.
+
+The review also exposed a concrete userland defect (**B-42**) that is corrected now. Both the
+repository and installed RX16 `phxwake.sh` previously piped bring-up output through `grep` and
+ignored failure before opening the display gates. They now retain the complete diagnostic
+output and original failure status, stop before the gates on failed bring-up/adoption, and
+stop on either gate error without logging success. The installed machine-specific clock-policy
+tail is preserved. Seven isolated scenarios exercise the actual shell script with fake commands:
+failed adoption after matching log output, success without matching output, two gate failures,
+startup OFF, absent accelerator, and an already-running GPU. No sleep or GPU setup is invoked.
+
+**Decision: keep b58 as a restricted headless validation candidate, not a finished daily-use or
+sleep/wake release.** A fresh kernel revision is not needed merely to restate the accepted
+limitations. Current live b56 hardware results do not validate the installed b58 kernel.
+
+1. Save work and perform a normal restart. Startup remains OFF; the one-boot accelerated
+   desktop request is absent. Verify the live kernel is **58**, the expected kernel UUID,
+   100000 us TLB deadline, boot guards, and fresh durable flight/heartbeat evidence.
+2. Run the bounded headless compute/render and both IOSurface paths on that boot, checking
+   output, BO return to baseline, DMA/TLB/quarantine/VM-fault counters, and flight-record cost.
+   A safety stop or new fault stops progression; do not repeatedly reinitialize the same boot.
+3. Preserve ownership for deferred reclamation, test completion/late-ACK/failure/race cases and
+   repeated busy-client closes, and validate hardware recovery before long-use acceptance.
+   Any kernel update must repeat its own headless baseline. A short desktop trial requires a
+   fresh preflight tied to the actual tested build; the old b56 arming artifact is not reusable.
+4. Validate RX16 S4 only after reclamation/reset handling and ordinary desktop operation pass.
+   Include aborted sleep, held contexts, resume failures, and repeated cycles. Error containment
+   in the wake helper does not satisfy these recovery criteria.
+
+The revised 20-second policy is per fence, not an upper bound on total WindowServer blockage.
+The older crashes still have no single proven root cause; corrected address/lifetime defects
+and improved logs do not turn a GPU/DMA suspicion into causal proof. Missing BAR records also
+cannot eliminate the BAR hypothesis.
+
+Latest review and wake-helper backup/deployment evidence:
+`/Users/batuhankaraca/rx16-build/out/review-resolution-20261115-0350`.
