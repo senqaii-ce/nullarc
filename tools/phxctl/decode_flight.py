@@ -34,7 +34,8 @@ def decode(data):
             what, state, start, done, thread = struct.unpack_from('<IIQQQ', data, slots + slot*32)
             if state:
                 yield {'kind': 'active_slot', 'writer': name, 'cpu_at_entry': slot, 'what': what,
-                       'state': state, 'start_ns': start, 'completed': done, 'thread': hex(thread),
+                       'state': state, 'operation': ({1: 'rreg', 2: 'wreg', 3: 'smu', 4: 'bar0_read', 5: 'bar0_write', 6: 'bar2_doorbell'}.get(state, 'unknown') if name == 'bringup' else 'accel_scope'),
+                       'start_ns': start, 'completed': done, 'thread': hex(thread),
                        'ownership_checked': version == 2}
         for sequence in range(max(0, total-capacity), total):
             index = sequence % capacity

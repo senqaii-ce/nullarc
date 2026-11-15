@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 57u
+#define PHX_KEXT_BUILD 58u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -378,7 +378,7 @@ private:
         uint64_t chunkPhys[kPtChunks];
         uint64_t phys;                    // the root table
         uint32_t pages, used;
-        bool busy;
+        bool busy, quarantined;          // closed with unfinished work: retain tables and reserve its VMID until reboot
         uint32_t hw;                      // the hardware VMID pointed at these tables, 0 = none
     };
     static constexpr uint32_t kMaxCtx = 96;
@@ -390,7 +390,8 @@ private:
     HwVmid hwv[8]{};
     uint64_t hwTick{0};
     uint32_t vmBind(uint32_t handle);
-    VmCtx *vmCtx(uint32_t handle) { return handle && handle <= kMaxCtx && vm[handle - 1].busy ? &vm[handle - 1] : nullptr; }
+    VmCtx *vmCtx(uint32_t handle) { return handle && handle <= kMaxCtx && vm[handle - 1].busy && !vm[handle - 1].quarantined ? &vm[handle - 1] : nullptr; }
+    bool hasQuarantinedVm() const;
     uint64_t *ptTable(const VmCtx &c, uint64_t phys) const;
     uint64_t ptTablePhys(VmCtx &c, uint32_t i);
     uint64_t *vmPte(VmCtx &c, uint64_t va, bool alloc);
@@ -553,7 +554,7 @@ OSDefineMetaClassAndStructors(IOAccelPhxNativeClient, IOUserClient)
 static constexpr uint64_t kFltOff = 0x0F000000ull, kFltSize = 0x100000ull, kFltMagic = 0x31544c4636315852ull; // "RX16FLT1"
 static constexpr uint32_t kFltSlots = 64, kFltEvts = 4096;
 struct FltHdr { uint64_t magic; uint32_t version, bootSeq; uint64_t bootWallSec; uint64_t hbNs, hbCount, evIdx; };
-struct FltSlot { uint32_t what, state; uint64_t startNs, count, thread; };   // state: 0 idle, 1 rreg, 2 wreg, 3 smu
+struct FltSlot { uint32_t what, state; uint64_t startNs, count, thread; };   // state: 0 idle, 1 rreg, 2 wreg, 3 smu, 4 BAR0 read, 5 BAR0 write, 6 BAR2 doorbell
 struct FltEvt { uint64_t ns; uint16_t cpu, type; uint32_t a; uint64_t b, c; };
 static_assert(sizeof(FltSlot) == 32 && sizeof(FltEvt) == 32, "flight record layout");
 static volatile uint8_t *gFlt;
@@ -667,17 +668,17 @@ static void fltInit(uint64_t carvePhys) {
              static_cast<unsigned long long>(oh->bootWallSec), static_cast<unsigned long long>(hb / 1000000000ull),
              static_cast<unsigned long long>(hb / 1000000ull % 1000), static_cast<unsigned long long>(oh->hbCount),
              static_cast<unsigned long long>(n));
-        static const char *const kState[] = {"idle", "rreg", "wreg", "smu"};
+        static const char *const kState[] = {"idle", "rreg", "wreg", "smu", "BAR0 read", "BAR0 write", "BAR2 doorbell"};
         for (unsigned c = 0; c < kFltSlots; c++) {
             const volatile FltSlot *s = reinterpret_cast<const volatile FltSlot *>(p + 0x100) + c;
-            if (s->state && s->state <= 3)
+            if (s->state && s->state <= 6)
                 FPUT("IN PROGRESS cpu %u: %s 0x%x since +%llu.%03llus (thread 0x%llx, %llu done before)\n", c,
                      kState[s->state], s->what, static_cast<unsigned long long>(s->startNs / 1000000000ull),
                      static_cast<unsigned long long>(s->startNs / 1000000ull % 1000),
                      static_cast<unsigned long long>(s->thread), static_cast<unsigned long long>(s->count));
         }
         static const char *const kType[] = {"?", "open", "close", "submit", "kill", "vmfault", "power", "adopt", "smu",
-                                            "bind", "hang", "wdt", "cc6", "KTEXT", "DMA_STOP"};
+                                            "bind", "hang", "wdt", "cc6", "KTEXT", "DMA_STOP", "CTX_HOLD"};
         if (oh->version == 2) {
             const auto meta = reinterpret_cast<const volatile uint64_t *>(p + 0x80);
             FPUT("v2 anchor: init_ns %llu epoch_us %llu; skipped nested slots %llu, busy event slots %llu\n",
@@ -1817,6 +1818,7 @@ uint32_t PhxBringup::vmidAlloc() {
         }
         c.used = 1;
         c.busy = true;
+        c.quarantined = false;
         c.hw = 0;
         IOLockUnlock(gpuLock);
         return i + 1;
@@ -1828,6 +1830,8 @@ uint32_t PhxBringup::vmidAlloc() {
 // Points a hardware VMID at the context's tables for a submission (gpuLock held): the one it already has, a free one,
 // or the least recently used one whose submissions the GPU has all finished (waits for one, bounded ~2 s). 0 on timeout.
 uint32_t PhxBringup::vmBind(uint32_t handle) {
+    if (!vmCtx(handle))
+        return 0;
     VmCtx &c = vm[handle - 1];
     const uint64_t now = ++hwTick;
     if (c.hw) {
@@ -1839,6 +1843,8 @@ uint32_t PhxBringup::vmBind(uint32_t handle) {
         const uint64_t done = gpuRetired();
         uint64_t oldest = ~0ull;
         for (uint32_t i = 0; i < kNumUserVmids; i++) {
+            if (hwv[i].ctx && vm[hwv[i].ctx - 1].quarantined)
+                continue;   // even a later fence must not recycle a quarantined binding
             if (!hwv[i].ctx) {
                 pick = static_cast<int>(i);
                 break;
@@ -1876,17 +1882,30 @@ uint32_t PhxBringup::vmBind(uint32_t handle) {
 // Release only after both execution and invalidation have completed. On failure the context stays busy,
 // so neither its hardware VMID nor its page tables can be reused while old accesses might still reach them.
 bool PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq) {
+    if (handle && handle <= kMaxCtx && vm[handle - 1].quarantined)
+        return false;
     if (!vmCtx(handle))
         return dmaSafe();
     for (int i = 0; i < 2000 && dmaSafe() && gpuRetired() < lastSeq; i++)
         IOSleep(1);
     IOLockLock(gpuLock);
-    if (!dmaSafe() || (lastSeq && !gpuReady()) || gpuRetired() < lastSeq) {
-        failDma(handle, "client closed before its GPU work retired");
+    if (!dmaSafe() || (lastSeq && !gpuReady())) {
+        failDma(handle, "client closed with unavailable or unsafe GPU");
         IOLockUnlock(gpuLock);
         return false;
     }
     VmCtx &c = vm[handle - 1];
+    if (gpuRetired() < lastSeq) {
+        // Pending work on a healthy queue is not a failed invalidation. The client
+        // keeps every BO/import/zombie, and we retain unchanged tables and VMID.
+        // Other clients may proceed once the shared queue makes progress.
+        c.quarantined = true;
+        fltEvent(kFltEvHang + 5, handle, lastSeq, c.hw);
+        IOLog("PhxBringup: closed ctx %u quarantined at seq %llu; other contexts remain enabled\n",
+              handle, static_cast<unsigned long long>(lastSeq));
+        IOLockUnlock(gpuLock);
+        return false;
+    }
     for (uint32_t k = 0; k < kPtChunks && c.chunk[k] && k * kPtChunkPages < c.used; k++) {
         const uint32_t n = c.used - k * kPtChunkPages < kPtChunkPages ? c.used - k * kPtChunkPages : kPtChunkPages;
         uint8_t *p = static_cast<uint8_t *>(c.chunk[k]->getBytesNoCopy());
@@ -1908,6 +1927,13 @@ bool PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq) {
     return true;
 }
 
+bool PhxBringup::hasQuarantinedVm() const {
+    for (const VmCtx &c : vm)
+        if (c.quarantined)
+            return true;
+    return false;
+}
+
 IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
     if (!dmaSafe())
         return kIOReturnNotReady;
@@ -1922,7 +1948,7 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
         fenceOff + 8 > fbAperLen || (dbByte & 7) || dbByte + 8 > doorbellMap->getLength())
         return kIOReturnBadArgument;
     IOLockLock(gpuLock);
-    if (!dmaSafe()) {
+    if (!dmaSafe() || hasQuarantinedVm()) {
         IOLockUnlock(gpuLock);
         return kIOReturnNotReady;
     }
@@ -2046,8 +2072,11 @@ void PhxBringup::ringPut(GpuQueue &q, uint32_t idx, uint32_t value) {
 }
 
 uint64_t PhxBringup::queueFence(const GpuQueue &q) const {
+    const unsigned record = fltBegin(q.fenceOff, 4);
     const volatile uint32_t *f = reinterpret_cast<const volatile uint32_t *>(fbAper->getVirtualAddress() + q.fenceOff);
-    return static_cast<uint64_t>(f[0]) | (static_cast<uint64_t>(f[1]) << 32);
+    const uint64_t seq = static_cast<uint64_t>(f[0]) | (static_cast<uint64_t>(f[1]) << 32);
+    fltEnd(record);
+    return seq;
 }
 
 // Everything up to the returned sequence has finished: the oldest submission still running on any queue, minus one.
@@ -2112,6 +2141,8 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
         IOLockUnlock(gpuLock);
         return kIOReturnBusy;
     }
+    // One scope for the packet batch, not a barrier/recorder write per dword.
+    const unsigned ringRecord = fltBegin(q.ringOff, 5);
     uint32_t k = 0;
     for (uint32_t i = 0; i < n; i++) {
         ringPut(q, k++, 0xC0023F00);                               // INDIRECT_BUFFER
@@ -2134,6 +2165,7 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     ringPut(q, k++, static_cast<uint32_t>(seq));
     ringPut(q, k++, static_cast<uint32_t>(seq >> 32));
     ringPut(q, k++, 0);
+    fltEnd(ringRecord);
     q.wptr += k;
     q.fseq[q.tail & 63] = seq;
     q.fend[q.tail & 63] = q.wptr;
@@ -2142,16 +2174,24 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     q.tail = q.tail + 1;
     // BAR0 is write-combined: drain the WC buffers so the packets are in VRAM before the CP is told about them
     __asm__ __volatile__("sfence" ::: "memory");
+    const unsigned ringReadRecord = fltBegin(q.ringOff, 4);
     (void)*reinterpret_cast<volatile uint32_t *>(fbAper->getVirtualAddress() + q.ringOff);
+    fltEnd(ringReadRecord);
     hdpFlush();
+    const unsigned wbWriteRecord = fltBegin(q.wbOff + 16, 5);
     volatile uint32_t *wb = reinterpret_cast<volatile uint32_t *>(fbAper->getVirtualAddress() + q.wbOff + 16);
     wb[0] = static_cast<uint32_t>(q.wptr);
     wb[1] = static_cast<uint32_t>(q.wptr >> 32);
     __asm__ __volatile__("sfence" ::: "memory");
+    fltEnd(wbWriteRecord);
+    const unsigned wbReadRecord = fltBegin(q.wbOff + 16, 4);
     (void)wb[0];
+    fltEnd(wbReadRecord);
     hdpFlush();
     __asm__ __volatile__("mfence" ::: "memory");
+    const unsigned doorbellRecord = fltBegin(static_cast<uint32_t>(q.dbByte), 6);
     *reinterpret_cast<volatile uint64_t *>(doorbellMap->getVirtualAddress() + q.dbByte) = q.wptr;
+    fltEnd(doorbellRecord);
     IOLockUnlock(gpuLock);
     *seqOut = seq;
     fltEvent(kFltEvSubmit, handle, seq, gfx);

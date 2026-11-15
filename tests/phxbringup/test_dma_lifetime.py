@@ -21,7 +21,8 @@ def method(signature):
 
 methods = [
     'void PhxBringup::failDma(', 'bool PhxBringup::vmFlushTlb(',
-    'bool PhxBringup::vmidFree(', 'IOReturn PhxBringup::vmMap(', 'IOReturn PhxBringup::vmUnmap(',
+    'uint32_t PhxBringup::vmidAlloc(', 'uint32_t PhxBringup::vmBind(',
+    'bool PhxBringup::hasQuarantinedVm(', 'bool PhxBringup::vmidFree(', 'IOReturn PhxBringup::vmMap(', 'IOReturn PhxBringup::vmUnmap(',
     'void IOAccelPhxNativeClient::freeAll(', 'IOReturn IOAccelPhxNativeClient::clientClose(',
     'void IOAccelPhxNativeClient::free(',
     'IOReturn IOAccelPhxNativeClient::doBoFree(', 'bool IOAccelPhxNativeClient::boUnmapAll(',
@@ -41,7 +42,8 @@ constexpr int kIOReturnSuccess=0, kIOReturnNotReady=1, kIOReturnTimeout=2,
  kIOReturnBadArgument=3, kIOReturnNotFound=4, kIOReturnNoResources=5, kIOReturnNoMemory=6, kIOReturnVMError=7;
 constexpr uint32_t PHXN_MAX_BOS=8, PHXN_PLACED_HI_POOL=1;
 constexpr int kMaxMaps=8;
-constexpr uint32_t kFirstUserVmid=8, kRegInvEng17Req=1, kRegInvEng17Ack=2, kFltEvHang=100;
+constexpr uint32_t kFirstUserVmid=8, kRegInvEng17Req=1, kRegInvEng17Ack=2, kFltEvHang=100, kFltEvAdopt=7;
+constexpr uint32_t kNumUserVmids=8, kRegCtx0BaseLo=3, kRegCtx0Cntl=4, kRegCtx0StartLo=5, kRegCtx0EndLo=6;
 constexpr uint64_t kPtAddrMask=0xfffff000, kPteSysFlags=7;
 constexpr int kIOMemoryMapperNone=0;
 static volatile SInt32 gDmaUnsafe, gTlbTimeouts, gMemQuarantined, gMemCloseBusy, gMemDeferred;
@@ -79,24 +81,35 @@ struct IOExternalMethodArguments { uint64_t scalarInput[1]; };
 bool shape(IOExternalMethodArguments*,int,int,int,int) { return true; }
 class PhxBringup {
 public:
- static constexpr uint32_t kPtChunks=1, kPtChunkPages=1;
- struct VmCtx { IOBufferMemoryDescriptor *chunk[1]{}; uint32_t used=1; bool busy=true; uint32_t hw=8; };
- struct Hw { uint32_t ctx=1; } hwv[8];
- VmCtx vm[1];
- void *gpuLock=nullptr;
+ static constexpr uint32_t kPtChunks=1, kPtChunkPages=1, kMaxCtx=2;
+ struct VmCtx { IOBufferMemoryDescriptor *chunk[1]{}; uint32_t used=1; bool busy=true,quarantined=false; uint32_t hw=8,pages=1; uint64_t phys=0x100000; };
+ struct HwVmid { uint32_t ctx=0; uint64_t lastSeq=0,lastUse=0; } hwv[8];
+ VmCtx vm[2];
+ uint64_t hwTick=0;
+ PhxBringup() {hwv[0].ctx=1;vm[1].busy=false;vm[1].hw=0;}
+ struct FakeMap {uint64_t getLength() const {return 1u<<20;}} aperture;
+ FakeMap *fbAper=&aperture,*doorbellMap=&aperture;
+ bool mmio=true;uint64_t fbMcBase=0x8000000000ull,fbAperLen=1u<<20;
+ void *gpuLock=reinterpret_cast<void*>(1);
  uint64_t done=0, ptes[8]{};
  bool ready=true, ack=true;
  int ackDelay=0, ackReads=0;
  uint64_t ackAtNs=0;
+ uint32_t ackMask=1u<<8;
  bool dmaSafe() const {return __atomic_load_n(&gDmaUnsafe,__ATOMIC_ACQUIRE)==0;}
  bool gpuReady() const {return ready;}
  uint64_t gpuRetired() const {return done;}
- VmCtx *vmCtx(uint32_t h) {return h==1 && vm[0].busy ? &vm[0] : nullptr;}
- uint32_t hwVmidCtx(uint32_t) {return 1;}
- uint32_t rreg(uint32_t) {++ackReads;timeNs+=readCostNs;return ack && ackReads>ackDelay && timeNs>=ackAtNs ? 1u<<8 : 0;}
+ VM_CTX_METHOD
+ uint32_t hwVmidCtx(uint32_t id) {return hwv[id-8].ctx;}
+ uint32_t rreg(uint32_t) {++ackReads;timeNs+=readCostNs;return ack && ackReads>ackDelay && timeNs>=ackAtNs ? ackMask : 0;}
  void wreg(uint32_t,uint32_t) {++regWrites;}
  uint64_t *vmPte(VmCtx&,uint64_t va,bool) {return &ptes[(va/4096)%8];}
  struct GfxGuard {explicit GfxGuard(const PhxBringup*){}};
+ uint64_t ptTablePhys(VmCtx&,uint32_t) {return 0x100000;}
+ uint32_t vmidAlloc();
+ uint32_t vmBind(uint32_t);
+ bool hasQuarantinedVm() const;
+ IOReturn adoptQueue(const uint64_t[6]);
  void failDma(uint32_t,const char*);
  bool vmFlushTlb(uint32_t);
  bool vmidFree(uint32_t,uint64_t);
@@ -159,7 +172,7 @@ int main() {
  {reset();PhxBringup p;IOMemoryDescriptor page;p.vm[0].chunk[0]=&page;p.done=10;
   assert(p.vmidFree(1,10));assert(!p.vm[0].busy&&p.hwv[0].ctx==0&&!gDmaUnsafe);++cases;}
  {reset();PhxBringup p;IOMemoryDescriptor page;page.bytes[0]=77;p.vm[0].chunk[0]=&page;
-  assert(!p.vmidFree(1,10));assert(sleeps==2000&&gDmaUnsafe&&p.vm[0].busy&&p.hwv[0].ctx==1);
+  assert(!p.vmidFree(1,10));assert(sleeps==2000&&!gDmaUnsafe&&p.vm[0].quarantined&&p.vm[0].busy&&p.hwv[0].ctx==1);
   assert(page.bytes[0]==77&&regWrites==0&&releases==0);++cases;}
  {reset();PhxBringup p;p.done=10;p.ack=false;assert(!p.vmidFree(1,10));
   assert(p.vm[0].busy&&p.hwv[0].ctx==1&&gDmaUnsafe);++cases;}
@@ -209,14 +222,39 @@ int main() {
  {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);p.ready=false;p.done=10;
   c.bos[1]={&md,4096,0,0,nullptr,true};c.clientClose();
   assert(c.quarantined&&gDmaUnsafe&&releases==0);++cases;}
+ {reset();PhxBringup p;p.ackMask=0xff00;assert(!p.vmidFree(1,10));
+  assert(p.hasQuarantinedVm()&&!p.vmCtx(1)&&!p.vmBind(1)&&!gDmaUnsafe);
+  assert(p.vmidAlloc()==2);assert(p.vmBind(2)==9);assert(p.hwv[0].ctx==1&&p.vm[0].hw==8);
+  IOMemoryDescriptor md;assert(p.vmMap(2,4096,&md,0,4096)==kIOReturnSuccess);
+  assert(p.vmMap(1,4096,&md,0,4096)==kIOReturnNotReady);
+  assert(p.vmUnmap(1,4096,4096)==kIOReturnNotReady);++cases;}
+ {reset();PhxBringup p;assert(!p.vmidFree(1,10));p.done=100;
+  assert(!p.vmidFree(1,10)&&p.hasQuarantinedVm()&&p.vm[0].busy&&!gDmaUnsafe);
+  p.vm[1].busy=true;p.vm[1].hw=0;p.ackMask=0xff00;
+  for(auto &h:p.hwv){h.ctx=1;h.lastSeq=0;}
+  assert(!p.vmBind(2));assert(p.vm[0].hw==8&&p.hwv[0].ctx==1);++cases;}
+ {reset();PhxBringup p;assert(!p.vmidFree(1,10));p.ackMask=0xff00;
+  assert(p.vmidAlloc()==2);assert(p.vmBind(2)==9);p.done=20;
+  assert(p.vmidFree(2,20));assert(!gDmaUnsafe&&!p.vm[1].busy&&p.vm[0].quarantined);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md,z;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&md,4096,0,0,nullptr,true};c.zombies[0]={&z,4096,10,true};c.nZombies=1;
+  c.clientClose();c.free();assert(!gDmaUnsafe&&gMemQuarantined==1&&releases==0&&completes==0);
+  assert(p.hasQuarantinedVm());++cases;}
+ {reset();PhxBringup p;const uint64_t q[6]={0x1000,256,0x2000,0,0,0x3000};
+  assert(p.adoptQueue(q)==kIOReturnSuccess);assert(!p.vmidFree(1,10));
+  assert(p.adoptQueue(q)==kIOReturnNotReady);p.done=100;
+  assert(p.adoptQueue(q)==kIOReturnNotReady&&!gDmaUnsafe);++cases;}
  printf("%d DMA lifetime scenarios passed (production method bodies, fake hardware).\n",cases);
 }
 '''
 
+# Execute the actual adoption gates; stop immediately before queue/hardware mutation.
+adopt_gate = method('IOReturn PhxBringup::adoptQueue(').split('    GpuQueue &q =')[0] + '    IOLockUnlock(gpuLock); return kIOReturnSuccess;\n}\n'
+
 with tempfile.TemporaryDirectory(prefix='phx-dma-tests-') as folder:
     source = Path(folder) / 'dma_tests.cpp'
     binary = Path(folder) / 'dma_tests'
-    source.write_text(PRELUDE + '\n\n'.join(method(m) for m in methods) + TESTS)
+    source.write_text(PRELUDE.replace('VM_CTX_METHOD', method('VmCtx *vmCtx(')) + '\n\n'.join(method(m) for m in methods) + adopt_gate + TESTS)
     subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',
                     str(source),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True)

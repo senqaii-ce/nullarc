@@ -27,4 +27,14 @@ class FlightDecodeTests(unittest.TestCase):
         for data in (b'', bytes(1048576)):
             with self.assertRaises(ValueError):list(m.decode(data))
 
+    def test_bar_scopes_keep_byte_offset_and_writer_identity(self):
+        data=bytearray(1048576)
+        struct.pack_into('<QIIQQQQ',data,0,m.MAGIC,2,3,100,30,2,0)
+        for cpu,state in enumerate((4,5,6)):
+            struct.pack_into('<IIQQQ',data,0x100+cpu*32,0x24000,state,123,4,0x5678)
+        struct.pack_into('<IIQQQ',data,0x40000,0x204,4,123,4,0x5678)
+        rows=[r for r in m.decode(data) if r['kind']=='active_slot']
+        self.assertEqual([r['operation'] for r in rows], ['bar0_read','bar0_write','bar2_doorbell','accel_scope'])
+        self.assertTrue(all(r['what']==0x24000 and r['ownership_checked'] for r in rows[:3]))
+
 if __name__=='__main__':unittest.main()
