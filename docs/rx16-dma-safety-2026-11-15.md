@@ -1370,3 +1370,14 @@ session then stayed up without a freeze until 19:51 (45 min, light use). The dis
 WindowServer aborted in CoreDisplay's display pipe (B-48) and the one-boot guard restarted normally, clearing the
 next E8 arming. A narrow `/etc/sudoers.d/rx16-gpu-tests` (exact commands only, added at the user's request) and
 `phxboot-experiment` now let the experiments run after a reboot without the user.
+
+**E8 (b62, alias copy, `nvaccel_iop_async=0` applied by phxboot from `phxboot-experiment`, real input):** desktop
+armed 19:55:30, workload 19:56:07; the machine stopped ~19:58:15 (≈2 min 10 s of workload), reset cause
+`cpu-shutdown`. Record: GPU caught up (last seq 33943 saw 33942 done, lag <= 3), no active slot in either writer,
+six CPUs submitting in the last 200 ms. Synchronous swaps did not help: the async completion thread is not the cause.
+
+Summary of desktop runs: alias + activity froze in 2–3.5 min (b61, E3, E8); BAR + moving window survived 41 min
+(E4); BAR + video and activity froze after ~16 min (E5); headless loads never froze. The alias path accelerates
+the freeze but is not its only condition. An automated chain now tests one setting per boot under the fast
+alias + activity baseline (20 min each, crash or survive, then the next): `/Users/batuhankaraca/rx16-build/out/chain-20261115-200137` (`chain.sh`, `list.txt`,
+`results.txt`): phx_pm_ms=0, nvaccel_surface_gpu_on=0, phxagdc=0, nvaccel_iop_vsync=0, nvaccel_iop_sse=1.
