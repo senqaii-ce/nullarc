@@ -104,6 +104,74 @@ int main(int argc, char **argv) {
             printf("fitted %s to %.0fx%.0f at %.0f,%.0f\n", argv[2], size.width, size.height, pos.x, pos.y);
             return 0;
         }
+        if (argc == 2 && !strcmp(argv[1], "list")) {   // window titles of Safari and Finder, for checking a cleanup
+            for (NSRunningApplication *r in NSWorkspace.sharedWorkspace.runningApplications) {
+                if (![r.bundleIdentifier isEqualToString:@"com.apple.Safari"] && ![r.bundleIdentifier isEqualToString:@"com.apple.finder"]) continue;
+                AXUIElementRef a = AXUIElementCreateApplication(r.processIdentifier);
+                CFArrayRef wins = NULL;
+                const AXError err = AXUIElementCopyAttributeValue(a, kAXWindowsAttribute, (CFTypeRef *)&wins);
+                printf("%s: %ld windows (AX %d)\n", r.localizedName.UTF8String, wins ? (long)CFArrayGetCount(wins) : 0L, (int)err);
+                for (CFIndex i = 0; wins && i < CFArrayGetCount(wins); i++) {
+                    CFStringRef t = NULL;
+                    AXUIElementCopyAttributeValue((AXUIElementRef)CFArrayGetValueAtIndex(wins, i), kAXTitleAttribute, (CFTypeRef *)&t);
+                    printf("  %s\n", t ? [(__bridge NSString *)t UTF8String] : "(no title)");
+                    if (t) CFRelease(t);
+                }
+                if (wins) CFRelease(wins);
+                CFRelease(a);
+            }
+            return 0;
+        }
+        if (argc == 2 && !strcmp(argv[1], "cleanup")) {   // close what the test sessions opened, nothing else
+            if (!AXIsProcessTrusted()) { fprintf(stderr, "not trusted\n"); return 1; }
+            unsigned closedTabs = 0, closedWindows = 0;
+            for (NSRunningApplication *r in NSWorkspace.sharedWorkspace.runningApplications) {
+                const bool safari = [r.bundleIdentifier isEqualToString:@"com.apple.Safari"];
+                const bool finder = [r.bundleIdentifier isEqualToString:@"com.apple.finder"];
+                if (!safari && !finder) continue;
+                AXUIElementRef a = AXUIElementCreateApplication(r.processIdentifier);
+                CFArrayRef wins = NULL;
+                AXUIElementCopyAttributeValue(a, kAXWindowsAttribute, (CFTypeRef *)&wins);
+                for (CFIndex i = 0; wins && i < CFArrayGetCount(wins); i++) {
+                    AXUIElementRef w = (AXUIElementRef)CFArrayGetValueAtIndex(wins, i);
+                    CFStringRef t = NULL;
+                    AXUIElementCopyAttributeValue(w, kAXTitleAttribute, (CFTypeRef *)&t);
+                    NSString *title = (__bridge_transfer NSString *)t ?: @"";
+                    if (finder) {   // the folders the session opened
+                        if ([@[@"Documents", @"Downloads", @"Applications", @"Belgeler", @"İndirilenler", @"Uygulamalar"] containsObject:title]) {
+                            AXUIElementRef close = NULL;
+                            if (AXUIElementCopyAttributeValue(w, kAXCloseButtonAttribute, (CFTypeRef *)&close) == kAXErrorSuccess && close) {
+                                AXUIElementPerformAction(close, kAXPressAction); CFRelease(close); closedWindows++;
+                                printf("closed Finder window %s\n", title.UTF8String);
+                            }
+                        }
+                        continue;
+                    }
+                    // Safari: walk the window's tabs with Ctrl-Tab and close (Cmd-W) only the test pages ("E5 ...")
+                    [r activateWithOptions:0];
+                    AXUIElementPerformAction(w, kAXRaiseAction);
+                    usleep(500000);
+                    for (int guard = 0; guard < 80; guard++) {
+                        CFStringRef ct = NULL;
+                        AXUIElementCopyAttributeValue(w, kAXTitleAttribute, (CFTypeRef *)&ct);
+                        NSString *now = (__bridge_transfer NSString *)ct ?: @"";
+                        if ([now hasPrefix:@"E5 "]) {
+                            key(13, kCGEventFlagMaskCommand);   // Cmd-W: close this tab
+                            closedTabs++;
+                            printf("closed Safari tab %s\n", now.UTF8String);
+                            usleep(700000);
+                        } else {
+                            key(kTab, kCGEventFlagMaskControl);   // next tab
+                            usleep(300000);
+                        }
+                    }
+                }
+                if (wins) CFRelease(wins);
+                CFRelease(a);
+            }
+            printf("cleanup: %u test tabs, %u Finder windows closed\n", closedTabs, closedWindows);
+            return 0;
+        }
         if (argc != 3 || strcmp(argv[1], "session")) return 64;
         if (!AXIsProcessTrusted()) { fprintf(stderr, "not trusted\n"); return 1; }
         const double seconds = atof(argv[2]);
