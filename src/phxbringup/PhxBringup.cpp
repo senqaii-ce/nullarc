@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 60u
+#define PHX_KEXT_BUILD 61u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -213,7 +213,42 @@ PHX_MEM_RO(phx_tlb_max_us, gTlbMaxUs, "longest observed GPUVM acknowledgement wa
 PHX_MEM_RO(phx_mem_quarantined, gMemQuarantined, "closed clients whose GPU memory is still held");
 PHX_MEM_RO(phx_mem_quarantine_total, gMemQuarantineTotal, "closed clients placed in quarantine since boot");
 PHX_MEM_RO(phx_mem_reclaimed, gMemReclaimed, "quarantined clients reclaimed after retirement and TLB acknowledgement");
+// debug.phx_gpu_state: the queue/power state the driver last published under gpuLock, read without any register
+// access, for the wake helper (B-45). A GRBM_STATUS read alone cannot tell "never brought up", "frozen for a sleep"
+// and "frozen but never powered off" apart.
+enum : int {
+    kGpuStCompute = 1,      // compute queue adopted
+    kGpuStGfx = 2,          // gfx queue adopted
+    kGpuStSleeping = 4,     // sleep drain started and no wake callback yet
+    kGpuStSuspended = 8,    // submissions held until the bring-up adopts the queues again
+    kGpuStDmaUnsafe = 16,   // DMA safety lost (failDma): submissions stopped until reboot
+    kGpuStHeld = 32,        // closed-client memory still held (quarantine)
+    kGpuStValid = 64,       // always set: the driver exports this state (b61 and later)
+};
+static volatile SInt32 gGpuState, gGpuFreezes, gGpuResumes, gSubmitWaits, gSubmitBusy;
+static void publishGpuState(bool compute, bool gfx, bool sleeping, bool suspended) {
+    __atomic_store_n(&gGpuState, (compute ? kGpuStCompute : 0) | (gfx ? kGpuStGfx : 0) |
+                                     (sleeping ? kGpuStSleeping : 0) | (suspended ? kGpuStSuspended : 0),
+                     __ATOMIC_RELEASE);
+}
+static int sysctlGpuState SYSCTL_HANDLER_ARGS {
+    int v = __atomic_load_n(&gGpuState, __ATOMIC_ACQUIRE) | kGpuStValid;
+    if (__atomic_load_n(&gDmaUnsafe, __ATOMIC_ACQUIRE))
+        v |= kGpuStDmaUnsafe;
+    if (__atomic_load_n(&gMemQuarantined, __ATOMIC_ACQUIRE) > 0)
+        v |= kGpuStHeld;
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phx_gpu_state, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, sysctlGpuState, "I",
+            "1 compute, 2 gfx queue adopted, 4 sleeping, 8 submissions held for re-adoption, 16 DMA unsafe, "
+            "32 closed-client memory held, 64 valid");
+PHX_MEM_RO(phx_gpu_freezes, gGpuFreezes, "sleeps that froze the GPU queues since boot");
+PHX_MEM_RO(phx_gpu_resumes, gGpuResumes, "re-adoptions that released held submissions since boot");
+PHX_MEM_RO(phx_submit_waits, gSubmitWaits, "submissions that waited for ring, history or hardware VMID capacity");
+PHX_MEM_RO(phx_submit_busy, gSubmitBusy, "submissions refused after the two-second capacity wait");
 static struct sysctl_oid *const kMemOids[] = {
+    &sysctl__debug_phx_gpu_state, &sysctl__debug_phx_gpu_freezes, &sysctl__debug_phx_gpu_resumes,
+    &sysctl__debug_phx_submit_waits, &sysctl__debug_phx_submit_busy,
     &sysctl__debug_phx_dma_unsafe, &sysctl__debug_phx_tlb_timeouts, &sysctl__debug_phx_mem_quarantined,
     &sysctl__debug_phx_tlb_slow_acks, &sysctl__debug_phx_tlb_max_us,
     &sysctl__debug_phx_mem_quarantine_total, &sysctl__debug_phx_mem_reclaimed,
@@ -338,6 +373,7 @@ public:
     IOReturn adoptQueue(const uint64_t in[6]);
     IOReturn claimAccel();
     bool gpuReady() const { return gq[0].ready || gq[1].ready; }
+    void publishGpuStateLocked() const { publishGpuState(gq[0].ready, gq[1].ready, isSleeping, suspended); }
     // one GPUVM context (VMID 8..15) per client process: RADV instances allocate VAs independently
     uint32_t vmidAlloc();
     bool vmidFree(uint32_t vmid, uint64_t lastSeq);
@@ -1518,6 +1554,7 @@ void PhxBringup::stop(IOService *provider) {
         sysBuf = nullptr;
     }
     gq[0].ready = gq[1].ready = false;
+    publishGpuStateLocked();
     for (VmCtx &c : vm) {
         if (c.busy || c.quarantined || c.held.active || !dmaSafe())
             continue;   // no verified DMA shutdown: these descriptors must remain retained
@@ -1581,6 +1618,7 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
         if (gpuLock)
             IOLockLock(gpuLock);
         isSleeping = true;
+        publishGpuStateLocked();
         if (gpuLock)
             IOLockUnlock(gpuLock);
         // GFX goes into the sleep powered up, with GFXOFF disallowed (isSleeping keeps gfxoffPolicy from allowing it
@@ -1598,6 +1636,8 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
             IOLockLock(gpuLock);
             retiredAtSleep = gpuRetired();
             suspended = true;
+            OSIncrementAtomic(&gGpuFreezes);
+            publishGpuStateLocked();
             IOLockUnlock(gpuLock);
             IOLog("PhxBringup: sleep: submissions held at seq %llu (emitted %llu)\n",
                   static_cast<unsigned long long>(retiredAtSleep), static_cast<unsigned long long>(gSeq));
@@ -1607,6 +1647,7 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
         if (gpuLock)
             IOLockLock(gpuLock);
         isSleeping = false;
+        publishGpuStateLocked();
         if (gpuLock)
             IOLockWakeup(gpuLock, &resumeEvent, false);
         if (gpuLock)
@@ -2148,9 +2189,11 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
     q.ready = true;
     if (qi == 1 && suspended) {   // the gfx queue is adopted last: the GPU is whole again
         suspended = false;
+        OSIncrementAtomic(&gGpuResumes);
         IOLockWakeup(gpuLock, &resumeEvent, false);
         IOLog("PhxBringup: resume: submissions released\n");
     }
+    publishGpuStateLocked();
     IOLockUnlock(gpuLock);
     IOLog("PhxBringup: adopted %s queue ring=+0x%llx (%llu dw) wptr=%llu doorbell=+0x%llx\n",
           qi ? "gfx" : "compute", ringOff, ringDw, wptr, dbByte);
@@ -2268,6 +2311,7 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     uint64_t waitStart = fltNs();
     GpuQueue *qp = nullptr;
     uint32_t vmid = 0;
+    bool waited = false;   // counted once per submission in debug.phx_submit_waits
     // A single two-second elapsed-time budget covers both ring/history and VMID pressure.
     // No polling delay holds gpuLock: recovery/reclamation must be able to advance those fences.
     for (;;) {
@@ -2305,8 +2349,13 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
             }
         }
         if (fltNs() - waitStart >= 2000000000ull) {
+            OSIncrementAtomic(&gSubmitBusy);
             IOLockUnlock(gpuLock);
             return kIOReturnBusy;
+        }
+        if (!waited) {
+            waited = true;
+            OSIncrementAtomic(&gSubmitWaits);
         }
         IOLockUnlock(gpuLock);
         IOSleep(1);

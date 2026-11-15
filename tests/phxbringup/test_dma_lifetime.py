@@ -58,6 +58,7 @@ constexpr uint64_t kPtAddrMask=0xfffff000, kPteSysFlags=7;
 constexpr int kIOMemoryMapperNone=0;
 static volatile SInt32 gDmaUnsafe, gTlbTimeouts, gMemQuarantined, gMemCloseBusy, gMemDeferred;
 static volatile SInt32 gMemQuarantineTotal, gMemReclaimed;
+static volatile SInt32 gGpuFreezes, gGpuResumes;
 static bool gWdtSuspended;
 static uint64_t gAliveNs;
 static void wdtStop(const char*){}
@@ -138,6 +139,8 @@ public:
  uint32_t ackMask=1u<<8;
  bool dmaSafe() const {return __atomic_load_n(&gDmaUnsafe,__ATOMIC_ACQUIRE)==0;}
  bool gpuReady() const {return ready;}
+ int published=-1;   // what debug.phx_gpu_state last saw (queue bits as one: both queues follow `ready` here)
+ void publishGpuStateLocked() {published=(ready?3:0)|(isSleeping?4:0)|(suspended?8:0);}
  uint64_t gpuRetired() const {++fenceReads;return suspended?retiredAtSleep:done;}
  VM_CTX_METHOD
  uint32_t hwVmidCtx(uint32_t id) {return hwv[id-8].ctx;}
@@ -194,7 +197,7 @@ public:
 void phxClientRegister(IOAccelPhxNativeClient*,bool) {}
 void reset() {
  gDmaUnsafe=gTlbTimeouts=gMemQuarantined=gMemCloseBusy=gMemDeferred=0;
- gMemQuarantineTotal=gMemReclaimed=0;
+ gMemQuarantineTotal=gMemReclaimed=0;gGpuFreezes=gGpuResumes=0;
  sleeps=delays=regWrites=releases=completes=failures=0;uncharged=0;sleepHook=nullptr;
  timeNs=readCostNs=0;gTlbSlowAcks=gTlbMaxUs=0;
  assert(!gpuDepth&&!clientDepth);metadataFrees=0;unlockHook=nullptr;releaseHook=nullptr;
@@ -418,8 +421,11 @@ int main() {
  {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
   c.bos[1]={&md,4096,0,0,nullptr,true};c.clientClose();p.setPowerState(0,nullptr);
   assert(p.suspended&&p.isSleeping&&gMemQuarantined==1&&releases==0&&regWrites==0);
+  assert(p.published==(3|4|8)&&gGpuFreezes==1);
   p.done=100;p.setPowerState(1,nullptr);
   assert(!p.isSleeping&&p.suspended&&!gWdtSuspended&&gAliveNs==0&&p.pmResync);
+  // B-45: after a wake without re-adoption the exported state still says "held", not "running"
+  assert(p.published==(3|8)&&gGpuResumes==0);
   assert(!p.reapQuarantined()&&!p.reapQuarantined(true)&&releases==0);
   const uint64_t q[6]={0x1000,256,0x2000,0,0,0x3000};assert(p.adoptQueue(q)==kIOReturnNotReady);++cases;}
  {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);

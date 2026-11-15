@@ -43,6 +43,8 @@ constexpr unsigned kRegCtx0BaseLo=0,kRegCtx0Cntl=64,kRegCtx0StartLo=128,kRegCtx0
 static int gHangMs=3000;
 static std::atomic<uint64_t> now{0};
 static std::atomic<unsigned> pollSleeps{0},powerSleeps{0};
+static std::atomic<int> gSubmitWaits{0},gSubmitBusy{0};
+static int OSIncrementAtomic(std::atomic<int> *p){return (*p)++;}
 static std::function<void()> pollHook;
 static thread_local unsigned gpuDepth=0;
 struct IOLock {std::mutex mutex;std::condition_variable cv;};
@@ -102,7 +104,7 @@ QUEUE_TYPE
 '''.replace('QUEUE_TYPE', SOURCE[queue_start:queue_end])
 
 TESTS = r'''
-static void reset(){assert(!gpuDepth);now=0;pollSleeps=powerSleeps=0;pollHook={};}
+static void reset(){assert(!gpuDepth);now=0;pollSleeps=powerSleeps=0;pollHook={};gSubmitWaits=gSubmitBusy=0;}
 static IOReturn submit(PhxBringup &p,unsigned handle,uint64_t *seq){const uint64_t va=0x100000;const uint32_t dw=8;return p.gpuSubmit(handle,false,&va,&dw,1,seq);}
 static void pending(PhxBringup &p,unsigned count){
  auto &q=p.gq[0];q.tail=count;q.wptr=count*12;p.gSeq=count;
@@ -131,13 +133,14 @@ int main(){unsigned cases=0;
   gate.await(2);p.hangCheck();assert(p.kills==1&&p.killedVmids[0]==8);
   gate.release();one.join();two.join();pollHook={};
   assert(ra==0&&rb==0&&a!=b&&p.gq[0].tail-p.gq[0].head==2);
+  assert(gSubmitWaits==2&&gSubmitBusy==0);   // each waiting submission counted once
   assert(p.vm[h1-1].hw&&p.vm[h2-1].hw&&p.vm[h1-1].hw!=p.vm[h2-1].hw);++cases;
  }
  // Each type of pressure has a two-second elapsed-time budget, without locked delay.
  for(unsigned kind=0;kind<2;kind++){
   reset();PhxBringup p;if(kind)fullVmids(p);else pending(p,63);uint64_t seq=999;
   assert(submit(p,kind?9:2,&seq)==kIOReturnBusy&&seq==999);
-  assert(now==2000000000ull&&pollSleeps==2000&&p.binds==0);++cases;
+  assert(now==2000000000ull&&pollSleeps==2000&&p.binds==0&&gSubmitWaits==1&&gSubmitBusy==1);++cases;
  }
  // Releasing ring capacity must not restart the budget for subsequent VMID pressure.
  {reset();PhxBringup p;pending(p,63);p.hwTick=8;
@@ -172,7 +175,7 @@ int main(){unsigned cases=0;
   p.mutex.cv.notify_all();IOLockUnlock(p.gpuLock);sender.join();assert(result==0&&seq==64);++cases;}
  {reset();PhxBringup p;p.ack=false;uint64_t seq=999;
   assert(submit(p,1,&seq)==kIOReturnNotReady&&!p.safe&&p.gSeq==0&&seq==999&&pollSleeps==0);++cases;}
- {reset();PhxBringup p;uint64_t seq=0;assert(submit(p,1,&seq)==0&&seq==1&&pollSleeps==0&&p.binds==1);++cases;}
+ {reset();PhxBringup p;uint64_t seq=0;assert(submit(p,1,&seq)==0&&seq==1&&pollSleeps==0&&p.binds==1&&gSubmitWaits==0);++cases;}
  printf("%u submission contention/state scenarios passed (production methods, real threads, fake hardware).\n",cases);
 }
 '''
