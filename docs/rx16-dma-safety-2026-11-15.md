@@ -1338,3 +1338,18 @@ not evidence; in E3 (alias, ~11 % duty) it was weak evidence. GPU BO memory grew
 Conclusion so far: the BAR path is not a fix. The varying reset causes (watchdog, CF9 without panic report,
 cpu-shutdown) and the earlier panics fit memory corruption under the accelerated WindowServer workload. A review
 of GEMVA unmap and BO free found PTEs cleared, the TLB flushed synchronously and freed memory held until retirement.
+
+**Codex's review of E5 (17:14 UTC), accepted:** E5's video ran ~16 min and the real-input part ~10.5 min (not 26);
+the record continued 8–9 s after the Mission Control command, so there is no timing evidence against Mission
+Control; `cpu-shutdown` is a reset flag, not a verified triple fault. Codex pointed at the GPU memory growth. The
+samples show it steps up when System Settings opens (17:54 825→1733 MiB, 17:58 1259→2184, 18:05 1781→2703, each
+falling back only part-way, ~400–500 MiB retained each time); E4 (moving window only) stayed at ~180 MiB for 41 min.
+No refusal counters fired (`phx_mem_ref_alloc`/`ref_cap` 0).
+
+**E6 (b62, headless churn, 18:18–18:33):** `tools/mtlprobe/churnprobe` 900 s: 39715 rounds of random pooled /
+dedicated Shared, Private and IOSurface-texture resources, filled, chained copies, up to 4 command buffers in
+flight, references dropped while work runs; drained every 30 s. 0 failed, 0 mismatched; driver GPU memory after each
+drain stayed at 366–393 MiB (no growth); safety counters 0; no freeze. Resource churn including host-imported
+IOSurfaces neither froze nor leaked. E1 and E6 used only compute and blits; WindowServer composes with the graphics
+pipeline, so E7 runs `tools/mtlprobe/compositeload` (one render pass a frame into a 2560x1600 IOSurface target,
+300 alpha-blended textured quads from 8 CPU-updated IOSurface "windows", 60 fps, GPU ~53 % busy).
