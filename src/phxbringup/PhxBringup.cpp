@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 62u
+#define PHX_KEXT_BUILD 63u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -601,7 +601,9 @@ public:
                             OSObject *target, void *reference) override;
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
     // GPUVM fault report: which of this client's mappings holds `va` (48-bit), or the nearest ones around it
-    void faultDescribe(uint64_t va, char *out, size_t n);
+    // rec (flight record): [0] pid, [1] last submission, [2] state | handle << 8 | deadSeq << 24 with state 1 live
+    // mapping, 2 dropped (held, B-49), 3 mapping of a freed BO, 4 unmapped, 5 mappings busy
+    void faultDescribe(uint64_t va, char *out, size_t n, uint64_t rec[3]);
     uint32_t ctxHandle() const { return vmid; }
 
 private:
@@ -613,6 +615,11 @@ private:
         uint32_t handle;
         uint64_t va, size, off;
         uint32_t flags;
+        // B-49: dropped (GEM_VA unmap or BO free) while the client's work may still use it. The page table entries
+        // stay until the GPU retires deadSeq, as amdgpu orders an unmap after the BO's fences; `handle` may name a
+        // newer BO by then, so a dead mapping is only ever matched by its VA range.
+        bool dead;
+        uint64_t deadSeq;
     };
 
     IOReturn doHello(IOExternalMethodArguments *a);
@@ -625,6 +632,9 @@ private:
     void boRelease(Bo &b);
     bool boUnmapAll(uint32_t h);
     void reapZombies(bool all);
+    bool reapDeadMaps(uint64_t done);
+    bool waitRetired(uint64_t seq);
+    uint32_t nDead{0};
     // A BO freed while the GPU may still run this client's work: its memory is held until the GPU retires lastSeq,
     // as amdgpu keeps a BO until its fences signal. Releasing it at once let the GPU (and its L2's write-backs) land in
     // pages the kernel had already handed to someone else.
@@ -1261,20 +1271,24 @@ static void phxClientRegister(IOAccelPhxNativeClient *c, bool add) {
     }
     IOLockUnlock(gClientsLock);
 }
-static void phxFaultOwner(uint32_t ctx, uint64_t va, char *out, size_t n) {
+static void phxFaultOwner(uint32_t ctx, uint64_t va, char *out, size_t n, uint64_t rec[3]) {
     snprintf(out, n, "ctx %u: no open client", ctx);
+    rec[0] = rec[1] = rec[2] = 0;
     if (!gClientsLock)
         return;
     IOLockLock(gClientsLock);
     for (IOAccelPhxNativeClient *c : gClients)
         if (c && c->ctxHandle() == ctx) {
-            c->faultDescribe(va, out, n);
+            c->faultDescribe(va, out, n, rec);
             break;
         }
     IOLockUnlock(gClientsLock);
 }
 
-void IOAccelPhxNativeClient::faultDescribe(uint64_t va, char *out, size_t n) {
+void IOAccelPhxNativeClient::faultDescribe(uint64_t va, char *out, size_t n, uint64_t rec[3]) {
+    rec[0] = static_cast<uint64_t>(pid);
+    rec[1] = lastSeq;
+    rec[2] = 5;
     if (!lock || !maps || !IOLockTryLock(lock)) {
         snprintf(out, n, "pid %d %s (mappings busy)", pid, pname);
         return;
@@ -1290,12 +1304,17 @@ void IOAccelPhxNativeClient::faultDescribe(uint64_t va, char *out, size_t n) {
     }
     if (in >= 0) {
         const Map &m = maps[in];
-        const Bo *b = m.handle < PHXN_MAX_BOS ? &bos[m.handle] : nullptr;
-        snprintf(out, n, "pid %d %s: inside BO %u (va 0x%llx+0x%llx, off 0x%llx, map flags 0x%x, domain %u, bo %s)", pid,
+        const Bo *b = m.handle < PHXN_MAX_BOS && !m.dead ? &bos[m.handle] : nullptr;
+        rec[2] = (m.dead ? 2u : b && b->md ? 1u : 3u) | static_cast<uint64_t>(m.handle & 0xffff) << 8 |
+                 (m.deadSeq & 0xffffffffffull) << 24;
+        snprintf(out, n, "pid %d %s: inside BO %u (va 0x%llx+0x%llx, off 0x%llx, map flags 0x%x, domain %u, bo %s, "
+                 "held to seq %llu, last submit %llu)", pid,
                  pname, m.handle, static_cast<unsigned long long>(m.va), static_cast<unsigned long long>(m.size),
                  static_cast<unsigned long long>(m.off), m.flags, b && b->md ? b->domain : 0,
-                 b && b->md ? "alive" : "FREED");
+                 m.dead ? "DROPPED" : b && b->md ? "alive" : "FREED", static_cast<unsigned long long>(m.deadSeq),
+                 static_cast<unsigned long long>(lastSeq));
     } else {
+        rec[2] = 4;
         snprintf(out, n, "pid %d %s: UNMAPPED; below BO %u ends 0x%llx (%lld bytes before), above BO %u at 0x%llx", pid,
                  pname, below >= 0 ? maps[below].handle : 0,
                  below >= 0 ? static_cast<unsigned long long>(maps[below].va + maps[below].size) : 0ull,
@@ -1343,9 +1362,10 @@ void PhxBringup::vmFaultCheck() {
     const uint32_t vmid = (st >> 20) & 0xf;
     const uint64_t va = (static_cast<uint64_t>(hi & 0xf) << 44) | (static_cast<uint64_t>(lo) << 12);
     char who[256];
+    uint64_t rec[3] = {0, 0, 0};
     const uint32_t ctx = hwVmidCtx(vmid);
     if (ctx)
-        phxFaultOwner(ctx, va, who, sizeof(who));
+        phxFaultOwner(ctx, va, who, sizeof(who), rec);
     else
         snprintf(who, sizeof(who), "kernel VMID or unbound");
     snprintf(gVmLastFault, sizeof(gVmLastFault), "status 0x%08x VMID %u %s%s%s%s va 0x%llx | %s", st, vmid,
@@ -1353,6 +1373,9 @@ void PhxBringup::vmFaultCheck() {
              (st >> 4) & 0xf ? " permission" : "", (st >> 1) & 7 ? " walker-error" : "", static_cast<unsigned long long>(va),
              who);
     fltEvent(kFltEvVmFault, st, va, ctx);
+    // The owner survives a reset only in the flight record (E9 lost it: IOLog does not reach the unified log here):
+    // pid, the client's last submission with the retired sequence above it, and the mapping state.
+    fltEvent(kFltEvHang + 7, static_cast<uint32_t>(rec[0]), (gpuRetired() << 32) | (rec[1] & 0xffffffffull), rec[2]);
     const int k = OSIncrementAtomic(&gVmFaults) + 1;
     if (k <= 20 || k % 100 == 0)
         IOLog("PhxBringup: GPUVM fault #%d: %s\n", k, gVmLastFault);
@@ -3326,6 +3349,11 @@ void IOAccelPhxNativeClient::freeAll() {
             if (bos[h].md)
                 boRelease(bos[h]);
     reapZombies(true);
+    // vmidFree drained and cleared the whole context: no mapping, dead or live, is left in a page table
+    if (maps)
+        for (int i = 0; i < kMaxMaps; i++)
+            maps[i] = Map{};
+    nDead = 0;
 }
 
 void IOAccelPhxNativeClient::closeVm() {
@@ -3639,8 +3667,28 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
         if (nZombies == kMaxZombies)
             return kIOReturnNoResources;
     }
-    if (!boUnmapAll(h))
-        return kIOReturnTimeout;
+    // One reading of the retired sequence decides both the mappings and the pages (B-49): a second, newer reading
+    // could release pages whose dead mapping the first reading had left in place.
+    const uint64_t done = owner->gpuReady() ? owner->gpuRetired() : 0;
+    const bool inFlight = lastSeq && (!owner->gpuReady() || done < lastSeq);
+    if (inFlight) {
+        // The GPU may still read or write it: its mappings stay (dead) until lastSeq retires, then reapZombies
+        // removes them before it releases the pages. b62 removed the mappings here at once (E9's mapping-error write).
+        for (int i = 0; i < kMaxMaps; i++)
+            if (maps[i].used && !maps[i].dead && maps[i].handle == h) {
+                if (vmid) {
+                    maps[i].dead = true;
+                    maps[i].deadSeq = lastSeq;
+                    nDead++;
+                } else {
+                    maps[i].used = false;   // never in a page table
+                }
+            }
+    } else {
+        // Retired: every dead mapping (deadSeq <= lastSeq <= done), this BO's among them, goes first, then its own.
+        if (!reapDeadMaps(done) || !boUnmapAll(h))
+            return kIOReturnTimeout;
+    }
     if (b->host)
         hostUsed -= b->size;
     else if (b->domain == 2)
@@ -3649,7 +3697,7 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
         hiUsed -= b->size;
     else
         visUsed -= b->size;
-    if (lastSeq && (!owner->gpuReady() || owner->gpuRetired() < lastSeq)) {
+    if (inFlight) {
         zombies[nZombies++] = Zombie{b->md, b->size, lastSeq, b->host};
         OSIncrementAtomic(&gMemDeferred);
         *b = Bo{};
@@ -3659,10 +3707,11 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
     return kIOReturnSuccess;
 }
 
-// Drops every GPU mapping of handle h: the map slots and the page table entries (and the TLB) behind them.
+// Drops every live GPU mapping of handle h: the map slots and the page table entries (and the TLB) behind them.
+// Dead mappings are left to reapDeadMaps: their handle may be an older BO's.
 bool IOAccelPhxNativeClient::boUnmapAll(uint32_t h) {
     for (int i = 0; i < kMaxMaps; i++) {
-        if (maps[i].used && maps[i].handle == h) {
+        if (maps[i].used && !maps[i].dead && maps[i].handle == h) {
             if (vmid && owner->vmUnmap(vmid, maps[i].va, maps[i].size) != kIOReturnSuccess)
                 return false;
             maps[i].used = false;
@@ -3671,12 +3720,44 @@ bool IOAccelPhxNativeClient::boUnmapAll(uint32_t h) {
     return true;
 }
 
+// B-49: removes the page table entries of every dead mapping the GPU has retired (deadSeq <= done). False when one
+// could not be removed (TLB invalidation failed, or DMA is no longer safe): the pages behind it must then stay held.
+bool IOAccelPhxNativeClient::reapDeadMaps(uint64_t done) {
+    if (!maps || !nDead)
+        return true;
+    if (!owner || !owner->dmaSafe())
+        return false;
+    for (int i = 0; i < kMaxMaps && nDead; i++) {
+        Map &m = maps[i];
+        if (!m.used || !m.dead || m.deadSeq > done)
+            continue;
+        if (vmid && owner->vmUnmap(vmid, m.va, m.size) != kIOReturnSuccess)
+            return false;
+        m = Map{};
+        nDead--;
+    }
+    return true;
+}
+
+// Bounded wait (2 s) for the GPU to retire `seq`. Only the client lock is held: completion needs none of it.
+bool IOAccelPhxNativeClient::waitRetired(uint64_t seq) {
+    for (int i = 0; i < 2000 && owner->dmaSafe() && owner->gpuReady() && owner->gpuRetired() < seq; i++)
+        IOSleep(1);
+    return owner->dmaSafe() && owner->gpuReady() && owner->gpuRetired() >= seq;
+}
+
 // `all` is reserved for freeAll after a successful context drain and invalidation. An unavailable GPU
 // is not a completed fence; ordinary reaping must keep its unfinished buffers pinned.
 void IOAccelPhxNativeClient::reapZombies(bool all) {
-    if (!zombies || !nZombies || (owner && !owner->dmaSafe()))
+    if (!zombies || (owner && !owner->dmaSafe()))
         return;
     const uint64_t done = (owner && owner->gpuReady()) ? owner->gpuRetired() : 0;
+    // B-49: a zombie's dead mappings were made at or before its seq, so with the same `done` they are gone before
+    // its pages. If one could not be removed, nothing is released.
+    if (!all && !reapDeadMaps(done))
+        return;
+    if (!nZombies)
+        return;
     uint32_t keep = 0;
     for (uint32_t i = 0; i < nZombies; i++) {
         Zombie &z = zombies[i];
@@ -3773,15 +3854,33 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
         return kIOReturnBadArgument;
 
     if (v->operation == PHX_AMDGPU_VA_OP_MAP) {
+        // B-49: a dead mapping over this range (or holding the last free slot) belongs to work still in flight. The
+        // range is reused only after that work retires and the old entries are removed and flushed: wait for it
+        // (bounded), and refuse with nothing changed if it does not retire.
         int freei = -1;
-        for (int i = 0; i < kMaxMaps; i++) {
-            if (!maps[i].used) {
-                if (freei < 0)
-                    freei = i;
-                continue;
+        for (int pass = 0; pass < 2; pass++) {
+            reapDeadMaps(owner->gpuReady() ? owner->gpuRetired() : 0);
+            freei = -1;
+            uint64_t waitFor = 0;
+            for (int i = 0; i < kMaxMaps; i++) {
+                if (!maps[i].used) {
+                    if (freei < 0)
+                        freei = i;
+                    continue;
+                }
+                if (va < maps[i].va + maps[i].size && maps[i].va < va + v->map_size) {
+                    if (!maps[i].dead)
+                        return kIOReturnBadArgument;
+                    if (maps[i].deadSeq > waitFor)
+                        waitFor = maps[i].deadSeq;
+                }
             }
-            if (va < maps[i].va + maps[i].size && maps[i].va < va + v->map_size)
-                return kIOReturnBadArgument;
+            if (!waitFor && freei < 0 && nDead)
+                waitFor = lastSeq;   // every dead mapping was made at or before lastSeq
+            if (!waitFor)
+                break;
+            if (pass == 1 || !waitRetired(waitFor))
+                return kIOReturnBusy;
         }
         if (freei < 0) {
             memRefused(&gMemRefMaps, "GPU map slot", v->map_size);
@@ -3798,7 +3897,16 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
         return kIOReturnSuccess;
     }
     for (int i = 0; i < kMaxMaps; i++) {
-        if (maps[i].used && maps[i].handle == v->handle && maps[i].va == va && maps[i].size == v->map_size) {
+        if (maps[i].used && !maps[i].dead && maps[i].handle == v->handle && maps[i].va == va &&
+            maps[i].size == v->map_size) {
+            // B-49: in flight, the entries stay until lastSeq retires (reapDeadMaps); the BO itself stays alive (or
+            // becomes a zombie of at least that seq), so they never point at released pages.
+            if (vmid && lastSeq && (!owner->gpuReady() || owner->gpuRetired() < lastSeq)) {
+                maps[i].dead = true;
+                maps[i].deadSeq = lastSeq;
+                nDead++;
+                return kIOReturnSuccess;
+            }
             if (vmid) {
                 const IOReturn r = owner->vmUnmap(vmid, va, v->map_size);
                 if (r != kIOReturnSuccess)
@@ -3843,7 +3951,8 @@ bool IOAccelPhxNativeClient::ibCovered(uint64_t vaCanon, uint64_t bytes) {
         bool ok = false;
         for (int i = 0; i < kMaxMaps; i++) {
             const Map &mp = maps[i];
-            if (mp.used && (mp.flags & PHX_AMDGPU_VM_PAGE_EXECUTABLE) && cur >= mp.va && cur < mp.va + mp.size) {
+            if (mp.used && !mp.dead && (mp.flags & PHX_AMDGPU_VM_PAGE_EXECUTABLE) && cur >= mp.va &&
+                cur < mp.va + mp.size) {
                 cur = mp.va + mp.size < end ? mp.va + mp.size : end;
                 ok = true;
                 break;
@@ -3917,7 +4026,7 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
         if (owner->debugEnabled() && emitted < 4) {
             for (uint32_t i = 0; i < h.num_ibs; i++) {
                 for (int m = 0; m < kMaxMaps; m++) {
-                    if (!maps[m].used || va[i] < maps[m].va || va[i] >= maps[m].va + maps[m].size)
+                    if (!maps[m].used || maps[m].dead || va[i] < maps[m].va || va[i] >= maps[m].va + maps[m].size)
                         continue;
                     Bo *bo = findBo(maps[m].handle);
                     if (!bo || !bo->kva)

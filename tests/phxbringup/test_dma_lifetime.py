@@ -2,12 +2,14 @@
 """Run actual driver method bodies with fake fences, registers and memory descriptors.
 No kext is loaded and no GPU or privileged interface is accessed.
 """
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = (ROOT / 'src/phxbringup/PhxBringup.cpp').read_text()
+# PHX_DMA_SOURCE can point at an older snapshot to check that these scenarios reject it.
+SOURCE = Path(os.environ.get('PHX_DMA_SOURCE', ROOT / 'src/phxbringup/PhxBringup.cpp')).read_text()
 
 def method(signature):
     start = SOURCE.index(signature)
@@ -32,7 +34,11 @@ methods = [
     'void IOAccelPhxNativeClient::free(',
     'IOReturn IOAccelPhxNativeClient::doBoFree(', 'bool IOAccelPhxNativeClient::boUnmapAll(',
     'void IOAccelPhxNativeClient::reapZombies(', 'void IOAccelPhxNativeClient::boRelease(',
+    'IOReturn IOAccelPhxNativeClient::doGemVa(',
 ]
+# B-49 (b63): deferred unmapping; absent from older sources, which the deferred-unmap scenarios then reject
+methods += [m for m in ['bool IOAccelPhxNativeClient::reapDeadMaps(', 'bool IOAccelPhxNativeClient::waitRetired(']
+            if m in SOURCE]
 
 PRELUDE = r'''
 #include <cassert>
@@ -47,7 +53,24 @@ using IOReturn = int;
 using IOByteCount = uint64_t;
 using addr64_t = uint64_t;
 constexpr int kIOReturnSuccess=0, kIOReturnNotReady=1, kIOReturnTimeout=2,
- kIOReturnBadArgument=3, kIOReturnNotFound=4, kIOReturnNoResources=5, kIOReturnNoMemory=6, kIOReturnVMError=7;
+ kIOReturnBadArgument=3, kIOReturnNotFound=4, kIOReturnNoResources=5, kIOReturnNoMemory=6, kIOReturnVMError=7,
+ kIOReturnBusy=8, kIOReturnUnsupported=9;
+#define PHX_AMDGPU_VA_OP_MAP     1u
+#define PHX_AMDGPU_VA_OP_UNMAP   2u
+#define PHX_AMDGPU_VA_OP_CLEAR   3u
+#define PHX_AMDGPU_VA_OP_REPLACE 4u
+#define PHX_AMDGPU_VM_PAGE_EXECUTABLE (1u << 3)
+#define PHX_AMDGPU_VM_PAGE_PRT        (1u << 4)
+struct phxn_gem_va {
+    uint32_t handle, _pad, operation, flags;
+    uint64_t va_address, offset_in_bo, map_size;
+    uint64_t vm_timeline_point;
+    uint32_t vm_timeline_syncobj_out, num_syncobj_handles;
+    uint64_t input_fence_syncobj_handles;
+};
+static volatile int32_t gMemRefMaps;
+static void memRefused(volatile int32_t *c, const char*, uint64_t) { ++*c; }
+VA_HELPERS
 constexpr int IOPMAckImplied=0;
 constexpr uint32_t PHXN_MAX_BOS=8, PHXN_PLACED_HI_POOL=1;
 constexpr int kMaxMaps=8;
@@ -99,9 +122,10 @@ bool OSCompareAndSwap(int old, int n, volatile SInt32 *p) { if(*p!=old)return fa
 struct IOMemoryDescriptor {
  uint8_t bytes[4096]{};
  int failAt=-1;
+ addr64_t base=0x100000;
  void *getBytesNoCopy() { return bytes; }
  addr64_t getPhysicalSegment(uint64_t off, IOByteCount *len, int) {
-   *len=4096; return int(off/4096)==failAt ? 0 : 0x100000+off;
+   *len=4096; return int(off/4096)==failAt ? 0 : base+off;
  }
  int completed=0,released=0,reads=0;
  void retain() {}
@@ -120,7 +144,7 @@ RECLAIM_PROBE_STATE
 static volatile SInt32 gReclaimProbeHits, gReclaimProbeSlots, gReclaimProbeGood;
 RECLAIM_PROBE
 RELEASE_HELD_MEMORY
-struct IOExternalMethodArguments { uint64_t scalarInput[1]; };
+struct IOExternalMethodArguments { uint64_t scalarInput[1]; const void *structureInput=nullptr; };
 bool shape(IOExternalMethodArguments*,int,int,int,int) { return true; }
 class PhxBringup {
 public:
@@ -177,13 +201,13 @@ class IOUserClient {public: void free() {} };
 class IOAccelPhxNativeClient : public IOUserClient {
 public:
  using Bo=PhxBo;
- struct Map {bool used=false;uint32_t handle=0;uint64_t va=0,size=0,off=0;uint32_t flags=0;};
+ struct Map {bool used=false;uint32_t handle=0;uint64_t va=0,size=0,off=0;uint32_t flags=0;bool dead=false;uint64_t deadSeq=0;};
  using Zombie=PhxZombie;
  static constexpr uint32_t kMaxZombies=kPhxMaxZombies;
  Bo *bos=static_cast<Bo*>(std::calloc(PHXN_MAX_BOS,sizeof(Bo)));
  Map *maps=static_cast<Map*>(std::calloc(kMaxMaps,sizeof(Map)));
  Zombie *zombies=static_cast<Zombie*>(std::calloc(kMaxZombies,sizeof(Zombie)));
- uint32_t nZombies=0,vmid=1;
+ uint32_t nZombies=0,vmid=1,nDead=0;
  PhxBringup *owner;
  bool closing=false,quarantined=false,sessionClaimed=false;
  void *lock=reinterpret_cast<void*>(2);
@@ -202,6 +226,10 @@ public:
  bool boUnmapAll(uint32_t);
  void reapZombies(bool);
  void boRelease(Bo&);
+ IOReturn doGemVa(IOExternalMethodArguments*);
+ bool ensureVmid() {return vmid!=0;}
+ bool reapDeadMaps(uint64_t);
+ bool waitRetired(uint64_t);
 };
 void phxClientRegister(IOAccelPhxNativeClient*,bool) {}
 void reset() {
@@ -275,12 +303,12 @@ int main() {
   assert(c.doBoFree(&a)==kIOReturnNoResources);assert(c.bos[1].md==&md&&c.maps[0].used&&c.hostUsed==4096);
   assert(c.nZombies==2&&releases==0&&uncharged==0&&regWrites==0);++cases;}
  {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);IOExternalMethodArguments a{{1}};
-  p.ack=false;c.bos[1]={&md,4096,0,0,nullptr,true};c.maps[0]={true,1,4096,4096};
-  assert(c.doBoFree(&a)==kIOReturnTimeout);assert(c.bos[1].md==&md&&c.maps[0].used&&c.hostUsed==4096);
+  p.ack=false;p.done=10;c.bos[1]={&md,4096,0,0,nullptr,true};c.maps[0]={true,1,4096,4096};
+  assert(c.doBoFree(&a)==kIOReturnTimeout);   // retired: unmapped at once, and the failed flush keeps everythingassert(c.bos[1].md==&md&&c.maps[0].used&&c.hostUsed==4096);
   assert(gDmaUnsafe&&releases==0&&uncharged==0);++cases;}
  {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);IOExternalMethodArguments a{{1}};
   c.bos[1]={&md,4096,0,0,nullptr,true};c.maps[0]={true,1,4096,4096};
-  assert(c.doBoFree(&a)==kIOReturnSuccess);assert(!c.bos[1].md&&!c.maps[0].used&&c.nZombies==1);
+  assert(c.doBoFree(&a)==kIOReturnSuccess);assert(!c.bos[1].md&&c.maps[0].used&&c.maps[0].dead&&c.nZombies==1);
   assert(releases==0&&completes==0&&uncharged==0);p.done=10;c.reapZombies(false);assert(releases==1);++cases;}
  {reset();PhxBringup p;IOMemoryDescriptor md;md.failAt=1;
   assert(p.vmMap(1,4096,&md,0,8192)==kIOReturnVMError);assert(p.ptes[1]==0&&p.ptes[2]==0&&!gDmaUnsafe);++cases;}
@@ -460,6 +488,65 @@ int main() {
   if(mode==3)assert(gReclaimProbeHits==1&&gReclaimProbeSlots==15&&gReclaimProbeGood==14);
   if(mode==4)assert(md.reads==1&&gReclaimProbeHits==0);
   gReclaimProbe=0;++cases;}
+ // ---- B-49: a mapping the client drops while its work is in flight keeps its page table entries until that work
+ // retires (amdgpu orders the PTE clear after the BO's fences). b62 cleared them at once: the GPU's next write there
+ // was a mapping-error fault (E9: CB write, VMID 8) and the ring never moved again.
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);IOExternalMethodArguments a{{1}};
+  c.bos[1]={&md,4096,2,0,nullptr,false};c.gttUsed=4096;c.maps[0]={true,1,4096,4096};
+  assert(p.vmMap(1,4096,&md,0,4096)==0);const uint64_t pte=p.ptes[1];assert(pte);
+  p.done=0;c.lastSeq=10;
+  assert(c.doBoFree(&a)==kIOReturnSuccess);
+  assert(p.ptes[1]==pte);                       // FREE in flight: the entry stays
+  assert(!c.bos[1].md&&c.nZombies==1&&releases==0&&c.gttUsed==0);
+  p.done=9;c.reapZombies(false);assert(p.ptes[1]==pte&&releases==0);
+  interleavedProvider=&p;releaseHook=[](){assert(interleavedProvider->ptes[1]==0);};   // entry gone before the pages
+  p.done=10;c.reapZombies(false);releaseHook=nullptr;
+  assert(p.ptes[1]==0&&releases==1&&c.nZombies==0);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor m1,m2;m2.base=0x200000;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&m1,4096,2,0,nullptr,false};c.bos[2]={&m2,4096,2,0,nullptr,false};
+  phxn_gem_va v{};v.handle=1;v.operation=PHX_AMDGPU_VA_OP_MAP;v.va_address=0x11000;v.map_size=4096;
+  IOExternalMethodArguments a{};a.structureInput=&v;
+  assert(c.doGemVa(&a)==0);const uint64_t old=p.ptes[1];assert(old);
+  c.lastSeq=10;p.done=0;
+  v.operation=PHX_AMDGPU_VA_OP_UNMAP;assert(c.doGemVa(&a)==0);
+  assert(p.ptes[1]==old);                       // UNMAP in flight: the entry stays
+  v.handle=2;v.operation=PHX_AMDGPU_VA_OP_MAP;
+  assert(c.doGemVa(&a)==kIOReturnBusy);         // never retires: the same VA is not handed to another BO
+  assert(p.ptes[1]==old&&!gDmaUnsafe);
+  interleavedProvider=&p;sleepHook=[](){interleavedProvider->done=10;};
+  assert(c.doGemVa(&a)==0);sleepHook=nullptr;  // retires while the map waits: old entry removed, new one written
+  assert(p.ptes[1]&&p.ptes[1]!=old);
+  v.operation=PHX_AMDGPU_VA_OP_UNMAP;assert(c.doGemVa(&a)==0);assert(p.ptes[1]==0);   // retired: at once
+  ++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);IOExternalMethodArguments a{{1}};
+  c.bos[1]={&md,8192,2,0,nullptr,true};
+  phxn_gem_va v{};v.handle=1;v.operation=PHX_AMDGPU_VA_OP_MAP;v.va_address=0x11000;v.map_size=4096;
+  IOExternalMethodArguments g{};g.structureInput=&v;
+  assert(c.doGemVa(&g)==0);v.va_address=0x13000;v.offset_in_bo=4096;assert(c.doGemVa(&g)==0);   // two mappings
+  c.lastSeq=10;p.done=0;
+  v.operation=PHX_AMDGPU_VA_OP_UNMAP;assert(c.doGemVa(&g)==0);   // one dropped in flight
+  assert(c.doBoFree(&a)==0);assert(p.ptes[1]&&p.ptes[3]&&releases==0&&completes==0);
+  p.done=10;c.reapZombies(false);
+  assert(!p.ptes[1]&&!p.ptes[3]&&releases==1&&completes==1);   // both entries gone, pages released once
+  c.reapZombies(false);assert(releases==1&&completes==1);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);IOExternalMethodArguments a{{1}};
+  c.bos[1]={&md,4096,2,0,nullptr,false};
+  phxn_gem_va v{};v.handle=1;v.operation=PHX_AMDGPU_VA_OP_MAP;v.va_address=0x11000;v.map_size=4096;
+  IOExternalMethodArguments g{};g.structureInput=&v;assert(c.doGemVa(&g)==0);
+  c.lastSeq=10;p.done=0;v.operation=PHX_AMDGPU_VA_OP_UNMAP;assert(c.doGemVa(&g)==0);
+  p.done=10;assert(c.doBoFree(&a)==0);             // freed after the work retired: entry first, then the pages
+  assert(!p.ptes[1]&&releases==1&&c.nZombies==0);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);IOExternalMethodArguments a{{1}};
+  c.bos[1]={&md,4096,2,0,nullptr,false};c.maps[0]={true,1,4096,4096};
+  assert(p.vmMap(1,4096,&md,0,4096)==0);c.lastSeq=10;p.done=0;
+  assert(c.doBoFree(&a)==0);p.done=10;p.ack=false;c.reapZombies(false);   // the deferred TLB flush fails
+  assert(gDmaUnsafe&&releases==0&&c.nZombies==1);++cases;}
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);IOExternalMethodArguments a{{1}};
+  c.bos[1]={&md,4096,2,0,nullptr,false};c.maps[0]={true,1,4096,4096};
+  assert(p.vmMap(1,4096,&md,0,4096)==0);c.lastSeq=10;p.done=0;
+  assert(c.doBoFree(&a)==0);c.clientClose();            // closed in flight: quarantine takes the held pages
+  assert(c.quarantined&&releases==0&&p.ptes[1]);
+  p.done=10;assert(p.reapQuarantined());assert(releases==1);c.free();assert(releases==1);++cases;}
  printf("%d DMA lifetime scenarios passed (production method bodies, fake hardware).\n",cases);
 }
 '''
@@ -475,6 +562,7 @@ with tempfile.TemporaryDirectory(prefix='phx-dma-tests-') as folder:
     source = Path(folder) / 'dma_tests.cpp'
     binary = Path(folder) / 'dma_tests'
     prelude = PRELUDE.replace('VM_CTX_METHOD', method('VmCtx *vmCtx('))
+    prelude = prelude.replace('VA_HELPERS', 'static constexpr uint64_t kVaMask = (1ull << 48) - 1;\n' + method('static bool vaCanonical('))
     prelude = prelude.replace('SHARED_MEMORY_TYPES', '\n'.join(method('struct '+name+' {')+';' for name in ['PhxBo','PhxZombie','PhxHeldMemory']))
     prelude = prelude.replace('RELEASE_HELD_MEMORY', method('static void releaseHeldMemory('))
     prelude = prelude.replace('RECLAIM_PROBE_STATE', marker_and_flag)

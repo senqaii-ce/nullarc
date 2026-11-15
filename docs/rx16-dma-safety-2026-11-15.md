@@ -1391,3 +1391,34 @@ test windows before Claude was running. All agents, the experiment file and the 
 stopped after 3 min 53 s with a real `cpu-shutdown` reset, which confirms the alias + activity baseline of ~2–4 min.
 From now on Claude starts every workload itself after a boot; a login item may only resume the session, gated to a
 fresh boot.
+
+## E9: BAR from the first scan-out (2026-11-15 20:26)
+
+`phxfb-alias-off` set before the boot, so phxboot selected the BAR copy before PhxAMDFB's first scan-out and the
+system-RAM alias was never created (no `alias:` line in the kernel log). b62, async swaps on, the E5 workload (video,
+`userdriver` real input, moving window). Workload 20:27:38.
+
+**The machine did not freeze.** After 8 min 44 s a different chain ended the run:
+
+1. ~20:36:22, during Cmd-Tab and the scroll after it: GPUVM fault, status `0x0084015b` = VMID 8, client 0 (CB/DB),
+   **write**, **mapping error** (PTE not valid), va `0x8001196c9000`, context 1. Two more follow, status `0x0080113b`
+   = client 8 (TCP), read, mapping error, va `0x800119a27000` and `0x800119a40000`.
+2. hangCheck killed the waves of VMID 8 (fence 85885, 20:36:25), then every wave (20:36:28). The GFX ring never moved
+   again: `gpu_progress` emitted 85891, `gfx_fence_done` 85884. Copies (frames) stopped at 15986 from 20:36:25.
+3. 20:36:45 WindowServer: `fence wait -> 2 after 20003 ms ... the device is lost, disabling backend`, then
+   `[MTLCommandQueue commandBuffer]` returned nil (NVMTLObjects.m `commandBuffer`), and CoreDisplay aborted. The assert,
+   read from CoreDisplay's code: `DisplayPipe.mm:1893 commandBuffer "Failed to get a MTLCommandBuffer"` (asserted
+   unless the device is removable). The one-boot guard restarted (CF9) at the first WindowServer report.
+
+B-48 (19:51, alias, after display sleep) ended the same way: `fence wait -> 2 after 20003 ms`, device lost,
+`command buffer begin FAILED`, the same assert. Both WindowServer crashes are therefore GPU stalls of >= 20 s that the
+plugin turns into a dead backend, not display-pipe bugs.
+
+The fault owner text (`faultDescribe`: pid, BO, "inside BO ... FREED" or "UNMAPPED") was lost: PhxBringup's IOLog
+does not reach the unified log here and `debug.phx_vm_last_fault` does not survive the reboot. The sampler now records
+it.
+
+Candidate root cause: `doBoFree` keeps a BO's pages until the GPU retires the client's last submission (zombies), but
+`boUnmapAll` clears its page table entries and flushes the TLB at once; `doGemVa` UNMAP does the same. amdgpu orders
+the PTE clear after the BO's fences, and RADV relies on that. A buffer released while the GPU still draws to it gives
+exactly this mapping-error write, and soft recovery (SQ_CMD wave kill) cannot restart the ring after it.
