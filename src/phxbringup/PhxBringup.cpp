@@ -246,9 +246,25 @@ PHX_MEM_RO(phx_gpu_freezes, gGpuFreezes, "sleeps that froze the GPU queues since
 PHX_MEM_RO(phx_gpu_resumes, gGpuResumes, "re-adoptions that released held submissions since boot");
 PHX_MEM_RO(phx_submit_waits, gSubmitWaits, "submissions that waited for ring, history or hardware VMID capacity");
 PHX_MEM_RO(phx_submit_busy, gSubmitBusy, "submissions refused after the two-second capacity wait");
+// debug.phx_reclaim_probe (0 by default; writing needs root): test support for B-40. When 1, a closed client's held
+// BO whose first 16 bytes are kReclaimMarker is read once more after its last fence retired and the TLB ACK, just
+// before it is released: bytes 16..19 hold the slot count (1..64), 20..23 the expected value, and slot i's first word
+// is at 256 * (i + 1). Only such marked buffers, and only those words, are read. The GPU's system-memory accesses
+// are snooped, so readBytes sees what the GPU wrote. Proves that work which ran after the client's death landed in
+// the pages still held for it, not in pages already handed back.
+static const uint8_t kReclaimMarker[16] = {'P', 'H', 'X', '-', 'R', 'E', 'C', 'L', 'A', 'I', 'M', '-', 'T', 'E', 'S', 'T'};
+static int gReclaimProbe = 0;
+static volatile SInt32 gReclaimProbeHits, gReclaimProbeSlots, gReclaimProbeGood;
+SYSCTL_INT(_debug, OID_AUTO, phx_reclaim_probe, CTLFLAG_RW | CTLFLAG_LOCKED, &gReclaimProbe, 0,
+           "1: read marked test buffers of reclaimed clients just before release (test support)");
+PHX_MEM_RO(phx_reclaim_probe_hits, gReclaimProbeHits, "marked test buffers read just before reclamation");
+PHX_MEM_RO(phx_reclaim_probe_slots, gReclaimProbeSlots, "slots in the last marked buffer");
+PHX_MEM_RO(phx_reclaim_probe_good, gReclaimProbeGood, "slots of the last marked buffer holding the expected value");
 static struct sysctl_oid *const kMemOids[] = {
     &sysctl__debug_phx_gpu_state, &sysctl__debug_phx_gpu_freezes, &sysctl__debug_phx_gpu_resumes,
     &sysctl__debug_phx_submit_waits, &sysctl__debug_phx_submit_busy,
+    &sysctl__debug_phx_reclaim_probe, &sysctl__debug_phx_reclaim_probe_hits,
+    &sysctl__debug_phx_reclaim_probe_slots, &sysctl__debug_phx_reclaim_probe_good,
     &sysctl__debug_phx_dma_unsafe, &sysctl__debug_phx_tlb_timeouts, &sysctl__debug_phx_mem_quarantined,
     &sysctl__debug_phx_tlb_slow_acks, &sysctl__debug_phx_tlb_max_us,
     &sysctl__debug_phx_mem_quarantine_total, &sysctl__debug_phx_mem_reclaimed,
@@ -318,6 +334,34 @@ struct PhxHeldMemory {
     bool active;
 };
 
+// debug.phx_reclaim_probe: see kReclaimMarker. Reads nothing unless enabled and the buffer starts with the marker.
+static void reclaimProbe(IOMemoryDescriptor *md, uint64_t size, int pid) {
+    if (!__atomic_load_n(&gReclaimProbe, __ATOMIC_RELAXED) || !md || size < 512)
+        return;
+    uint8_t head[24];
+    if (md->readBytes(0, head, sizeof(head)) != sizeof(head) || memcmp(head, kReclaimMarker, sizeof(kReclaimMarker)))
+        return;
+    uint32_t count, expected;
+    memcpy(&count, head + 16, sizeof(count));
+    memcpy(&expected, head + 20, sizeof(expected));
+    if (count == 0 || count > 64 || 256ull * (count + 1) > size)
+        return;
+    uint32_t good = 0, lo = 0xffffffffu, hi = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t v = 0;
+        if (md->readBytes(256ull * (i + 1), &v, sizeof(v)) != sizeof(v))
+            continue;
+        good += v == expected;
+        lo = v < lo ? v : lo;
+        hi = v > hi ? v : hi;
+    }
+    gReclaimProbeSlots = static_cast<SInt32>(count);   // before the hit count, which a test polls
+    gReclaimProbeGood = static_cast<SInt32>(good);
+    OSIncrementAtomic(&gReclaimProbeHits);
+    IOLog("PhxBringup: reclaim probe pid %d: %u/%u slots == %u (min %u, max %u) before release\n", pid, good, count,
+          expected, lo, hi);
+}
+
 // Called only after the provider has proved retirement + invalidation and detached
 // this record under gpuLock. Descriptor completion/release must happen outside that lock.
 static void releaseHeldMemory(const PhxHeldMemory &held) {
@@ -326,6 +370,7 @@ static void releaseHeldMemory(const PhxHeldMemory &held) {
             const PhxBo &b = held.bos[h];
             if (!b.md)
                 continue;
+            reclaimProbe(b.md, b.size, held.pid);
             if (b.host)
                 b.md->complete();
             b.md->release();

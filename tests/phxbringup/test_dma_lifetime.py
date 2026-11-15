@@ -103,14 +103,22 @@ struct IOMemoryDescriptor {
  addr64_t getPhysicalSegment(uint64_t off, IOByteCount *len, int) {
    *len=4096; return int(off/4096)==failAt ? 0 : 0x100000+off;
  }
- int completed=0,released=0;
+ int completed=0,released=0,reads=0;
  void retain() {}
+ // the reclaim probe must read before completion/release, outside gpuLock
+ IOByteCount readBytes(uint64_t off, void *out, IOByteCount n) {
+   assert(!gpuDepth&&!completed&&!released);++reads;
+   if(off>=sizeof bytes)return 0;if(n>sizeof bytes-off)n=sizeof bytes-off;std::memcpy(out,bytes+off,n);return n;
+ }
  void complete() { assert(!gpuDepth);++completed;++completes; }
  void release() { assert(!gpuDepth);if(releaseHook)releaseHook();++released;++releases; }
 };
 using IOBufferMemoryDescriptor=IOMemoryDescriptor;
 SHARED_MEMORY_TYPES
 static constexpr uint32_t kPhxMaxZombies=2;
+RECLAIM_PROBE_STATE
+static volatile SInt32 gReclaimProbeHits, gReclaimProbeSlots, gReclaimProbeGood;
+RECLAIM_PROBE
 RELEASE_HELD_MEMORY
 struct IOExternalMethodArguments { uint64_t scalarInput[1]; };
 bool shape(IOExternalMethodArguments*,int,int,int,int) { return true; }
@@ -435,9 +443,29 @@ int main() {
  {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);p.vm[0].busy=false;
   c.bos[1]={&md,4096,0,0,nullptr,true};c.clientClose();
   assert(gDmaUnsafe&&c.quarantined&&gMemQuarantined==1&&md.released==0&&regWrites==0);++cases;}
+ // debug.phx_reclaim_probe: off reads nothing; on reads only a marked buffer, before release, outside gpuLock
+ for(int mode=0;mode<5;mode++){reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);
+  const uint32_t count=15,expected=7,declared=mode==4?16:count;   // 16 slots would need 4352 of 4096 bytes
+  if(mode!=2)std::memcpy(md.bytes,kReclaimMarker,16);
+  std::memcpy(md.bytes+16,&declared,4);std::memcpy(md.bytes+20,&expected,4);
+  for(uint32_t i=0;i<count;i++){const uint32_t v=mode==3&&i==5?6:expected;std::memcpy(md.bytes+256*(i+1),&v,4);}
+  gReclaimProbe=mode?1:0;gReclaimProbeHits=gReclaimProbeSlots=gReclaimProbeGood=0;
+  c.bos[1]={&md,4096,0,0,nullptr,false};c.clientClose();
+  assert(gMemQuarantined==1&&md.reads==0&&md.released==0);
+  p.done=10;assert(p.reapQuarantined()&&md.released==1&&gMemReclaimed==1);
+  if(mode==0)assert(md.reads==0&&gReclaimProbeHits==0);
+  if(mode==1)assert(md.reads==16&&gReclaimProbeHits==1&&gReclaimProbeSlots==15&&gReclaimProbeGood==15);
+  if(mode==2)assert(md.reads==1&&gReclaimProbeHits==0);
+  if(mode==3)assert(gReclaimProbeHits==1&&gReclaimProbeSlots==15&&gReclaimProbeGood==14);
+  if(mode==4)assert(md.reads==1&&gReclaimProbeHits==0);
+  gReclaimProbe=0;++cases;}
  printf("%d DMA lifetime scenarios passed (production method bodies, fake hardware).\n",cases);
 }
 '''
+
+# The marker and the enable flag exactly as the driver declares them (the sysctl macro itself is kernel-only).
+marker_and_flag = SOURCE[SOURCE.index('static const uint8_t kReclaimMarker[16]'):SOURCE.index('static volatile SInt32 gReclaimProbeHits')]
+assert 'static int gReclaimProbe = 0;' in marker_and_flag
 
 # Execute the actual adoption gates; stop immediately before queue/hardware mutation.
 adopt_gate = method('IOReturn PhxBringup::adoptQueue(').split('    GpuQueue &q =')[0] + '    IOLockUnlock(gpuLock); return kIOReturnSuccess;\n}\n'
@@ -448,6 +476,8 @@ with tempfile.TemporaryDirectory(prefix='phx-dma-tests-') as folder:
     prelude = PRELUDE.replace('VM_CTX_METHOD', method('VmCtx *vmCtx('))
     prelude = prelude.replace('SHARED_MEMORY_TYPES', '\n'.join(method('struct '+name+' {')+';' for name in ['PhxBo','PhxZombie','PhxHeldMemory']))
     prelude = prelude.replace('RELEASE_HELD_MEMORY', method('static void releaseHeldMemory('))
+    prelude = prelude.replace('RECLAIM_PROBE_STATE', marker_and_flag)
+    prelude = prelude.replace('RECLAIM_PROBE', method('static void reclaimProbe('))
     source.write_text(prelude + '\n\n'.join(method(m) for m in methods) + adopt_gate + TESTS)
     subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fsanitize=address,undefined',
                     str(source),'-o',str(binary)],check=True)
