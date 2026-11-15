@@ -709,7 +709,9 @@ bool PhxAMDFB::start(IOService *provider)
         while (OSObject *o = it->getNextObject()) {
             IORegistryEntry *e = OSDynamicCast(IORegistryEntry, o);
             OSNumber *n = e ? OSDynamicCast(OSNumber, e->getProperty("phx-fb-phys")) : nullptr;
-            if (n) { phxflt::init(n->unsigned64BitValue()); break; }
+            if (n && e->getProperty("phx-flight-ready") == kOSBooleanTrue) {
+                phxflt::init(n->unsigned64BitValue()); break;
+            }
         }
         it->release();
     }
@@ -786,6 +788,8 @@ void PhxAMDFB::stop(IOService *provider)
 
 // ---- flight record (phxflight.h) ----
 volatile uint8_t *phxflt::gBase = nullptr;
+volatile unsigned phxflt::gSlotLocks[phxflt::kSlots], phxflt::gEventLocks[phxflt::kEvts];
+volatile SInt64 phxflt::gSlotDrops, phxflt::gEventDrops;
 static IOMemoryMap *gPhxFltMap = nullptr;
 void phxflt::init(uint64_t carvePhys) {
     if (gBase || !carvePhys) return;
@@ -793,7 +797,12 @@ void phxflt::init(uint64_t carvePhys) {
     IOMemoryMap *mm = md ? md->map(kIOMapInhibitCache) : nullptr;
     if (md) md->release();
     if (!mm) { PFBLOG("flight: no mapping of the record"); return; }
+    auto base = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
+    if (*reinterpret_cast<volatile uint64_t *>(base) != 0x31544c4636315852ull ||
+        *reinterpret_cast<volatile uint32_t *>(base + 8) != 2) {
+        PFBLOG("flight: writer requires initialized v2 record"); mm->release(); return;
+    }
     gPhxFltMap = mm;
-    gBase = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
+    gBase = base;
     PFBLOG("flight: PhxAccel writes its part of the record at carve-out +0x%llx", (unsigned long long)kOff);
 }

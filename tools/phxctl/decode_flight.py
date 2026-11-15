@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Decode preserved RX16 v1/v2 flight records without accessing the GPU."""
+import argparse
+import json
+from pathlib import Path
+import struct
+
+MAGIC = 0x31544c4636315852
+
+def decode(data):
+    if len(data) != 1048576:
+        raise ValueError('expected exactly 1 MiB')
+    magic, version, boot, wall, hb, beats, count = struct.unpack_from('<QIIQQQQ', data)
+    if magic != MAGIC or version not in (1, 2):
+        raise ValueError('no supported flight record in this snapshot')
+    meta = struct.unpack_from('<8Q', data, 0x80)
+    yield {'kind': 'header', 'version': version, 'boot_sequence': boot, 'init_wall_seconds': wall,
+           'heartbeat_ns': hb, 'beats': beats, 'events_reserved': count,
+           'v2_init_ns': meta[0] if version == 2 else None,
+           'v2_epoch_us': meta[1] if version == 2 else None,
+           'slot_drops': meta[2] if version == 2 else None,
+           'event_drops': meta[3] if version == 2 else None,
+           'accel_slot_drops': meta[4] if version == 2 else None,
+           'accel_event_drops': meta[5] if version == 2 else None}
+    accel_hb, accel_beats, accel_count = struct.unpack_from('<3Q', data, 0x40)
+    yield {'kind': 'accel_heartbeat', 'ns': accel_hb, 'beats': accel_beats, 'events_reserved': accel_count}
+    alive, state = struct.unpack_from('<2Q', data, 0x60)
+    yield {'kind': 'watchdog', 'last_alive_ns': alive, 'state': state}
+    for name, slots, events, commits, capacity, total in [
+        ('bringup', 0x100, 0x900, 0x70000, 4096, count),
+        ('accel', 0x40000, 0x50000, 0x80000, 2048, accel_count),
+    ]:
+        for slot in range(64):
+            what, state, start, done, thread = struct.unpack_from('<IIQQQ', data, slots + slot*32)
+            if state:
+                yield {'kind': 'active_slot', 'writer': name, 'cpu_at_entry': slot, 'what': what,
+                       'state': state, 'start_ns': start, 'completed': done, 'thread': hex(thread),
+                       'ownership_checked': version == 2}
+        for sequence in range(max(0, total-capacity), total):
+            index = sequence % capacity
+            committed = struct.unpack_from('<Q', data, commits + index*8)[0] == sequence+1 if version == 2 else None
+            if committed is False:
+                yield {'kind': 'incomplete_event', 'writer': name, 'sequence': sequence}
+                continue
+            ns, cpu, kind, a, b, c = struct.unpack_from('<QHHIQQ', data, events + index*32)
+            epoch_us = meta[1] + (ns-meta[0])//1000 if version == 2 and meta[0] else None
+            yield {'kind': 'event', 'writer': name, 'sequence': sequence, 'committed': committed,
+                   'ns': ns, 'estimated_epoch_us': epoch_us, 'cpu': cpu, 'type': kind, 'a': a, 'b': b, 'c': c}
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('snapshot', type=Path)
+    args = parser.parse_args()
+    for record in decode(args.snapshot.read_bytes()):
+        print(json.dumps(record))

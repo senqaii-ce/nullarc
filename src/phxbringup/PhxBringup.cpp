@@ -25,7 +25,7 @@
 #include "PhxNativeABI.h"
 #include "../amd/phx_smu_pm.h"
 
-#define PHX_KEXT_BUILD 54u
+#define PHX_KEXT_BUILD 57u
 #include <sys/proc.h>
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
@@ -185,6 +185,9 @@ static volatile SInt64 gMemBytes, gMemPeak;
 static int gMemCapMb = 6144;
 static volatile SInt32 gMemRefVis, gMemRefHi, gMemRefGtt, gMemRefCap, gMemRefHandles, gMemRefMaps, gMemRefPt,
     gMemRefAlloc, gMemRefHost, gMemRefLogged, gMemDeferred, gMemCloseBusy;
+static volatile SInt32 gDmaUnsafe, gTlbTimeouts, gMemQuarantined;
+static constexpr uint32_t kTlbTimeoutUs = 100000; // amdgpu's normal ACK budget, measured by elapsed time here
+static volatile SInt32 gTlbSlowAcks, gTlbMaxUs;
 SYSCTL_QUAD(_debug, OID_AUTO, phx_mem_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gMemBytes,
             "bytes of BOs and host imports held by all clients");
 SYSCTL_QUAD(_debug, OID_AUTO, phx_mem_peak, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gMemPeak, "peak of phx_mem_bytes");
@@ -202,7 +205,14 @@ PHX_MEM_RO(phx_mem_ref_alloc, gMemRefAlloc, "BOs refused: the kernel had no memo
 PHX_MEM_RO(phx_mem_ref_host, gMemRefHost, "host imports refused: the client's import budget was full");
 PHX_MEM_RO(phx_mem_deferred, gMemDeferred, "BOs freed while the GPU still had the client's work: released once it retired");
 PHX_MEM_RO(phx_mem_close_busy, gMemCloseBusy, "clients closed while the GPU was still running their work after the wait");
+PHX_MEM_RO(phx_dma_unsafe, gDmaUnsafe, "1: DMA safety lost; submissions stopped and memory held until reboot");
+PHX_MEM_RO(phx_tlb_timeouts, gTlbTimeouts, "GPUVM invalidations without an acknowledgement");
+PHX_MEM_RO(phx_tlb_slow_acks, gTlbSlowAcks, "successful GPUVM invalidations taking at least 1 ms");
+PHX_MEM_RO(phx_tlb_max_us, gTlbMaxUs, "longest observed GPUVM acknowledgement wait, microseconds");
+PHX_MEM_RO(phx_mem_quarantined, gMemQuarantined, "closed clients whose memory is held until reboot");
 static struct sysctl_oid *const kMemOids[] = {
+    &sysctl__debug_phx_dma_unsafe, &sysctl__debug_phx_tlb_timeouts, &sysctl__debug_phx_mem_quarantined,
+    &sysctl__debug_phx_tlb_slow_acks, &sysctl__debug_phx_tlb_max_us,
     &sysctl__debug_phx_mem_bytes, &sysctl__debug_phx_mem_peak, &sysctl__debug_phx_mem_cap_mb,
     &sysctl__debug_phx_mem_ref_vis, &sysctl__debug_phx_mem_ref_hi, &sysctl__debug_phx_mem_ref_gtt,
     &sysctl__debug_phx_mem_ref_cap, &sysctl__debug_phx_mem_ref_handles, &sysctl__debug_phx_mem_ref_maps,
@@ -274,7 +284,9 @@ public:
     bool gpuReady() const { return gq[0].ready || gq[1].ready; }
     // one GPUVM context (VMID 8..15) per client process: RADV instances allocate VAs independently
     uint32_t vmidAlloc();
-    void vmidFree(uint32_t vmid, uint64_t lastSeq);
+    bool vmidFree(uint32_t vmid, uint64_t lastSeq);
+    bool dmaSafe() const { return __atomic_load_n(&gDmaUnsafe, __ATOMIC_ACQUIRE) == 0; }
+    void failDma(uint32_t handle, const char *reason);
     IOReturn vmMap(uint32_t vmid, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size);
     IOReturn vmUnmap(uint32_t vmid, uint64_t va, uint64_t size);
     IOReturn gpuSubmit(uint32_t vmid, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seq);
@@ -382,7 +394,7 @@ private:
     uint64_t *ptTable(const VmCtx &c, uint64_t phys) const;
     uint64_t ptTablePhys(VmCtx &c, uint32_t i);
     uint64_t *vmPte(VmCtx &c, uint64_t va, bool alloc);
-    void vmFlushTlb(uint32_t vmid) const;
+    bool vmFlushTlb(uint32_t vmid);
     void ringPut(GpuQueue &q, uint32_t idx, uint32_t value);
     thread_call_t hangCall{nullptr};
     volatile bool hangStop{false};
@@ -469,7 +481,7 @@ private:
     IOReturn doBoFree(IOExternalMethodArguments *a);
     IOReturn doBoImportHost(IOExternalMethodArguments *a);
     void boRelease(Bo &b);
-    void boUnmapAll(uint32_t h);
+    bool boUnmapAll(uint32_t h);
     void reapZombies(bool all);
     // A BO freed while the GPU may still run this client's work: its memory is held until the GPU retires lastSeq,
     // as amdgpu keeps a BO until its fences signal. Releasing it at once let the GPU (and its L2's write-backs) land in
@@ -510,6 +522,7 @@ private:
     IOLock *lock{nullptr};
     bool privileged{false};
     bool hello{false};
+    bool closing{false}, quarantined{false};
     bool sessionClaimed{false};
     uint32_t vmid{0};        // this client's GPUVM context, taken on its first GPU mapping or submission
     uint64_t lastSeq{0};     // its newest submission: the context is released only once the GPU is past it
@@ -546,6 +559,16 @@ static_assert(sizeof(FltSlot) == 32 && sizeof(FltEvt) == 32, "flight record layo
 static volatile uint8_t *gFlt;
 static IOMemoryMap *gFltMap;
 static char gFltPrev[8192];
+// Preserve the entire previous boot before clearing its UMA record. Immutable until reboot.
+static uint8_t *gFltPrevRaw;
+static int sysctlFlightRaw SYSCTL_HANDLER_ARGS {
+    return gFltPrevRaw ? SYSCTL_OUT(req, gFltPrevRaw, kFltSize) : ENOENT;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phx_flight_prev_raw, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, sysctlFlightRaw, "S", "complete previous flight record, 1 MiB");
+#include "flight_safety.h"
+static volatile unsigned gFltSlotLocks[kFltSlots], gFltEventLocks[kFltEvts];
+static volatile SInt64 gFltSlotDrops, gFltEventDrops;
 SYSCTL_STRING(_debug, OID_AUTO, phx_flight_prev, CTLFLAG_RD | CTLFLAG_LOCKED, gFltPrev, sizeof(gFltPrev),
               "the flight record of the previous boot: heartbeat, MMIO/SMU accesses in progress, last events");
 static bool gFltSysctlUp = false;
@@ -558,10 +581,15 @@ static inline unsigned fltBegin(uint32_t what, uint32_t state) {
     if (!gFlt)
         return kFltSlots;
     const unsigned c = static_cast<unsigned>(cpu_number()) % kFltSlots;
+    if (!flight_safety::claim(&gFltSlotLocks[c])) {
+        OSIncrementAtomic64(&gFltSlotDrops);
+        return kFltSlots;
+    }
     volatile FltSlot *s = fltSlot(c);
     s->what = what;
     s->startNs = fltNs();
     s->thread = reinterpret_cast<uint64_t>(current_thread());
+    flight_safety::barrier();
     s->state = state;
     return c;
 }
@@ -571,6 +599,8 @@ static inline void fltEnd(unsigned c) {
     volatile FltSlot *s = fltSlot(c);
     s->state = 0;
     s->count = s->count + 1;
+    flight_safety::barrier();
+    flight_safety::release(&gFltSlotLocks[c]);
 }
 enum { kFltEvClientOpen = 1, kFltEvClientClose, kFltEvSubmit, kFltEvKill, kFltEvVmFault, kFltEvPower, kFltEvAdopt,
        kFltEvSmu, kFltEvBind, kFltEvHang };
@@ -579,6 +609,12 @@ static void fltEvent(uint16_t type, uint32_t a, uint64_t b, uint64_t c) {
         return;
     volatile FltHdr *h = fltHdr();
     const uint64_t i = static_cast<uint64_t>(OSIncrementAtomic64(reinterpret_cast<volatile SInt64 *>(&h->evIdx)));
+    if (!flight_safety::claim(&gFltEventLocks[i % kFltEvts])) {
+        OSIncrementAtomic64(&gFltEventDrops);
+        return;
+    }
+    auto commit = reinterpret_cast<volatile unsigned long long *>(gFlt + 0x70000) + (i % kFltEvts);
+    flight_safety::invalidate(commit);
     volatile FltEvt *e = fltEvtAt(i);
     e->ns = fltNs();
     e->cpu = static_cast<uint16_t>(cpu_number());
@@ -586,6 +622,8 @@ static void fltEvent(uint16_t type, uint32_t a, uint64_t b, uint64_t c) {
     e->a = a;
     e->b = b;
     e->c = c;
+    flight_safety::publish(commit, i);
+    flight_safety::release(&gFltEventLocks[i % kFltEvts]);
 }
 static void fltHeartbeat() {
     if (!gFlt)
@@ -593,6 +631,9 @@ static void fltHeartbeat() {
     volatile FltHdr *h = fltHdr();
     h->hbNs = fltNs();
     h->hbCount = h->hbCount + 1;
+    auto meta = reinterpret_cast<volatile uint64_t *>(gFlt + 0x80);
+    meta[2] = static_cast<uint64_t>(gFltSlotDrops);
+    meta[3] = static_cast<uint64_t>(gFltEventDrops);
 }
 
 // Decode the previous boot's record (if any) into gFltPrev, then start a fresh one.
@@ -606,12 +647,20 @@ static void fltInit(uint64_t carvePhys) {
     if (!mm)
         return;
     volatile uint8_t *p = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
+    gFltPrevRaw = static_cast<uint8_t *>(IOMalloc(kFltSize));
+    if (!gFltPrevRaw) {
+        IOLog("PhxBringup: cannot preserve previous flight record; leaving UMA evidence intact\n");
+        mm->release();
+        return;
+    }
+    for (size_t i = 0; i < kFltSize; i += 8)
+        *reinterpret_cast<uint64_t *>(gFltPrevRaw + i) = *reinterpret_cast<volatile uint64_t *>(p + i);
     const volatile FltHdr *oh = reinterpret_cast<const volatile FltHdr *>(p);
     size_t o = 0;
 #define FPUT(...) do { if (o < sizeof(gFltPrev)) \
         o += static_cast<size_t>(snprintf(gFltPrev + o, sizeof(gFltPrev) - o, __VA_ARGS__)); } while (0)
     uint32_t prevSeq = 0;
-    if (oh->magic == kFltMagic && oh->version == 1) {
+    if (oh->magic == kFltMagic && (oh->version == 1 || oh->version == 2)) {
         prevSeq = oh->bootSeq;
         const uint64_t hb = oh->hbNs, n = oh->evIdx;
         FPUT("boot #%u (wall %llu): last heartbeat at +%llu.%03llus (%llu beats), %llu events\n", oh->bootSeq,
@@ -628,13 +677,21 @@ static void fltInit(uint64_t carvePhys) {
                      static_cast<unsigned long long>(s->thread), static_cast<unsigned long long>(s->count));
         }
         static const char *const kType[] = {"?", "open", "close", "submit", "kill", "vmfault", "power", "adopt", "smu",
-                                            "bind", "hang", "wdt", "cc6", "KTEXT"};
+                                            "bind", "hang", "wdt", "cc6", "KTEXT", "DMA_STOP"};
+        if (oh->version == 2) {
+            const auto meta = reinterpret_cast<const volatile uint64_t *>(p + 0x80);
+            FPUT("v2 anchor: init_ns %llu epoch_us %llu; skipped nested slots %llu, busy event slots %llu\n",
+                 meta[0], meta[1], meta[2], meta[3]);
+        } else FPUT("v1: slots may be overwritten by nested calls; events have no commit markers\n");
         const uint64_t first = n > 40 ? n - 40 : 0;
         for (uint64_t i = first; i < n; i++) {
+            if (oh->version == 2 && reinterpret_cast<const volatile uint64_t *>(p + 0x70000)[i % kFltEvts] != i + 1) {
+                FPUT("event %llu incomplete or overwritten\n", i); continue;
+            }
             const volatile FltEvt *e = reinterpret_cast<const volatile FltEvt *>(p + 0x900) + (i % kFltEvts);
             FPUT("+%llu.%03llus cpu%u %s a=0x%x b=0x%llx c=0x%llx\n", static_cast<unsigned long long>(e->ns / 1000000000ull),
                  static_cast<unsigned long long>(e->ns / 1000000ull % 1000), e->cpu,
-                 e->type <= kFltEvHang + 3 ? kType[e->type] : "?", e->a, static_cast<unsigned long long>(e->b),
+                 e->type <= kFltEvHang + 4 ? kType[e->type] : "?", e->a, static_cast<unsigned long long>(e->b),
                  static_cast<unsigned long long>(e->c));
         }
         // the hang watchdog (+0x60 last user-space alive, +0x68 state)
@@ -653,7 +710,7 @@ static void fltInit(uint64_t carvePhys) {
             if (s->state == 4) {
                 const uint32_t w = s->what & ~0xffu;
                 FPUT("IN PROGRESS apic %u: PhxAccel %s (0x%x) since +%llu.%03llus (thread 0x%llx, %llu done before)\n", c,
-                     w == 0x100 ? "vbl tick" : w == 0x200 ? "display pipe copy" : w == 0x300 ? "backlight MMIO" :
+                     w == 0x100 ? "vbl tick" : w == 0x200 ? "display transaction (phase in low byte)" : w == 0x300 ? "backlight MMIO" :
                      w == 0x400 ? "refresh MMIO" : "?", s->what, static_cast<unsigned long long>(s->startNs / 1000000000ull),
                      static_cast<unsigned long long>(s->startNs / 1000000ull % 1000),
                      static_cast<unsigned long long>(s->thread), static_cast<unsigned long long>(s->count));
@@ -662,6 +719,9 @@ static void fltInit(uint64_t carvePhys) {
         static const char *const kAType[] = {"?", "power", "fbevent", "iopfail", "resume", "alias"};
         const uint64_t an = ah[2], afirst = an > 12 ? an - 12 : 0;
         for (uint64_t i = afirst; i < an; i++) {
+            if (oh->version == 2 && reinterpret_cast<const volatile uint64_t *>(p + 0x80000)[i % 2048] != i + 1) {
+                FPUT("accel event %llu incomplete or overwritten\n", i); continue;
+            }
             const volatile FltEvt *e = reinterpret_cast<const volatile FltEvt *>(p + 0x50000) + (i % 2048);
             FPUT("+%llu.%03llus apic%u accel %s a=0x%x b=0x%llx\n", static_cast<unsigned long long>(e->ns / 1000000000ull),
                  static_cast<unsigned long long>(e->ns / 1000000ull % 1000), e->cpu, e->type <= 5 ? kAType[e->type] : "?", e->a,
@@ -671,18 +731,25 @@ static void fltInit(uint64_t carvePhys) {
         FPUT("no flight record from the previous boot (magic 0x%llx)\n", static_cast<unsigned long long>(oh->magic));
     }
 #undef FPUT
-    for (size_t i = 0; i < 0x60000; i += 8)   // PhxBringup's part and PhxAccel's
+    for (size_t i = 0; i < kFltSize; i += 8)   // both writers, metadata and commit arrays
         *reinterpret_cast<volatile uint64_t *>(p + i) = 0;
     volatile FltHdr *h = reinterpret_cast<volatile FltHdr *>(p);
     clock_sec_t secs; clock_usec_t usecs;
     clock_get_calendar_microtime(&secs, &usecs);
-    h->version = 1;
+    h->version = 2;
     h->bootSeq = prevSeq + 1;
     h->bootWallSec = secs;
+    auto meta = reinterpret_cast<volatile uint64_t *>(p + 0x80);
+    meta[0] = fltNs();
+    meta[1] = static_cast<uint64_t>(secs) * 1000000 + usecs;
     h->magic = kFltMagic;
     gFltMap = mm;
     gFlt = p;
-    if (!gFltSysctlUp) { sysctl_register_oid(&sysctl__debug_phx_flight_prev); gFltSysctlUp = true; }
+    if (!gFltSysctlUp) {
+        sysctl_register_oid(&sysctl__debug_phx_flight_prev);
+        sysctl_register_oid(&sysctl__debug_phx_flight_prev_raw);
+        gFltSysctlUp = true;
+    }
     IOLog("PhxBringup: flight record at carve-out +0x%llx; previous: %.200s\n", static_cast<unsigned long long>(kFltOff), gFltPrev);
 }
 
@@ -1297,6 +1364,7 @@ bool PhxBringup::start(IOService *provider) {
     if (mmio) {
         readFbLayout();
         fltInit(fbPhys);
+        setProperty("phx-flight-ready", gFlt != nullptr);
         wdtProbe();
         // HDP flush window: the NBIO remap register holds the BAR5 byte offset where writing 0 flushes the
         // host data path. Accept it only if it is a plausible dword offset inside our MMIO aperture.
@@ -1306,6 +1374,7 @@ bool PhxBringup::start(IOService *provider) {
         setProperty("phx-hdp-flush-dword", hdpFlushDword, 32);
     }
     setProperty("phx-build", PHX_KEXT_BUILD, 32);
+    setProperty("phx-tlb-timeout-us", kTlbTimeoutUs, 32);
     setProperty("phx-stage", "E3");
     setProperty("phx-debug", debug);
     setProperty("phx-fb-aper-phys", fbAperPhys, 64);
@@ -1398,6 +1467,8 @@ void PhxBringup::stop(IOService *provider) {
     }
     gq[0].ready = gq[1].ready = false;
     for (VmCtx &c : vm) {
+        if (c.busy || !dmaSafe())
+            continue;   // no verified DMA shutdown: these descriptors must remain retained
         for (IOBufferMemoryDescriptor *b : c.chunk)
             if (b)
                 b->release();
@@ -1683,20 +1754,57 @@ uint64_t *PhxBringup::vmPte(VmCtx &c, uint64_t va, bool alloc) {
     return t ? t + ((va >> 12) & 511) : nullptr;
 }
 
-void PhxBringup::vmFlushTlb(uint32_t vmid) const {
+// A timeout is not proof that DMA stopped. Keep all possibly reachable memory pinned and reject new work.
+// Only a reboot clears this latch; queue adoption alone does not establish that old GPU accesses have drained.
+void PhxBringup::failDma(uint32_t handle, const char *reason) {
+    if (OSCompareAndSwap(0, 1, &gDmaUnsafe)) {
+        fltEvent(kFltEvHang + 4, handle, 0, 0);
+        IOLog("PhxBringup: DMA SAFETY STOP ctx %u: %s; memory retained until reboot\n", handle, reason);
+    }
+}
+
+bool PhxBringup::vmFlushTlb(uint32_t vmid) {
+    if (!dmaSafe())
+        return false;
     GfxGuard awake(this);
     __asm__ __volatile__("mfence" ::: "memory");
     wreg(kRegInvEng17Req, 0x00F80000u | (1u << vmid) | 1u);
-    for (int i = 0; i < 1000 && !(rreg(kRegInvEng17Ack) & (1u << vmid)); i++)
+    // Do not turn a normal, delayed ACK into a reboot-only stop after ~1 ms.
+    // Count MMIO/recording overhead in the 100 ms deadline, not just IODelay calls.
+    // gpuLock serializes requests; keep GFX awake and retain all memory on failure.
+    const uint64_t start = fltNs();
+    bool acknowledged;
+    uint64_t elapsed;
+    for (;;) {
+        acknowledged = (rreg(kRegInvEng17Ack) & (1u << vmid)) != 0;
+        elapsed = fltNs() - start;
+        if (acknowledged || elapsed >= static_cast<uint64_t>(kTlbTimeoutUs) * 1000)
+            break;
         IODelay(1);
+    }
+    const SInt32 waitUs = static_cast<SInt32>(elapsed / 1000 > 0x7fffffffull ? 0x7fffffff : elapsed / 1000);
+    if (waitUs > gTlbMaxUs)
+        gTlbMaxUs = waitUs;
+    if (acknowledged) {
+        if (elapsed >= 1000000)
+            OSIncrementAtomic(&gTlbSlowAcks);
+        return true;
+    }
+    OSIncrementAtomic(&gTlbTimeouts);
+    failDma(hwVmidCtx(vmid), "GPUVM invalidation timed out");
+    return false;
 }
 
 // Takes a free context: empty tables (root only), no hardware VMID until its first submission. Returns its handle,
 // 0 when all kMaxCtx are in use.
 uint32_t PhxBringup::vmidAlloc() {
-    if (!gpuReady())
+    if (!gpuReady() || !dmaSafe())
         return 0;
     IOLockLock(gpuLock);
+    if (!dmaSafe()) {
+        IOLockUnlock(gpuLock);
+        return 0;
+    }
     for (uint32_t i = 0; i < kMaxCtx; i++) {
         VmCtx &c = vm[i];
         if (c.busy)
@@ -1762,18 +1870,22 @@ uint32_t PhxBringup::vmBind(uint32_t handle) {
     wreg(kRegCtx0StartLo + 2 * vmid + 1, 0);
     wreg(kRegCtx0EndLo + 2 * vmid, 0xffffffff);
     wreg(kRegCtx0EndLo + 2 * vmid + 1, 0xf);
-    vmFlushTlb(vmid);
-    return vmid;
+    return vmFlushTlb(vmid) ? vmid : 0;
 }
 
-// Returns a context once the GPU is past the client's last submission (bounded wait): the tables used so far are
-// cleared, so nothing the client mapped stays reachable, and its hardware VMID (if any) is freed.
-void PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq) {
+// Release only after both execution and invalidation have completed. On failure the context stays busy,
+// so neither its hardware VMID nor its page tables can be reused while old accesses might still reach them.
+bool PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq) {
     if (!vmCtx(handle))
-        return;
-    for (int i = 0; i < 2000 && gpuRetired() < lastSeq; i++)
+        return dmaSafe();
+    for (int i = 0; i < 2000 && dmaSafe() && gpuRetired() < lastSeq; i++)
         IOSleep(1);
     IOLockLock(gpuLock);
+    if (!dmaSafe() || (lastSeq && !gpuReady()) || gpuRetired() < lastSeq) {
+        failDma(handle, "client closed before its GPU work retired");
+        IOLockUnlock(gpuLock);
+        return false;
+    }
     VmCtx &c = vm[handle - 1];
     for (uint32_t k = 0; k < kPtChunks && c.chunk[k] && k * kPtChunkPages < c.used; k++) {
         const uint32_t n = c.used - k * kPtChunkPages < kPtChunkPages ? c.used - k * kPtChunkPages : kPtChunkPages;
@@ -1783,16 +1895,22 @@ void PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq) {
             flushLine(p + o);
     }
     if (c.hw) {
-        vmFlushTlb(c.hw);
+        if (!vmFlushTlb(c.hw)) {
+            IOLockUnlock(gpuLock);
+            return false;
+        }
         hwv[c.hw - kFirstUserVmid].ctx = 0;
         c.hw = 0;
     }
     c.used = 1;
     c.busy = false;
     IOLockUnlock(gpuLock);
+    return true;
 }
 
 IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
+    if (!dmaSafe())
+        return kIOReturnNotReady;
     if (!fbAper || !doorbellMap || !mmio || !fbMcBase || !gpuLock)
         return kIOReturnNotReady;
     // in[5] = fence offset | queue index (0 compute, 1 gfx): the fence is 8-byte aligned, so bit 0 is free
@@ -1804,6 +1922,10 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
         fenceOff + 8 > fbAperLen || (dbByte & 7) || dbByte + 8 > doorbellMap->getLength())
         return kIOReturnBadArgument;
     IOLockLock(gpuLock);
+    if (!dmaSafe()) {
+        IOLockUnlock(gpuLock);
+        return kIOReturnNotReady;
+    }
     GpuQueue &q = gq[qi];
     bzero(&q, sizeof(q));
     // A queue is adopted at boot and again after a wake from hibernation, when the GPU has been through a power cycle
@@ -1867,6 +1989,11 @@ IOReturn PhxBringup::vmMap(uint32_t handle, uint64_t va, IOMemoryDescriptor *md,
     VmCtx &c = vm[handle - 1];
     IOReturn r = kIOReturnSuccess;
     IOLockLock(gpuLock);
+    if (!dmaSafe()) {
+        IOLockUnlock(gpuLock);
+        return kIOReturnNotReady;
+    }
+    uint64_t mapped = 0;
     for (uint64_t p = 0; p < size; p += 4096) {
         IOByteCount segLen = 0;
         const addr64_t pa = md->getPhysicalSegment(off + p, &segLen, kIOMemoryMapperNone);
@@ -1877,9 +2004,17 @@ IOReturn PhxBringup::vmMap(uint32_t handle, uint64_t va, IOMemoryDescriptor *md,
         }
         *pte = (pa & kPtAddrMask) | kPteSysFlags;
         flushLine(pte);
+        mapped += 4096;
     }
-    if (c.hw)   // an unbound context is flushed when it is next bound
-        vmFlushTlb(c.hw);
+    if (r != kIOReturnSuccess) {
+        // The caller discards a failed map. Remove its partial prefix before that BO can be freed.
+        for (uint64_t p = 0; p < mapped; p += 4096) {
+            uint64_t *pte = vmPte(c, va + p, false);
+            if (pte) { *pte = 0; flushLine(pte); }
+        }
+    }
+    if (c.hw && !vmFlushTlb(c.hw))   // an unbound context is flushed when it is next bound
+        r = kIOReturnTimeout;
     IOLockUnlock(gpuLock);
     return r;
 }
@@ -1889,6 +2024,10 @@ IOReturn PhxBringup::vmUnmap(uint32_t handle, uint64_t va, uint64_t size) {
         return kIOReturnNotReady;
     VmCtx &c = vm[handle - 1];
     IOLockLock(gpuLock);
+    if (!dmaSafe()) {
+        IOLockUnlock(gpuLock);
+        return kIOReturnNotReady;
+    }
     for (uint64_t p = 0; p < size; p += 4096) {
         uint64_t *pte = vmPte(c, va + p, false);
         if (pte) {
@@ -1896,10 +2035,9 @@ IOReturn PhxBringup::vmUnmap(uint32_t handle, uint64_t va, uint64_t size) {
             flushLine(pte);
         }
     }
-    if (c.hw)
-        vmFlushTlb(c.hw);
+    const bool flushed = !c.hw || vmFlushTlb(c.hw);
     IOLockUnlock(gpuLock);
-    return kIOReturnSuccess;
+    return flushed ? kIOReturnSuccess : kIOReturnTimeout;
 }
 
 void PhxBringup::ringPut(GpuQueue &q, uint32_t idx, uint32_t value) {
@@ -1950,6 +2088,10 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     if (need + 16 > q.ringDw)
         return kIOReturnBadArgument;
     IOLockLock(gpuLock);
+    if (!dmaSafe()) {
+        IOLockUnlock(gpuLock);
+        return kIOReturnNotReady;
+    }
     // Ring space and the 64-entry history: retire finished entries, wait for the oldest one if needed (bounded, ~2 s).
     for (int spin = 0;; spin++) {
         const uint64_t done = queueFence(q);
@@ -2832,8 +2974,11 @@ bool IOAccelPhxNativeClient::start(IOService *provider) {
     return true;
 }
 
-// Only after vmidFree: the GPU is past this client's work (or its tables are cleared), so nothing reaches these pages.
+// Only after a successful vmidFree. A failed drain/invalidation deliberately retains descriptor references,
+// their host-page wiring and memory accounting until reboot; the user-client metadata can still be destroyed.
 void IOAccelPhxNativeClient::freeAll() {
+    if (quarantined)
+        return;
     if (bos)
         for (uint32_t h = 1; h < PHXN_MAX_BOS; h++)
             if (bos[h].md)
@@ -2843,16 +2988,19 @@ void IOAccelPhxNativeClient::freeAll() {
 
 IOReturn IOAccelPhxNativeClient::clientClose() {
     phxClientRegister(this, false);
-    // The GPU first: vmidFree waits for this client's last submission and clears its page tables. Build 38 and older
-    // freed the BOs before that, so work still in flight when a process quit wrote into freed pages.
+    if (lock)
+        IOLockLock(lock);
+    closing = true;   // serialize teardown against submissions and BO/VA changes
     if (vmid && owner) {
         if (owner->gpuReady() && owner->gpuRetired() < lastSeq)
             OSIncrementAtomic(&gMemCloseBusy);
-        owner->vmidFree(vmid, lastSeq);
-        vmid = 0;
+        quarantined = !owner->vmidFree(vmid, lastSeq);
+        if (quarantined) {
+            OSIncrementAtomic(&gMemQuarantined);
+            IOLog("PhxBringup: retaining GPU memory for closed pid %d (%s), ctx %u\n", pid, pname, vmid);
+        }
+        vmid = 0;   // on failure, the provider keeps the context busy permanently
     }
-    if (lock)
-        IOLockLock(lock);
     freeAll();
     if (lock)
         IOLockUnlock(lock);
@@ -2867,7 +3015,9 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
 void IOAccelPhxNativeClient::free() {
     phxClientRegister(this, false);
     if (vmid && owner) {
-        owner->vmidFree(vmid, lastSeq);
+        quarantined = !owner->vmidFree(vmid, lastSeq);
+        if (quarantined)
+            OSIncrementAtomic(&gMemQuarantined);
         vmid = 0;
     }
     freeAll();
@@ -2921,7 +3071,7 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
 
     IOLockLock(lock);
     IOReturn r;
-    if (selector != PHXN_SEL_HELLO && !hello) {
+    if (closing || (selector != PHXN_SEL_HELLO && !hello)) {
         r = kIOReturnNotReady;
     } else {
         switch (selector) {
@@ -3033,6 +3183,8 @@ IOReturn IOAccelPhxNativeClient::doReadRegs(IOExternalMethodArguments *a) {
 }
 
 IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
+    if (!owner->dmaSafe())
+        return kIOReturnNotReady;
     if (!shape(a, 0, 4, sizeof(phxn_gem_create_in), 0))
         return kIOReturnBadArgument;
     const phxn_gem_create_in *in = static_cast<const phxn_gem_create_in *>(a->structureInput);
@@ -3124,7 +3276,18 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
     if (!b)
         return kIOReturnNotFound;
     reapZombies(false);
-    boUnmapAll(h);
+    if (!owner->dmaSafe())
+        return kIOReturnNotReady;
+    // Check capacity before changing mappings, accounting or ownership. Never force-reap unfinished BOs.
+    if (nZombies == kMaxZombies) {
+        for (int i = 0; i < 2000 && owner->dmaSafe() && owner->gpuRetired() < lastSeq; i++)
+            IOSleep(1);
+        reapZombies(false);
+        if (nZombies == kMaxZombies)
+            return kIOReturnNoResources;
+    }
+    if (!boUnmapAll(h))
+        return kIOReturnTimeout;
     if (b->host)
         hostUsed -= b->size;
     else if (b->domain == 2)
@@ -3133,14 +3296,7 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
         hiUsed -= b->size;
     else
         visUsed -= b->size;
-    if (owner->gpuReady() && owner->gpuRetired() < lastSeq) {
-        if (nZombies == kMaxZombies) {
-            for (int i = 0; i < 2000 && owner->gpuRetired() < lastSeq; i++)
-                IOSleep(1);
-            reapZombies(false);
-            if (nZombies == kMaxZombies)
-                reapZombies(true);   // the GPU is stuck: its tables no longer reach these pages (boUnmapAll)
-        }
+    if (lastSeq && (!owner->gpuReady() || owner->gpuRetired() < lastSeq)) {
         zombies[nZombies++] = Zombie{b->md, b->size, lastSeq, b->host};
         OSIncrementAtomic(&gMemDeferred);
         *b = Bo{};
@@ -3151,21 +3307,23 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
 }
 
 // Drops every GPU mapping of handle h: the map slots and the page table entries (and the TLB) behind them.
-void IOAccelPhxNativeClient::boUnmapAll(uint32_t h) {
+bool IOAccelPhxNativeClient::boUnmapAll(uint32_t h) {
     for (int i = 0; i < kMaxMaps; i++) {
         if (maps[i].used && maps[i].handle == h) {
-            if (vmid)
-                owner->vmUnmap(vmid, maps[i].va, maps[i].size);
+            if (vmid && owner->vmUnmap(vmid, maps[i].va, maps[i].size) != kIOReturnSuccess)
+                return false;
             maps[i].used = false;
         }
     }
+    return true;
 }
 
-// Releases the deferred BOs the GPU is done with (all of them when all is set).
+// `all` is reserved for freeAll after a successful context drain and invalidation. An unavailable GPU
+// is not a completed fence; ordinary reaping must keep its unfinished buffers pinned.
 void IOAccelPhxNativeClient::reapZombies(bool all) {
-    if (!zombies || !nZombies)
+    if (!zombies || !nZombies || (owner && !owner->dmaSafe()))
         return;
-    const uint64_t done = (owner && owner->gpuReady()) ? owner->gpuRetired() : ~0ull;
+    const uint64_t done = (owner && owner->gpuReady()) ? owner->gpuRetired() : 0;
     uint32_t keep = 0;
     for (uint32_t i = 0; i < nZombies; i++) {
         Zombie &z = zombies[i];
@@ -3195,6 +3353,8 @@ void IOAccelPhxNativeClient::boRelease(Bo &b) {
 // (2026-10-20). in: [0] host VA [1] size (both page-aligned) [2] flags 0 [3] GPU VA 0; out: [0] handle [1] size
 // [2] GPU VA 0 [3] placement bits.
 IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
+    if (!owner->dmaSafe())
+        return kIOReturnNotReady;
     if (!shape(a, 4, 4, 0, 0))
         return kIOReturnBadArgument;
     const uint64_t va = a->scalarInput[0], size = a->scalarInput[1];
@@ -3286,9 +3446,12 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
     }
     for (int i = 0; i < kMaxMaps; i++) {
         if (maps[i].used && maps[i].handle == v->handle && maps[i].va == va && maps[i].size == v->map_size) {
+            if (vmid) {
+                const IOReturn r = owner->vmUnmap(vmid, va, v->map_size);
+                if (r != kIOReturnSuccess)
+                    return r;
+            }
             maps[i].used = false;
-            if (vmid)
-                owner->vmUnmap(vmid, va, v->map_size);
             return kIOReturnSuccess;
         }
     }
@@ -3340,6 +3503,8 @@ bool IOAccelPhxNativeClient::ibCovered(uint64_t vaCanon, uint64_t bytes) {
 }
 
 IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
+    if (!owner->dmaSafe())
+        return kIOReturnNotReady;
     if (a->scalarInputCount != 0 || a->scalarOutputCount != 1 || a->structureOutputSize != 0 ||
         a->structureInputDescriptor || a->structureInputSize < 64 ||
         a->structureInputSize > 32 + 32 * PHXN_MAX_IBS)
@@ -3707,11 +3872,15 @@ IOReturn IOAccelPhxNativeClient::doSurfGpuMark(IOExternalMethodArguments *a) {
 }
 
 IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
-    if (!hello)
+    if (!hello || !owner->dmaSafe())
         return kIOReturnNotReady;
     if (!shape(a, 3, 3, 0, 0))
         return kIOReturnBadArgument;
     IOLockLock(lock);
+    if (closing) {
+        IOLockUnlock(lock);
+        return kIOReturnNotReady;
+    }
     uint64_t target = a->scalarInput[0];
     const uint64_t em = emitted;
     IOLockUnlock(lock);
@@ -3725,7 +3894,7 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
         if (timeout > PHXN_WAIT_CAP_NS)
             timeout = PHXN_WAIT_CAP_NS;
         uint64_t retired = owner->gpuRetired();
-        for (uint64_t waited = 0; retired < target && waited < timeout; ) {
+        for (uint64_t waited = 0; retired < target && waited < timeout && owner->dmaSafe(); ) {
             if (waited < 1000000ull) {
                 // Short wait (< 1 ms): fast poll with 50 us delay for low latency
                 IODelay(50);
@@ -3737,10 +3906,16 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
             }
             retired = owner->gpuRetired();
         }
+        if (!owner->dmaSafe())
+            return kIOReturnNotReady;
         if (retired >= target) {
             // drop CPU cache lines so the CPU sees what the GPU wrote; under the lock, as another thread of the same
             // client (WindowServer) freed a BO mid-flush and the walk dereferenced its NULL descriptor (panic 2026-10-20)
             IOLockLock(lock);
+            if (closing) {
+                IOLockUnlock(lock);
+                return kIOReturnNotReady;
+            }
             flushBos();
             if (pendFenceSeq && pendFenceSeq <= retired) {
                 Bo *fb = findBo(pendFenceHandle);

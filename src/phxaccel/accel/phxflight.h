@@ -12,6 +12,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/OSAtomic.h>
 #include <kern/clock.h>
+#include "../../phxbringup/flight_safety.h"
 
 namespace phxflt {
 static constexpr uint64_t kOff = 0x0F000000ull, kSize = 0x100000ull;
@@ -26,6 +27,8 @@ struct Evt { uint64_t ns; uint16_t cpu, type; uint32_t a; uint64_t b, c; };
 struct HdrAccel { uint64_t hbNs, hbCount, evIdx; };
 
 extern volatile uint8_t *gBase;   // defined in phxfb.cpp; NULL until init()
+extern volatile unsigned gSlotLocks[kSlots], gEventLocks[kEvts];
+extern volatile SInt64 gSlotDrops, gEventDrops;
 
 static inline unsigned cpu() {
     uint32_t a = 1, b, c = 0, d;
@@ -36,10 +39,12 @@ static inline uint64_t ns() { uint64_t n; absolutetime_to_nanoseconds(mach_absol
 static inline unsigned begin(uint32_t what) {
     if (!gBase) return kSlots;
     const unsigned c = cpu();
+    if (!flight_safety::claim(&gSlotLocks[c])) { OSIncrementAtomic64(&gSlotDrops); return kSlots; }
     volatile Slot *s = reinterpret_cast<volatile Slot *>(gBase + kSlotBase) + c;
     s->what = what;
     s->startNs = ns();
     s->thread = reinterpret_cast<uint64_t>(current_thread());
+    flight_safety::barrier();
     s->state = 4;
     return c;
 }
@@ -48,16 +53,29 @@ static inline void end(unsigned c) {
     volatile Slot *s = reinterpret_cast<volatile Slot *>(gBase + kSlotBase) + c;
     s->state = 0;
     s->count = s->count + 1;
+    flight_safety::barrier();
+    flight_safety::release(&gSlotLocks[c]);
 }
 struct Scope {
     unsigned c;
     explicit Scope(uint32_t what) : c(begin(what)) {}
+    Scope(const Scope &) = delete;
+    Scope &operator=(const Scope &) = delete;
+    void phase(uint32_t what) {
+        if (c < kSlots && gBase) {
+            auto s = reinterpret_cast<volatile Slot *>(gBase + kSlotBase) + c;
+            s->what = what; flight_safety::barrier();
+        }
+    }
     ~Scope() { end(c); }
 };
 static inline void event(uint16_t type, uint32_t a, uint64_t b, uint64_t c) {
     if (!gBase) return;
     volatile HdrAccel *h = reinterpret_cast<volatile HdrAccel *>(gBase + kHdrAccel);
     const uint64_t i = static_cast<uint64_t>(OSIncrementAtomic64(reinterpret_cast<volatile SInt64 *>(&h->evIdx)));
+    if (!flight_safety::claim(&gEventLocks[i % kEvts])) { OSIncrementAtomic64(&gEventDrops); return; }
+    auto commit = reinterpret_cast<volatile unsigned long long *>(gBase + 0x80000) + (i % kEvts);
+    flight_safety::invalidate(commit);
     volatile Evt *e = reinterpret_cast<volatile Evt *>(gBase + kEvtBase) + (i % kEvts);
     e->ns = ns();
     e->cpu = static_cast<uint16_t>(cpu());
@@ -65,12 +83,16 @@ static inline void event(uint16_t type, uint32_t a, uint64_t b, uint64_t c) {
     e->a = a;
     e->b = b;
     e->c = c;
+    flight_safety::publish(commit, i);
+    flight_safety::release(&gEventLocks[i % kEvts]);
 }
 static inline void heartbeat() {
     if (!gBase) return;
     volatile HdrAccel *h = reinterpret_cast<volatile HdrAccel *>(gBase + kHdrAccel);
     h->hbNs = ns();
     h->hbCount = h->hbCount + 1;
+    auto meta = reinterpret_cast<volatile uint64_t *>(gBase + 0x80);
+    meta[4] = static_cast<uint64_t>(gSlotDrops); meta[5] = static_cast<uint64_t>(gEventDrops);
 }
 // map the record once the carve-out's physical address is known (PhxBringup's phx-fb-phys)
 void init(uint64_t carvePhys);
