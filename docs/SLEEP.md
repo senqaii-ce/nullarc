@@ -19,6 +19,9 @@ remain pending under B-40/B-41 in [BUGS.md](../BUGS.md). The installed wake help
 gates closed; its supervisor requests a normal restart after preparing startup OFF if the helper returns failure.
 That fallback is not successful GPU resume. A wake callback or zero GRBM_STATUS alone must not authorize releasing
 memory still potentially reachable by DMA. Validate b60 headlessly before testing RX16 sleep/wake.
+Canceled sleep also has an unresolved path (B-45): a still-powered GPU can make the helper report success
+while queues remain suspended, and the explicit sleep-cancellation notification does not invoke recovery.
+This is reproduced in isolated code tests; the corresponding RX16 hardware event sequence is unobserved.
 
 ## What each piece does
 

@@ -985,3 +985,51 @@ closes, hang kills, VM faults and kernel-text hits are zero. Headless=1, display
 the b59/b60-only recovery counters remain correctly null on b58. The previous raw flight record
 retains SHA256 `3aedad5c7157692b58ddbe69e6aab27d62afb5d429dcdd007b37b75b22db1d36`. No new
 Kernel/WindowServer diagnostic report appeared after this review began.
+
+## Claude's b60 addendum and canceled-sleep gap (B-45)
+
+The latest visible Claude reply at 11:09:13 UTC and the appended b60 section of
+`/Users/batuhankaraca/Documents/RX16-codex-devir/claude_b59_inceleme_2026-11-15.md`
+were reviewed. Claude independently reran the 16-scenario contention test and reported matching
+EFI binary UUID/hash, valid signatures/configuration, preserved backups and startup OFF. Its
+code review agrees with B-44's fix, the sleep-admission change and the decisions on the earlier
+four findings. These are review/test confirmations, not hardware validation of b59/b60; neither
+had been loaded on RX16 when this addendum was checked. Live build remained b58 in boot
+`D6CE4C8E-7457-479D-8C5B-0EE3E8CE37B5`.
+
+The new observation is valid as a **conditional state-machine gap**: if `setPowerState(0)` freezes
+ready queues but power loss/reset does not happen before a wake, `setPowerState(1)` clears
+`isSleeping` while preserving `suspended`. That preservation is intentional until adoption.
+However, the installed wake helper treats any nonzero GRBM_STATUS as success and does not check
+whether submissions are still held. No adoption occurs on that branch, and the daemon's B-43
+fallback only handles a failing helper. The gap can exist without a quarantined context, so it
+is tracked separately from B-41 as B-45.
+
+An additional inspection found that `kIOMessageSystemWillNotSleep` calls only
+`resumeClear("sleep called off")`; it never calls `runWake`. Merely changing the helper's early
+return would therefore leave the explicit cancellation callback uncovered. Whether this platform
+can deliver either sequence after the driver's queue-freeze callback remains a hardware question.
+
+Three isolated reproductions were run, with no GPU, NVRAM, installed-file, EFI, sleep or reboot
+actions:
+
+1. Extracted production `setPowerState` code, with fake powered queues and all work retired:
+   power state 0 then 1 without adoption leaves `suspended=1`, `isSleeping=0`, `ready=1`, with no
+   quarantine or DMA stop. The harness passed AddressSanitizer/UndefinedBehaviorSanitizer.
+2. The **installed** RX16 wake script, with isolated paths and mocked commands, returns 0 for
+   GRBM_STATUS `0x00000001` without calling bring-up or checking a queue/power-state counter.
+3. The actual compiled daemon callback, with external command execution intercepted and no
+   configured boot-menu routing, handles `kIOMessageSystemWillNotSleep` with zero wake-helper
+   and zero recovery-helper calls. Compilation passes `-Wall -Wextra -Werror`.
+
+Evidence and reproducible harnesses:
+`/Users/batuhankaraca/rx16-build/out/canceled-sleep-review-20261115-121411`.
+
+**Decision:** b60's startup-OFF headless baseline remains the next hardware gate. No production
+code or installed files were changed for this addendum. B-45 must be addressed before accepting
+S4: make cached driver queue/power state observable, handle both explicit cancellation and wake,
+and resume retained queues only under a verified hardware-retention contract. Unknown or unsafe
+state must be reported as failure to a bounded fallback, rather than accepted as success. Blindly
+clearing `suspended`, rerunning bring-up over an unverified live queue, or treating a nonzero
+GRBM_STATUS as proof would bypass the existing ownership protections. Actual canceled-sleep
+reproduction, retained-state recovery and the fallback's hardware behavior remain unvalidated.
