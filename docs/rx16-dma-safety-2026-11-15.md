@@ -1739,3 +1739,10 @@ B-53 on this boot: Safari was restored at login (15:28:18); the page's canvas la
 page rendered for about 7 s and then stopped, before the workload began. A window probe counted 60 callbacks/s from
 both `NSView.displayLink` and `CVDisplayLink` on the same accelerated desktop, and Safari's WebContent processes were
 not suspended, so neither the display link nor throttling explains it.
+
+After E14 the accelerated desktop stayed up idle until an orderly restart at 16:57 (shutdown-stall report, CF9).
+A Jetsam event at 16:12 listed 6.85 GiB wired, but a fresh non-accelerated boot already shows 5.79 GiB wired, so
+the accelerated session added about 1 GiB: no evidence of a wired-memory leak. E15 isolates the other half of E12's
+workload: app visits (Finder windows, System Settings panes, Calculator, Notes) every ~10 s and a `wintest` burst
+every 2 min, with E12's Safari page and settings, and no userdriver input
+(`~/rx16-build/out/e15-appstorm-25G342-20261121`).
