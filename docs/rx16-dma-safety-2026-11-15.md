@@ -1725,3 +1725,17 @@ passed, CG state 1). Workload 15:17:07 (video `DOMMediaSession, Playing`, copies
 **The periodic PM callback is excluded**: the heavy workload froze with it off, faster than with it on. Across E5,
 E9, E12 and E13 the last workload step was window management (Mission Control, Cmd-Tab, Control Center then
 scrolling). Next: a reproducer that loops only those steps, to bisect the remaining settings quickly.
+
+### E14: window-management storm, 31 min clean (Claude, 2026-11-21)
+
+Boot `6861B55E-2655-4911-9A2C-A090AD36219F`, candidate, E12's settings (PM=250, BAR, async=1, SSE=0, vsync=1, surface
+GPU=1, CG state 1). Workload 15:28:55–16:00:06: E12's Safari page in front and only `userdriver session 1860 0124 1`
+(Mission Control, Exposé, space switch, Cmd-Tab, one second apart): 109 rounds of each. Copies 45080, BO memory flat
+at ~0.27–0.28 GB, every safety counter zero, WindowServer PID 203 throughout, end check passed. Window management alone
+does not reproduce the freeze. What E12/E13 had in addition: app launches (Finder windows, System Settings,
+Calculator, Notes), `wintest` window bursts, scrolling, Notification/Control Center, and BO memory of 0.8–1.3 GB.
+
+B-53 on this boot: Safari was restored at login (15:28:18); the page's canvas label read `57 fps · 3:28:25 PM`, so the
+page rendered for about 7 s and then stopped, before the workload began. A window probe counted 60 callbacks/s from
+both `NSView.displayLink` and `CVDisplayLink` on the same accelerated desktop, and Safari's WebContent processes were
+not suspended, so neither the display link nor throttling explains it.
