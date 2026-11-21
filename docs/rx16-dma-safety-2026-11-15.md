@@ -1865,3 +1865,17 @@ repeated app cycles after warm-up, frames advance, the run completes clean; stop
 `/Users/Shared/gpu/backup/NVMTLDriver.20261121-220536`; `codesign --verify --strict` OK; the installed, signed binary
 passes keepprobe too; md5 `b7ef9312…` checked by E19's check.sh). Conf unchanged (`NVMTL_WS_WAIT_INTERNAL=1`,
 `NVMTL_NO_SURFACE_HOST=1`), experiment keys as E18.
+
+### E19: the app storm with the B-55 fix ran 31 min clean (Claude, orchestrator Codex, 2026-11-21)
+
+Boot `4DD70408-5F9F-4014-A8B5-3FE90641541B` (phxboot "armed and released at 22:06:50"), the B-55 fix build installed,
+conf and experiment keys as E18. `pre.sh` passed 22:07:34 (WindowServer loaded the fix: its first `surface keep:` summary
+at 22:07:03). Load 22:07:49 → **completed 22:39:15**, runner exit 0, end check OK; no VM fault, hang kill, DMA stop or
+WindowServer report: **the first app storm on the accelerated desktop that did not freeze** (E15–E17 froze, E18 was
+stopped). BO memory stayed at 0.31–0.36 GB (brief spikes to 1.3–1.5 GB during app launches), against E18's 3.9 / 6.1 /
+6.4 GB at 5 / 10 / 13 min; swap 0 throughout; wired 7.2–7.5 GB, flat. WindowServer's keep held 99–153 entries on 88–126
+surfaces (11–27 under several keys) and pruned 45 276 surfaces (827 under several keys) in 29 min. The kernel IOSurface
+count still crept, 385 → 433 from minute 5 to 31 (E18: 505 → 810 in 13 min), not explained yet. One jetsam event killed
+only ReportCrash (per-process limit) with 2.1 GB free. Afterwards, on the same boot, the B-53 probe (`b53.html`: the
+page plus a timer clock and a 1 s beacon) ran 4 min in a freshly opened tab: visible and focused throughout, rAF 59.6/s
+with no stalled second, so B-53 did not reproduce there. Evidence: `~/rx16-build/out/e19-appstorm-keepfix-25G342-20261121/`.
