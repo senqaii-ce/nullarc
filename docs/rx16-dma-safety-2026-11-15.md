@@ -1927,3 +1927,13 @@ allowed). **E22** = E21 + `nvaccel_iop_sse=1` only (SSE4.1 streaming loads in th
 plain 8-byte loads), with `pipe.log` every 5 s (copy_us, max, average over the interval, gap1–4 deltas, copies/s); pass
 = 55–60 copies/s with gap1 dominant during motion and a clean run. The phxboot default stays until a second boot
 repeats it; alias only if BAR+SSE falls short.
+
+### E22: SSE frame copy lifts the panel from ~30 to ~50–60 updates a second, 31 min clean (Claude, orchestrator Codex, 2026-11-22)
+
+Boot `9C4403C6-8E13-4733-92A1-6848AD74806E`, E21 configuration plus `nvaccel_iop_sse=1` (phxboot: "experiment:
+debug.nvaccel_iop_sse=1"). E12 mixed load 00:20:09 → **completed 00:53:19**, runner exit 0, no fault, hang kill, DMA
+stop or diagnostic report. `pipe.log` (385 intervals of 5 s): copied frames per second median 49.8 (p10 42.2, p90 60.2;
+58.6–61.0 in the first motion intervals), against ~30 in E21; average copy time per frame 14.1 ms (E21: 24.4 ms);
+gap1 92 363, gap2 4 608, gap3 143 → 95 % of frames one refresh after the previous one (E21: ~1 %). BO median 288 MB;
+IOSurface count 427 → 434 from minute 5 to 31. The read side is solved (SSE streaming loads from write-combined
+surfaces); the remaining ~14 ms is mostly the 9.2 MB BAR write, so about 5 % of frames still slip one refresh.
