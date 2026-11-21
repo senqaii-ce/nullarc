@@ -172,9 +172,14 @@ int main(int argc, char **argv) {
             printf("cleanup: %u test tabs, %u Finder windows closed\n", closedTabs, closedWindows);
             return 0;
         }
-        if (argc != 3 || strcmp(argv[1], "session")) return 64;
+        // session SECONDS [STEPS [PAUSE]]: STEPS lists the step numbers to run (e.g. "0124": Mission Control, Expose,
+        // space switch, Cmd-Tab), default all nine; PAUSE is the rest between steps in seconds, default 4.
+        if ((argc < 3 || argc > 5) || strcmp(argv[1], "session")) return 64;
         if (!AXIsProcessTrusted()) { fprintf(stderr, "not trusted\n"); return 1; }
         const double seconds = atof(argv[2]);
+        const char *only = argc >= 4 ? argv[3] : "012345678";
+        const double pause = argc >= 5 ? atof(argv[4]) : 4.0;
+        if (!*only || strspn(only, "012345678") != strlen(only) || pause < 0.5 || pause > 60) return 64;
         const CGRect s = CGDisplayBounds(CGMainDisplayID());   // points, origin top-left
         const CGPoint mid = CGPointMake(s.origin.x + s.size.width / 2, s.origin.y + s.size.height * 0.7);
         const CGPoint clock = CGPointMake(s.origin.x + s.size.width - 40, s.origin.y + 10);
@@ -184,9 +189,10 @@ int main(int argc, char **argv) {
         NSRunningApplication *home = nil;
         for (NSRunningApplication *r in NSWorkspace.sharedWorkspace.runningApplications)
             if ([r.bundleIdentifier isEqualToString:@"com.apple.Safari"]) home = r;
+        const size_t nOnly = strlen(only);
         for (unsigned step = 0; [NSDate timeIntervalSinceReferenceDate] - start < seconds; step++) {
             if (home) { [home activateWithOptions:0]; usleep(400000); }
-            switch (step % 9) {
+            switch (only[step % nOnly] - '0') {
             case 0: say("mission control (ctrl-up)"); key(kUp, kCGEventFlagMaskControl); sleep(3); key(kEsc, 0); break;
             case 1: say("app windows (ctrl-down)"); key(kDown, kCGEventFlagMaskControl); sleep(3); key(kEsc, 0); break;
             case 2: say("space right then left (ctrl-right/left)"); key(kRight, kCGEventFlagMaskControl); sleep(2);
@@ -198,7 +204,7 @@ int main(int argc, char **argv) {
             case 7: say("control center (menu bar)"); click(control); sleep(3); key(kEsc, 0); break;
             case 8: say("scroll fast down/up"); scroll(mid, -30, 120); scroll(mid, 30, 120); break;
             }
-            sleep(4);
+            usleep((useconds_t)(pause * 1e6));
         }
         say("session done");
         return 0;
