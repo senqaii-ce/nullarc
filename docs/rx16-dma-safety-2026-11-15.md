@@ -1768,3 +1768,19 @@ The fault-walk build (00cc3cc, UUID `6C550A97-6A1B-3052-891C-D74371141BDF`, buil
 OCT-SLEEP at 17:14 with the package in `~/rx16-build/out/claude-b63walk-20261121-171324` (adapted from Codex's
 installer; six installer/rollback tests pass). The reviewed candidate `352B12AD-…` is kept as `PB63CAND`; stock b63
 remains `PB63BASE`. E16 repeats E15 on it to capture the faulting VA's table entries.
+
+### E16 and the no-GPU control C1 (Claude, 2026-11-21)
+
+**E16** (E15 on the fault-walk build `6C550A97-…`, boot `D3B99E46-D136-45A9-BADD-43FCD1B3A489`): workload 17:16:33, last
+sample 17:17:18 (45 s; copies 1656, BO 0.80 GB, counters zero), last step Finder windows. Next boot: `watchdog`, no
+panic report. Flight record (SHA-256 `4e7daf52…`): no VM fault, no walk event, no open slot, GPU caught up (last submit
+10787 saw 10785), last tick 122.75 s, last submit 123.11 s. A silent stop without any recorded GPU fault.
+
+**C1** (control): the same app storm on the firmware framebuffer, PhxAMDFB not armed, no GPU in use, 17:22:25–17:37:37:
+19 System Settings visits, 5 window bursts, no freeze, wired memory flat. The freeze needs the accelerated desktop.
+
+The E15 panic hit the first byte of a hot function (`IOFramebuffer::handleVBL+0`); the November 13 panics were at
+`thread_run_queue_remove+0x1`. Random DMA writes would rarely land exactly there; corrupted instruction fetches
+(power or fabric instability) would. E15's fault sample showed GFXCLK 2600 MHz (other samples 800), and on
+2026-11-12 a forced 2600 MHz floor under GPU load made the EC cut power. E17 tests that: the app storm with the GFX
+clock capped (`phx_pm_mode=1`, `phx_pm_gfx_max=1200`), applied by phxboot (c6752ad).
