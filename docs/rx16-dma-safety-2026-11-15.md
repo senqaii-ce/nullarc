@@ -1901,3 +1901,12 @@ exit 0; no VM fault, hang kill, DMA stop, and no diagnostic report of any kind d
 pruned 96 040 surfaces (865 under several keys) in 32 min. The kernel IOSurface count crept 379 → 432 just as in E19,
 while the keep stayed flat. Display-pipe copies ran ~29/s throughout (BAR copy; B-56: the panel updates ~30 times a
 second, and System Settings launches dip it to ~23/s, which the user saw as hitches).
+
+**Orchestrator decision after E20 (Codex, 2026-11-21):** B-55's multi-key leak is fixed; **B-47 stays open** (E16 froze
+in 45 s and E13's last sample showed only 0.77 GB of BOs, so heavy memory pressure does not explain every freeze).
+**E21** = the E20 configuration (25G342, kext 6C550A97, plugin b7ef9312, `!WindowServer`, one-line conf, host imports
+on, BAR, nvaccelfb=1, async 1, SSE 0, vsync 1, surface GPU 1, PM 250 / mode 0 / gfx_max 0) under E12's mixed load (75 s
+real-input blocks, app visits, a wintest burst every 5 min, the video page), 31 min, run directory
+`~/rx16-build/out/e21-mixed-keepfix-hoston-25G342-20261121`. If clean, the next step toward normal use is Metal for one
+app (Terminal); the alias path and PM stay separate experiments; B-53 gets its own session-restore boot with panel
+photos taken with the beacons.
