@@ -1673,3 +1673,24 @@ workload the last retained submission was 335465 and the live observer had seen 
 At the next submission the graphics fence also read 335465. After the post-workload interval the
 final flight progress recorded 338539 emitted and 338539 complete. There were zero retained fault
 or kill events and zero active slots. The raw and decoded flight record are archived in the PM=250 directory.
+
+### PM=0 run stopped by hand; E12 replays E10's workload (Claude, 2026-11-21)
+
+Codex reached its usage limit during the PM=0 run; the user then closed it. Boot
+`8A3F6DF5-EFEC-4A0E-AC0F-F2373931EE5D` (14:20:50 CET), same candidate, fixture and settings as the PM=250
+reference except `phx_pm_ms=0`. Load verified from 14:23:06; stopped at 14:49:11 after 1590 s, so the
+runner refused to call it complete (< 1800 s). Up to the last sample (14:49:10) WindowServer stayed PID 203,
+the panel copy counter reached 48445, retirement 315361, and every safety counter (VM faults, kills, DMA
+stop, TLB timeouts, text hits, quarantine, MAP refusals) stayed zero. Clean for 26.5 min, not a full run.
+
+Claude reviewed Codex's uncommitted candidate (lock order of the now-locked `gpuReady`/`gpuRetired`: none of
+the 26 call sites holds `gpuLock`; `GfxGuard` only counts), re-ran all 15 test files and rebuilt the tree to
+the installed UUID `352B12AD-…`, then committed it (639cd5f).
+
+Both 25G342 runs used Codex's calm fixture (a native window with a local movie). E9 and E10 failed at about
+8 min 44 s under the heavier E10 workload (Safari with YouTube and a scrolling news page, `userdriver` real
+input with Mission Control, Exposé, space switches and Cmd-Tab, app launches, window bursts; BO memory up to
+2.5 GiB). E12 replays exactly that workload on the candidate with E10's settings (PM=250, BAR from the first
+scan-out, async=1, SSE=0, vsync=1, surface GPU=1), in `~/rx16-build/out/e12-e10replay-25G342-20261121`.
+Its preflight checks the OS build, the loaded candidate UUID, every setting, CG state 1, the text guard and
+zero safety counters before any load starts.
