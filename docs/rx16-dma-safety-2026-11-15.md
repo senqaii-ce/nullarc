@@ -1746,3 +1746,20 @@ the accelerated session added about 1 GiB: no evidence of a wired-memory leak. E
 workload: app visits (Finder windows, System Settings panes, Calculator, Notes) every ~10 s and a `wintest` burst
 every 2 min, with E12's Safari page and settings, and no userdriver input
 (`~/rx16-build/out/e15-appstorm-25G342-20261121`).
+
+### E15: the app storm reproduces in 3.5 min, with a GPU permission fault and a kernel-code panic (Claude, 2026-11-21)
+
+Boot `634A06A2-A672-4809-B3B9-CEA14D57EF48`, candidate, E12 settings. Workload 17:01:56. BO memory rose from 0.29 GB to
+1.45 GB the first time System Settings opened and reached 1.94 GB by 17:05:25, 3.15 GB at 17:05:33. Flight record
+(boot-relative): 282.357 s GPUVM fault `0x00801021` (VMID 8, client 8 TCP, read, PERMISSION_FAULTS 0x2, no mapping
+error, MORE_FAULTS), va `0x8001102d2000`, owner WindowServer PID 203 with its client lock held ("mappings busy"), its
+last submit 37401, retired 37398; 285.365 s hang at 37399, waves of VMID 8 killed, the ring then progressed (final
+progress 40559 = 40559) and the desktop ran on; 305.276 s panic on CPU 12: `Kernel trap ... type = 6=invalid opcode`
+with RIP = RAX = `IOFramebuffer::handleVBL` + 0 (IOGraphicsFamily), called from a delayed thread call. The next boot
+read `watchdog` in FCH S5 (the panic's restart). The panic report is copied into the E15 directory.
+
+This is the first stack-level evidence since November 13 and it matches those panics: code bytes that changed in
+memory. The CPU cannot write kext text through its mappings; DMA can. The driver writes PTEs with READ set (0x77) and
+PDEs as `child|7` (no READ), so a valid entry without READ is either a PDE taken as a PTE or a corrupted entry. If such an
+entry is writable, GPU writes reach arbitrary physical memory. E15 is a 3.5-minute reproducer; the next build records
+the faulting VA's four table entries at fault time.
