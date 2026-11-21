@@ -1763,3 +1763,8 @@ memory. The CPU cannot write kext text through its mappings; DMA can. The driver
 PDEs as `child|7` (no READ), so a valid entry without READ is either a PDE taken as a PTE or a corrupted entry. If such an
 entry is writable, GPU writes reach arbitrary physical memory. E15 is a 3.5-minute reproducer; the next build records
 the faulting VA's four table entries at fault time.
+
+The fault-walk build (00cc3cc, UUID `6C550A97-6A1B-3052-891C-D74371141BDF`, build number 63) was installed on
+OCT-SLEEP at 17:14 with the package in `~/rx16-build/out/claude-b63walk-20261121-171324` (adapted from Codex's
+installer; six installer/rollback tests pass). The reviewed candidate `352B12AD-…` is kept as `PB63CAND`; stock b63
+remains `PB63BASE`. E16 repeats E15 on it to capture the faulting VA's table entries.
