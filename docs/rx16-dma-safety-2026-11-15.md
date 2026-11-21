@@ -1712,3 +1712,16 @@ agent is not instrumented.
 
 So the candidate survives the calm fixture (31 min PM=250, 26.5 min PM=0) but not E10's workload. During E12 the user
 also saw Safari's page content freeze while the video played (B-53). Next: E13 = E12 with only `phx_pm_ms=0`.
+
+### E13: E12 with `phx_pm_ms=0` froze after ~7 min (Claude, 2026-11-21)
+
+Boot `F9B0508B-9C78-4FB2-B762-760C1736DAAD`, same candidate, workload and settings as E12 except PM=0 (preflight
+passed, CG state 1). Workload 15:17:07 (video `DOMMediaSession, Playing`, copies ~30/s). Last workload step 15:23:50
+(Mission Control), last sample 15:23:56 (copies 13592, BO memory 0.77 GB, safety counters zero). Next boot:
+`fch_s5=0x00080800 cf9=6`, no panic report, no machine-check bank. Flight record (SHA-256 `db374d03…`): GPU caught up
+(last submit 69181 saw 69180), no fault/kill event, tick heartbeat 509.937 s; one accel slot open on CPU 8 in
+`kIopCopy|4` (copying pixels through the BAR), entered 510.010 s.
+
+**The periodic PM callback is excluded**: the heavy workload froze with it off, faster than with it on. Across E5,
+E9, E12 and E13 the last workload step was window management (Mission Control, Cmd-Tab, Control Center then
+scrolling). Next: a reproducer that loops only those steps, to bisect the remaining settings quickly.
