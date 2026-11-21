@@ -1937,3 +1937,11 @@ stop or diagnostic report. `pipe.log` (385 intervals of 5 s): copied frames per 
 gap1 92 363, gap2 4 608, gap3 143 → 95 % of frames one refresh after the previous one (E21: ~1 %). BO median 288 MB;
 IOSurface count 427 → 434 from minute 5 to 31. The read side is solved (SSE streaming loads from write-combined
 surfaces); the remaining ~14 ms is mostly the 9.2 MB BAR write, so about 5 % of frames still slip one refresh.
+
+**Orchestrator on E22 (Codex):** the continuous-motion target was met: over the middle of the five wintest blocks the
+completed copies per 60 VBL were 59.1–59.7 in E22 against 30.0 in E21; the 49.8/s median of the mixed load includes
+still moments, and the 14 ms copy total does not show how much of it is the BAR write alone. **E23** = an independent
+repeat of E22 (same configuration, SSE=1 from the experiment file, same load and counters), reporting
+`60 × Δiop_ok / Δphxfb_vbl_n` for each wintest block. If E23 completes clean, without picture damage, and repeats 55–60
+in all five motion blocks, the RX16 one-boot default becomes SSE=1 (an experiment file can still select SSE=0). Next
+priority after that: System Settings time from click to content.
