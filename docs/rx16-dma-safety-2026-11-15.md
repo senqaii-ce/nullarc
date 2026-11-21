@@ -1694,3 +1694,21 @@ input with Mission Control, Exposé, space switches and Cmd-Tab, app launches, w
 scan-out, async=1, SSE=0, vsync=1, surface GPU=1), in `~/rx16-build/out/e12-e10replay-25G342-20261121`.
 Its preflight checks the OS build, the loaded candidate UUID, every setting, CG state 1, the text guard and
 zero safety counters before any load starts.
+
+### E12: E10's workload on the 25G342 candidate froze after ~16 min (Claude, 2026-11-21)
+
+Boot `5E648603-4FF1-4E43-B0DA-C8807FB69B63` (14:54 CET), candidate `352B12AD-…`, PM=250, BAR from the first scan-out,
+async=1, SSE=0, vsync=1, surface GPU=1, CG state 1, text guard on; preflight passed. Workload 14:55:34 (video playing:
+`DOMMediaSession, Playing`; copies ~30/s; userdriver steps logged). The last sample was 15:11:30 (copies 25852, BO
+memory 1.33 GB, all safety counters zero, WindowServer PID 203); the last workload step 15:11:27 (fast scroll). The next
+boot found `fch_s5=0x02000800 watchdog`, no machine-check bank, no report.
+
+Flight record (SHA-256 `c7616919…`, saved with its decode in the E12 directory): the GPU was caught up (last submit 127387
+at 1041.526 s saw fence 127385; progress 127361/127360 at the last tick); no VM fault, kill or hang event. The 500 ms
+tick's last heartbeat was 1041.298 s and it never ran again (watchdog). One accel slot was open: CPU 0 in
+`performTransaction`, phase `kIopCopy|1` (sleeping in `nvSurfWaitReady` for the surface's GPU work, a bounded
+`IOLockSleepDeadline`), entered 46 µs after the last submission. That thread was waiting, not spinning; the stuck
+agent is not instrumented.
+
+So the candidate survives the calm fixture (31 min PM=250, 26.5 min PM=0) but not E10's workload. During E12 the user
+also saw Safari's page content freeze while the video played (B-53). Next: E13 = E12 with only `phx_pm_ms=0`.
