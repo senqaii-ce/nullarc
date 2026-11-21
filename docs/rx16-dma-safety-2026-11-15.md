@@ -1890,3 +1890,14 @@ advancing display-pipe copies; `watch.sh` adds a minute line (keep summary, wire
 pressure return. Note on the user's report of a sluggish desktop after E19: in these one-boot runs only WindowServer has
 a Metal device, so apps render with CoreAnimation's software renderer (Terminal at 173 % CPU in `CA::OGL::SW` while the
 GPU sat idle, 54 % memory free, no swap).
+
+### E20: the app storm with the B-55 fix and host imports on ran 31 min clean (Claude, orchestrator Codex, 2026-11-21)
+
+Boot `C7F9DE8F-A38E-423D-9149-D98E243E7DAB` ("armed and released at 23:07:28"), conf back to one line, WindowServer
+importing surface pages again (`its own pages (host import, no copies)`). Load 23:08:20 → **completed 23:40:23**, runner
+exit 0; no VM fault, hang kill, DMA stop, and no diagnostic report of any kind during the run. 5-min BO medians
+248–266 MB (E19 with host imports off: 329–344 MB); app launches spike to 1.2–1.5 GB and fall back within one or two
+5 s samples. Swap 0; wired ~7.1 GB with one transient 8.1 GB reading. WindowServer's keep held 72–156 entries and
+pruned 96 040 surfaces (865 under several keys) in 32 min. The kernel IOSurface count crept 379 → 432 just as in E19,
+while the keep stayed flat. Display-pipe copies ran ~29/s throughout (BAR copy; B-56: the panel updates ~30 times a
+second, and System Settings launches dip it to ~23/s, which the user saw as hitches).
