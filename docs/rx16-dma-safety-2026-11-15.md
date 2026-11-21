@@ -1879,3 +1879,14 @@ count still crept, 385 → 433 from minute 5 to 31 (E18: 505 → 810 in 13 min),
 only ReportCrash (per-process limit) with 2.1 GB free. Afterwards, on the same boot, the B-53 probe (`b53.html`: the
 page plus a timer clock and a 1 s beacon) ran 4 min in a freshly opened tab: visible and focused throughout, rAF 59.6/s
 with no stalled second, so B-53 did not reproduce there. Evidence: `~/rx16-build/out/e19-appstorm-keepfix-25G342-20261121/`.
+
+**E20 armed (2026-11-21 23:07), orchestrator decision after E19:** the same 31-min app storm with the B-55 fix and
+IOSurface host imports back **on** (the target configuration). The conf was restored from
+`~/rx16-build/out/nvrm610.conf.before-e18` (`cmp` identical: `NVMTL_WS_WAIT_INTERNAL=1` only). Run directory
+`~/rx16-build/out/e20-appstorm-keepfix-hoston-25G342-20261121`: `pre.sh` needs `conf: 1 knob(s) read`, a `surface keep:`
+summary and `its own pages (host import, no copies)` from this boot's WindowServer, the allow list, the plugin hash and
+advancing display-pipe copies; `watch.sh` adds a minute line (keep summary, wired, swap) to `minute.log`. Compare the
+5-min BO medians with E19 (329–344 MB) and whether memory falls back after app launches; stop early if E18's growth and
+pressure return. Note on the user's report of a sluggish desktop after E19: in these one-boot runs only WindowServer has
+a Metal device, so apps render with CoreAnimation's software renderer (Terminal at 173 % CPU in `CA::OGL::SW` while the
+GPU sat idle, 54 % memory free, no swap).
