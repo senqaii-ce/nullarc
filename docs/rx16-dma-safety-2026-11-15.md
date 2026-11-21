@@ -1784,3 +1784,9 @@ The E15 panic hit the first byte of a hot function (`IOFramebuffer::handleVBL+0`
 (power or fabric instability) would. E15's fault sample showed GFXCLK 2600 MHz (other samples 800), and on
 2026-11-12 a forced 2600 MHz floor under GPU load made the EC cut power. E17 tests that: the app storm with the GFX
 clock capped (`phx_pm_mode=1`, `phx_pm_gfx_max=1200`), applied by phxboot (c6752ad).
+
+**E17 armed** (19:20): phxboot.sh with the PM allow list installed in `/Users/Shared/gpu` (previous copy saved as
+`~/rx16-build/out/phxboot.sh.before-c6752ad`); `phxboot-experiment` = `phx_pm_ms=250 phx_pm_mode=1
+phx_pm_gfx_max=1200 nvaccel_iop_async=1 nvaccel_iop_sse=0 nvaccel_iop_vsync=1 nvaccel_surface_gpu_on=1`, BAR copy
+(`phxfb-alias-off`), walk build `6C550A97-…`. Runner `~/rx16-build/out/e17-appstorm-gfx1200-25G342-20261121`
+(check.sh must pass, then run.sh after unlock; watch.sh samples `phx_pm_gfxclk`, which must stay <= 1200).
