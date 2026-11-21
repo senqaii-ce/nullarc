@@ -141,7 +141,8 @@ if [ $M2 = 1 ]; then
         while IFS='=' read -r name value || [ -n "$name" ]; do
             case "$name" in ''|'#'*) continue ;; esac
             case "$name" in
-                nvaccel_iop_async|nvaccel_surface_gpu_on|nvaccel_iop_vsync|nvaccel_iop_sse|phxagdc|phxfb_alias|phx_pm_ms) ;;
+                nvaccel_iop_async|nvaccel_surface_gpu_on|nvaccel_iop_vsync|nvaccel_iop_sse|phxagdc|phxfb_alias|phx_pm_ms|\
+                phx_pm_mode|phx_pm_gfx_max) ;;
                 *) m2_fail "experiment setting $name is not allowed" ;;
             esac
             [[ "$value" =~ ^[0-9]+$ ]] || m2_fail "experiment value for $name is not a number"

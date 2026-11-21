@@ -93,6 +93,11 @@ class DesktopOnceTests(unittest.TestCase):
   self.assertLess(c.index('debug.nvaccel_iop_async=0'),c.index('debug.phxagdc=0'))
   self.assertLess(c.index('debug.phxagdc=1'),c.index('debug.phxagdc=0'))   # the experiment overrides the default
   self.assertIn('experiment: debug.nvaccel_iop_async=0',(self.r/'phxboot.log').read_text())
+ def test_gfx_clock_ceiling_experiment_is_applied(self):
+  (self.g/'phxboot-experiment').write_text('phx_pm_mode=1\nphx_pm_gfx_max=1200\n')
+  self.assertEqual(self.run_script().returncode,0)
+  c=self.calls()
+  self.assertIn('debug.phx_pm_mode=1',c);self.assertIn('debug.phx_pm_gfx_max=1200',c)
  def test_last_experiment_line_without_newline_is_applied(self):
   (self.g/'phxboot-experiment').write_text('nvaccel_iop_async=0')
   self.assertEqual(self.run_script().returncode,0)
