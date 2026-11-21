@@ -1910,3 +1910,20 @@ real-input blocks, app visits, a wintest burst every 5 min, the video page), 31 
 `~/rx16-build/out/e21-mixed-keepfix-hoston-25G342-20261121`. If clean, the next step toward normal use is Metal for one
 app (Terminal); the alias path and PM stay separate experiments; B-53 gets its own session-restore boot with panel
 photos taken with the beacons.
+
+### E21: the E20 configuration under E12's mixed load ran 33 min clean (Claude, orchestrator Codex, 2026-11-21/22)
+
+Boot `B1D29738-F926-4234-8D19-675DD2E117A4` ("armed and released at 23:43:27"), E20 configuration. E12's mixed load
+(20 real-input blocks of 75 s: Mission Control, Exposé, space switches, Cmd-Tab, scrolling, Notification/Control
+Center; app visits; a wintest burst every 5 min; the video page) 23:44:18 → **completed 00:17:25**, runner exit 0; no
+VM fault, hang kill, DMA stop or diagnostic report (the only new reports are the shutdown-stall notes our own
+`shutdown -r now` reboots leave). 5-min BO medians 243–275 MB, launch spikes to 1.2–1.4 GB fall back; swap 0. The
+kernel IOSurface count crept 426 → 506 over 28 min (~2.9/min, faster than E19/E20's ~1.8/min). Display-pipe copies
+~30/s (BAR, `nvaccel_iop_sse=0`): measured 24.4 ms average per copied frame (`copy_us_sum/src_surf`), `gap2` 2142
+against `gap1` 22, i.e. every frame waits two refreshes. **Orchestrator priorities after the user's request
+(2026-11-22):** 60 Hz first, then app/page latency (System Settings pane switches, Safari new tab: time to content
+and a CPU sample, then Metal for the drawing app only), then Geekbench Metal (B-29, its own run with only the benchmark
+allowed). **E22** = E21 + `nvaccel_iop_sse=1` only (SSE4.1 streaming loads in the copy; one-boot tests had forced the
+plain 8-byte loads), with `pipe.log` every 5 s (copy_us, max, average over the interval, gap1–4 deltas, copies/s); pass
+= 55–60 copies/s with gap1 dominant during motion and a clean run. The phxboot default stays until a second boot
+repeats it; alias only if BAR+SSE falls short.
