@@ -1820,3 +1820,14 @@ AGDC panel aborted before). Agreed next step: **E18** = the app storm with `NVMT
 (IOSurfaces copied instead of their pages being imported and mapped on the GPU), PM as E16, run directory
 `~/rx16-build/out/e18-appstorm-nohost-25G342-20261121`. A freeze means the IOSurface host-import path is not needed for
 the symptom; a clean 31 min implicates it (with the caveat that copy timing and memory use change too).
+
+**E18 armed (2026-11-21 21:3x).** From now on Codex (gpt-6.2-astra, xhigh, orchestrator session
+`01a1ffcd-7972-7f60-b2c6-41bb6bf0f7c1`) decides and reviews; Claude executes. The plugin conf is process-global (no
+per-process scoping in `nvmtl_conf_knobs`), but phxboot's one-boot allow list admits only WindowServer (`!WindowServer`),
+so the storm apps get no NVMTL device and the knob acts in WindowServer only. Codex's decision: option A, the conf as is
+(`NVMTL_WS_WAIT_INTERNAL=1` + `NVMTL_NO_SURFACE_HOST=1`, backup `~/rx16-build/out/nvrm610.conf.before-e18`), PM as E16
+(`phx_pm_ms=250`, PMFW clocks), so the only change from E16 is the knob. Before the load, `pre.sh` in the run directory
+must pass: check.sh, the allow list's only active line `!WindowServer`, this boot's WindowServer logging `conf: 2 knob(s)
+read` and `copied in and out through the CPU` and never `its own pages (host import` or `by the GPU over the surface's
+imported pages`, and `debug.nvaccel_iop_ok` advancing. Report includes the `phx_mem_bytes` trend; the conf is restored
+from the backup (checked with `cmp`) whatever the outcome.
