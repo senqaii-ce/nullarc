@@ -1790,3 +1790,24 @@ clock capped (`phx_pm_mode=1`, `phx_pm_gfx_max=1200`), applied by phxboot (c6752
 phx_pm_gfx_max=1200 nvaccel_iop_async=1 nvaccel_iop_sse=0 nvaccel_iop_vsync=1 nvaccel_surface_gpu_on=1`, BAR copy
 (`phxfb-alias-off`), walk build `6C550A97-…`. Runner `~/rx16-build/out/e17-appstorm-gfx1200-25G342-20261121`
 (check.sh must pass, then run.sh after unlock; watch.sh samples `phx_pm_gfxclk`, which must stay <= 1200).
+
+### E17: app storm with the GFX clock capped at 1200 MHz froze after ~6.5 min (Claude, 2026-11-21)
+
+Boot `18EFE76F-48CD-4AC1-B2EA-CB48B8C177A6`, walk build `6C550A97-…`, phxboot applied `phx_pm_mode=1
+phx_pm_gfx_max=1200` (SMU messages in the record: HardMin 800, SoftMax 1200), preflight passed. Workload 19:21:56; last
+saved sample 19:28:26 (the last ~20 s of the log were not flushed), last record event 19:28:46.9. All 78 samples read
+GFXCLK 800 MHz; no VM fault, hang kill, DMA stop, TLB timeout or text hit. Next boot: `fch_s5=0x00080800 cf9=6`, no
+machine-check bank, no panic report. Flight record (SHA-256 `1481222a…`, raw and decoded in the E17 `postboot/`
+directory): GPU caught up (progress 65731/65731; the last submit 65763 saw 65762), user space alive 0.33 s before the
+last event, one accel slot open on CPU 0 in `kIopCopy|4` (BAR copy, 17–29 ms a frame, so a likely place to be).
+
+**The GPU clock is excluded** as the trigger (E15's 2600 MHz sample was incidental). Freeze signatures so far vary
+(cf9=6 ×3, FCH watchdog ×2, cpu-shutdown ×2, a #UD panic in kernel text), which still points at memory corruption.
+
+The app storm differs from the clean window-management storm (E14) in surface and buffer churn: E14 held 250–280 MB of
+BO memory for 31 min; the app storm climbs to GBs within minutes (E16 1.45 GB in 45 s, E17 4.4 GB in 6.5 min, with
+10.9 GiB wired, 14 MB free and 6.6 GB in the compressor at 19:28). Ruled out on reading: PhxAccel's "VRAM" (system RAM
+from PhxFB's pool) never enters a GPU page table (surface share and CE page-off are not implemented by PhxFB, so both
+fail closed), the resource aperture is closed (`nvaccelfb=3`), the display-pipe source mapping is retained and
+prepared, and the scan-out copy is bounded by the scan-out's size. The GPU VM's page-table pages are wired, kept for
+the context's life, and allocation failures leave no half-made directory entries.
