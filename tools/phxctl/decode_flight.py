@@ -9,7 +9,7 @@ MAGIC = 0x31544c4636315852
 PROGRESS_MAGIC = 0x474f525036325850   # meta[6] from b62: progress block and submit fences
 BRINGUP_EVENTS = ['?', 'open', 'close', 'submit', 'kill', 'vmfault', 'power', 'adopt',
                   'smu', 'bind', 'hang', 'wdt', 'cc6', 'KTEXT', 'DMA_STOP', 'CTX_HOLD', 'CTX_RECLAIM',
-                  'vmfault_owner']
+                  'vmfault_owner', 'vmfault_walk_a', 'vmfault_walk_b']
 FAULT_STATES = {0: 'no client', 1: 'live mapping', 2: 'dropped mapping (held)', 3: 'mapping of a freed BO',
                 4: 'unmapped', 5: 'mappings busy'}
 
@@ -62,6 +62,10 @@ def decode(data):
                      'ns': ns, 'estimated_epoch_us': epoch_us, 'cpu': cpu, 'type': kind, 'a': a, 'b': b, 'c': c}
             if progress and name == 'bringup' and kind == 3:   # submit: c = queue's completed fence << 1 | gfx
                 event['fence_done'], event['gfx'] = c >> 1, c & 1
+            if name == 'bringup' and kind in (18, 19):   # B-54: table entries for the faulting VA
+                base = 0 if kind == 18 else 2
+                event.update(levels=a & 0xff, into_page_tables=bool(a & 0x100),
+                             **{f'entry{base}': hex(b), f'entry{base + 1}': hex(c)})
             if name == 'bringup' and kind == 17:   # b63: the owner of the vmfault just before it
                 event.update(pid=a, last_submit=b & 0xffffffff, retired=b >> 32,
                              state=FAULT_STATES.get(c & 0xff, 'unknown'), bo=(c >> 8) & 0xffff, held_to=c >> 24)

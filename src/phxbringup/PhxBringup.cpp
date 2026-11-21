@@ -563,6 +563,9 @@ private:
     bool reapQuarantined(bool preparingSleep = false);
     uint64_t *ptTable(const VmCtx &c, uint64_t phys) const;
     uint64_t ptTablePhys(VmCtx &c, uint32_t i);
+    // B-54: the entries the walker reads for va in context `handle` (PDB2, PDB1, PDB0, PTE); returns how many were
+    // read, | 0x100 when the last entry is valid and points into page-table memory. Takes gpuLock; read-only.
+    uint32_t vmWalk(uint32_t handle, uint64_t va, uint64_t out[4]);
     uint64_t *vmPte(VmCtx &c, uint64_t va, bool alloc);
     bool vmFlushTlb(uint32_t vmid);
     void ringPut(GpuQueue &q, uint32_t idx, uint32_t value);
@@ -1295,7 +1298,7 @@ static void wdtTick() {
 static constexpr uint32_t kRegFaultCntl = 0x2824, kRegFaultStatus = 0x2828, kRegFaultAddrLo = 0x2829,
                           kRegFaultAddrHi = 0x282a, kRegFaultDefLo = 0x282b, kRegFaultDefHi = 0x282c;
 static int gVmFaultRedirect = 1, gVmFaults = 0;
-static char gVmLastFault[384];
+static char gVmLastFault[512];
 SYSCTL_INT(_debug, OID_AUTO, phx_vm_fault_redirect, CTLFLAG_RW | CTLFLAG_LOCKED, &gVmFaultRedirect, 0,
            "1: GPUVM faults go to a dummy page and the GPU goes on (Linux); 0: the GPU stops on a fault (applied at bring-up)");
 SYSCTL_INT(_debug, OID_AUTO, phx_vm_faults, CTLFLAG_RD | CTLFLAG_LOCKED, &gVmFaults, 0, "GPUVM faults seen");
@@ -1422,6 +1425,19 @@ void PhxBringup::vmFaultCheck() {
     // The owner survives a reset only in the flight record (E9 lost it: IOLog does not reach the unified log here):
     // pid, the client's last submission with the retired sequence above it, and the mapping state.
     fltEvent(kFltEvHang + 7, static_cast<uint32_t>(rec[0]), (gpuRetired() << 32) | (rec[1] & 0xffffffffull), rec[2]);
+    // B-54: what the walker found for this VA (read up to one 500 ms tick after the fault): a permission fault on an
+    // entry the driver never writes without READ means a PDE read as a PTE, or a corrupted entry.
+    uint64_t walk[4] = {0, 0, 0, 0};
+    const uint32_t levels = ctx ? vmWalk(ctx, va, walk) : 0u;
+    fltEvent(kFltEvHang + 8, levels, walk[0], walk[1]);
+    fltEvent(kFltEvHang + 9, levels, walk[2], walk[3]);
+    {
+        const size_t used = strlen(gVmLastFault);   // snprintf above always terminates it
+        snprintf(gVmLastFault + used, sizeof(gVmLastFault) - used, " | walk %u%s: %llx %llx %llx %llx", levels & 0xff,
+                 (levels & 0x100) ? " INTO-PAGE-TABLES" : "", static_cast<unsigned long long>(walk[0]),
+                 static_cast<unsigned long long>(walk[1]), static_cast<unsigned long long>(walk[2]),
+                 static_cast<unsigned long long>(walk[3]));
+    }
     const int k = OSIncrementAtomic(&gVmFaults) + 1;
     if (k <= 20 || k % 100 == 0)
         IOLog("PhxBringup: GPUVM fault #%d: %s\n", k, gVmLastFault);
@@ -1977,6 +1993,36 @@ uint64_t PhxBringup::ptTablePhys(VmCtx &c, uint32_t i) {
         c.chunkPhys[k] = b->getPhysicalAddress();
     }
     return c.chunkPhys[k] + static_cast<uint64_t>(i % kPtChunkPages) * 4096;
+}
+
+uint32_t PhxBringup::vmWalk(uint32_t handle, uint64_t va, uint64_t out[4]) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    if (!gpuLock || !handle || handle > kMaxCtx)
+        return 0;
+    IOLockLock(gpuLock);
+    uint32_t n = 0;
+    const VmCtx &c = vm[handle - 1];
+    if (c.chunk[0]) {
+        uint64_t tbl = c.phys;
+        for (int shift = 39; shift >= 12 && n < 4; shift -= 9) {
+            const uint64_t *t = ptTable(c, tbl);
+            if (!t)
+                break;
+            const uint64_t e = t[(va >> shift) & 511];
+            out[n++] = e;
+            if (!(e & 1))
+                break;
+            tbl = e & kPtAddrMask;
+        }
+        if (n && (out[n - 1] & 1)) {
+            const uint64_t target = out[n - 1] & kPtAddrMask;
+            for (uint32_t h = 0; h < kMaxCtx; h++)
+                if (ptTable(vm[h], target))
+                    n |= 0x100;
+        }
+    }
+    IOLockUnlock(gpuLock);
+    return n;
 }
 
 uint64_t *PhxBringup::vmPte(VmCtx &c, uint64_t va, bool alloc) {
