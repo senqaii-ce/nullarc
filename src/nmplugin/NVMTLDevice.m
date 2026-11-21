@@ -110,6 +110,16 @@ void nvlog(const char *fmt, ...) {
     FILE *f = fopen(nvmtl_log_path(), "a"); if (f) { fprintf(f, "pid %d NVMTL: %s\n", getpid(), t); fclose(f); }
 #endif
 }
+// nvlog without the per-site repeat filter, for a periodic summary that must keep appearing (the surface keep stats).
+static void nvlog_always(const char *fmt, ...) {
+    char b[512]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
+#if NVMTL_RELEASE
+    if (nvmtl_log_failure(b)) syslog(LOG_ERR, "NullMoth: %s", b);
+#else
+    syslog(LOG_NOTICE, "NVMTL: %s", b);
+    FILE *f = fopen(nvmtl_log_path(), "a"); if (f) { fprintf(f, "pid %d NVMTL: %s\n", getpid(), b); fclose(f); }
+#endif
+}
 
 #define NVMTL_OOM_STREAK      32
 #define NVMTL_OOM_COOLDOWN_NS (250ull * 1000ull * 1000ull)
@@ -980,16 +990,55 @@ static char nvmtl_surface_cache_key, nvmtl_surface_keep_key;
 // image uploaded from the surface's memory rather than the image the previous pass wrote. CoreAnimation's flatten cache
 // does the same every frame, and each new wrapper imported 0.5-4 MB again (wired, GPU-mapped, unmapped, freed: ~2.5 per
 // frame, a sixth of WindowServer's frame time, 2026-10-21). The backing holds the surface, so its ID cannot be reused
-// while the entry stands; entries whose surface only the backing still holds are dropped at the next insert.
-// Called under @synchronized(device).
+// while the entry stands; entries whose surface only the backings still hold are dropped at the next insert.
+// One surface can stand under several keys (a video frame's two planes, other formats or sizes), each with its own
+// backing and each backing holding the surface once, so "only the backings hold it" means a retain count equal to the
+// number of distinct owning backings, not 1: with the old "<= 1" test such surfaces, and their private images, were kept
+// for ever (B-55; a likely part of the 6.4 GB of BOs in 15 min of the E18 app storm, not yet shown to be all of it).
+// Entries are grouped by the exact IOSurfaceRef (the same ID can come with another client object) under a key that does
+// not retain it, and a surface's entries all go in one decision. The counters live per device; the 30 s summary counts
+// entries, surfaces and multi-key surfaces together, before this insert's pruning. Called under @synchronized(device).
+typedef struct { unsigned long long prunedSurfs, prunedMulti, prunedEntries; uint64_t lastLogNs; } nvmtl_keep_stats;
+static char nvmtl_surface_keep_stats_key;
 static void nvmtl_surface_keep(id dev, NSArray *key, NVMTLTexture *t) {
     NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
     if (!keep) { keep = [NSMutableDictionary new]; objc_setAssociatedObject(dev, &nvmtl_surface_keep_key, keep, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    NSMutableData *sd = objc_getAssociatedObject(dev, &nvmtl_surface_keep_stats_key);
+    if (!sd) { sd = [NSMutableData dataWithLength:sizeof(nvmtl_keep_stats)];
+               objc_setAssociatedObject(dev, &nvmtl_surface_keep_stats_key, sd, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    nvmtl_keep_stats *st = (nvmtl_keep_stats *)sd.mutableBytes;
+    const NSUInteger entries = keep.count;
+    NSMutableDictionary<NSNumber *, NSMutableArray *> *keysOf = [NSMutableDictionary new];
+    NSMutableDictionary<NSNumber *, NSMutableSet *> *ownersOf = [NSMutableDictionary new];
+    NSMutableArray *noSurf = [NSMutableArray new];
     for (NSArray *k in keep.allKeys) {
         NVMTLTexture *b = keep[k];
-        if (!b->_surf || CFGetRetainCount(b->_surf) <= 1) [keep removeObjectForKey:k];
+        if (!b->_surf) { [noSurf addObject:k]; continue; }
+        NSNumber *p = @((uintptr_t)b->_surf);
+        NSMutableArray *ks = keysOf[p]; if (!ks) keysOf[p] = ks = [NSMutableArray new];
+        [ks addObject:k];
+        if (b->_surfOwned) { NSMutableSet *o = ownersOf[p]; if (!o) ownersOf[p] = o = [NSMutableSet new];
+                             [o addObject:@((uintptr_t)(__bridge void *)b)]; }
+    }
+    unsigned long multi = 0;
+    for (NSNumber *p in keysOf) if (keysOf[p].count > 1) multi++;
+    const unsigned long surfaces = (unsigned long)keysOf.count;
+    if (noSurf.count) { [keep removeObjectsForKeys:noSurf]; st->prunedEntries += noSurf.count; }
+    for (NSNumber *p in keysOf) {
+        NSArray *ks = keysOf[p];
+        const NSUInteger owners = ownersOf[p].count;
+        if (owners && (NSUInteger)CFGetRetainCount((IOSurfaceRef)(uintptr_t)p.unsignedLongLongValue) == owners) {
+            [keep removeObjectsForKeys:ks];
+            st->prunedSurfs++; st->prunedEntries += ks.count; if (ks.count > 1) st->prunedMulti++;
+        }
     }
     keep[key] = t;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now - st->lastLogNs >= 30000000000ull) {
+        st->lastLogNs = now;
+        nvlog_always("surface keep: device %p before this insert %lu entries on %lu surfaces, %lu under several keys; pruned so far %llu surfaces (%llu under several keys), %llu entries",
+                     (__bridge void *)dev, (unsigned long)entries, surfaces, multi, st->prunedSurfs, st->prunedMulti, st->prunedEntries);
+    }
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
     @synchronized(self) {

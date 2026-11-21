@@ -1831,3 +1831,32 @@ must pass: check.sh, the allow list's only active line `!WindowServer`, this boo
 read` and `copied in and out through the CPU` and never `its own pages (host import` or `by the GPU over the surface's
 imported pages`, and `debug.nvaccel_iop_ok` advancing. Report includes the `phx_mem_bytes` trend; the conf is restored
 from the backup (checked with `cmp`) whatever the outcome.
+
+### E18: host imports off in WindowServer; stopped by hand at 16 min for memory pressure (Claude, orchestrator Codex, 2026-11-21)
+
+Boot `CA7F0DD7-293F-40BC-A1E5-6170DD8973C3`, phxboot "armed and released at 21:33:19; agdc 1", experiment keys applied,
+BAR copy. `pre.sh` passed 21:34:13 (allow list `!WindowServer`; WindowServer 203: `conf: 2 knob(s) read`, surfaces
+copied in and out through the CPU, no host import; display-pipe copies advancing). Load 21:34:19–21:50:28: no VM fault,
+hang kill, DMA stop or WindowServer report; GFXCLK 800 throughout. **BO memory climbed just as in E16/E17 without host
+imports**: 0.34 GB → 1.94 GB (1 min) → 3.43 GB (4.5 min) → 4.90 GB (7 min) → 6.40 GB (13 min), never coming down;
+kernel IOSurface objects 505 (21:37) → 791 (21:50) → 810 at the stop. At 21:44: 12.8 GB wired, 0.17 GB free, swap
+2.5 of 3.1 GB; at 21:49:11 a JetsamEvent (only ReportCrash killed) whose largest process was a VTDecoderXPCService at
+6452 MiB, in coalition 580 with WallpaperAgent and WallpaperAerialsExtension (Safari and WebKit are coalition 462): the
+aerial wallpaper's video decoder, so the first candidate for the retained frames is the wallpaper video path, not the
+page's YouTube video (Codex's correction). The orchestrator stopped the run (the growth question was answered and a freeze
+from there would be confounded by the memory pressure). The freeze question stays open. The Safari page froze again
+(B-53, separate symptom). Evidence: `~/rx16-build/out/e18-appstorm-nohost-25G342-20261121/` (samples, session,
+stop-state, the jetsam report, `b53/`).
+
+**B-55 fix (Codex's design, written by Claude):** `nvmtl_surface_keep` kept an entry until `CFGetRetainCount(surf) <= 1`,
+but a surface wrapped under several keys (planes, formats, sizes) is retained once by each backing, so it never got
+there. Entries are now grouped by the exact IOSurfaceRef (not retaining it), and a surface's entries all go when its
+retain count equals the number of distinct owning backings. Per-device counters and an unfiltered 30 s summary
+(`surface keep: … under several keys …`) in WindowServer's log. `tools/iosurf/keepprobe.m` (built as `nvmtltest`, loads a
+given plugin build in-process on NMXAccel): the HEAD build fails "both backings freed at the next insert" (both stay
+alive), the patched build passes all steps (kept while held, reused as a view, both freed once released, a live view
+still reads its surface, the summary is logged). The installed plugin is the HEAD build (same __TEXT and __DATA).
+**E19** = E18 with the fixed plugin (conf unchanged, host imports off), run directory
+`~/rx16-build/out/e19-appstorm-keepfix-25G342-20261121` (samples also log the IOSurface count; `pre.sh` needs the keep
+summary line, log search limited to this boot and WindowServer's PID). Pass: BO bytes and IOSurface count level off over
+repeated app cycles after warm-up, frames advance, the run completes clean; stop early at E18-level memory pressure.
