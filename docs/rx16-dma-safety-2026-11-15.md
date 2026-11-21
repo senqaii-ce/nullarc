@@ -1811,3 +1811,12 @@ from PhxFB's pool) never enters a GPU page table (surface share and CE page-off 
 fail closed), the resource aperture is closed (`nvaccelfb=3`), the display-pipe source mapping is retained and
 prepared, and the scan-out copy is bounded by the scan-out's size. The GPU VM's page-table pages are wired, kept for
 the context's life, and allocation failures leave no half-made directory entries.
+
+**Codex review of E17 (read-only, 2026-11-21):** the b63 order for host imports holds (last GPU work retired → PTEs
+cleared → TLB acknowledged for the bound VMID → `complete()`); XNU refuses an `InOut` prepare on a read-only mapping, so
+no copy-on-write divergence. The likeliest cause of the BO growth is the plugin's surface keep cache (B-55). Removing
+`!WindowServer` from the allow list is no control (`*` still admits it, and a WindowServer without Metal on the
+AGDC panel aborted before). Agreed next step: **E18** = the app storm with `NVMTL_NO_SURFACE_HOST=1` for WindowServer
+(IOSurfaces copied instead of their pages being imported and mapped on the GPU), PM as E16, run directory
+`~/rx16-build/out/e18-appstorm-nohost-25G342-20261121`. A freeze means the IOSurface host-import path is not needed for
+the symptom; a clean 31 min implicates it (with the caveat that copy timing and memory use change too).
