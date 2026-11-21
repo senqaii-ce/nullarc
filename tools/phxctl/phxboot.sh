@@ -81,6 +81,12 @@ sync
 apps_only || bringup_fail "cannot restrict Metal allow list"
 if [ "$DESKTOP_ONCE" = 1 ]; then
     ioreg -l | grep -Eq '"phx-build" = 63$' || bringup_fail "one-boot test requires b63"
+    # A macOS update can remove the targets of the two GPUBundles links.
+    for file in NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver nvmtl/libvulkan.dylib \
+                nvmtl/libvulkan_radeon.dylib nvmtl/radeon_icd.json; do
+        path="${ALLOW%/*}/$file"
+        [ -f "$path" ] && [ -r "$path" ] && [ -s "$path" ] || bringup_fail "missing display runtime: $file"
+    done
     # Opens a read-only user client so the lazy safety counters exist. No GPU initialization.
     "$G/phxctl/mesboot" layout || bringup_fail "layout/counter registration"
     # The recorder establishes the existing C6/watchdog policy independently at boot.

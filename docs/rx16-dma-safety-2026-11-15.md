@@ -1422,3 +1422,254 @@ Candidate root cause: `doBoFree` keeps a BO's pages until the GPU retires the cl
 `boUnmapAll` clears its page table entries and flushes the TLB at once; `doGemVa` UNMAP does the same. amdgpu orders
 the PTE clear after the BO's fences, and RADV relies on that. A buffer released while the GPU still draws to it gives
 exactly this mapping-error write, and soft recovery (SQ_CMD wave kill) cannot restart the ring after it.
+
+## E10 handover: interrupted b63 BAR run (Codex, 2026-11-16)
+
+Claude's session ended at its usage limit before it reviewed B-50 or completed the E10 analysis. The earlier
+"running until 00:21" status is stale: E10 started **2026-11-15 23:50:02 CET** and the last durable one-second
+telemetry/heartbeat records are **23:58:44.392 / 23:58:44.391**, about **8 min 42 s** later. The session log's last
+action is Cmd-Tab at 23:58:42. A new boot was recorded at 23:59. The user did not witness whether the restart was
+automatic or manual; neither its cause nor a causal link to Cmd-Tab is established. This is not a passed 30-minute
+run. The installed driver was b63 (`9ce4a4e`); the subsequent B-50 working-tree fix was not installed.
+
+Evidence read without changing the experiment or installed system:
+
+- `~/rx16-build/out/e10-b63-bar-20261115/{start.txt,session.log,samples.log,faults.log}`: BAR from the start,
+  async enabled; the five-second sampler ends at 23:58:39. Dead mappings currently held = 0, cumulative dead
+  mappings = 2735, MAP waits = 74, MAP refusals = 0 in that final sample. These totals show the deferred paths
+  were exercised, not that every lifetime was correct. `phx_mem_deferred` is also cumulative, not held memory.
+- `/var/log/rx16_telemetry.jsonl`: 505 samples from the workload's boot
+  `7C2A4A8F-EF13-40A0-A6EB-3E2A09A43B2C` between start and the last sample. VM faults, hang kills, DMA unsafe,
+  TLB timeouts, kernel-text hits, GPU freezes and resumes remain zero. TLB ACK maximum reaches 19 us. Copied
+  frames increase from 1776 to 17330 (15554 during the observed workload). There is an unobserved final interval
+  after the last sample; these counters cannot exclude a fault during it.
+- Accounted GPU BO memory starts at 1332.93 MiB, peaks at 2533.60 MiB and ends at 2126.86 MiB. The System Settings
+  visit at 23:52:56 coincides with a rise from 1424.41 MiB to 2475.46 MiB at 23:53:05, followed by a fall to
+  2005.50 MiB at 23:53:25. Retained memory growth remains worth isolating; this alone does not prove a leak.
+- `/var/log/phxboot.log` and `/var/log/rx16_postboot.json`: new boot
+  `FC7429AA-AD6A-4B57-BB3F-3AB4E12EB129`, startup disabled, no GPU initialization. No Kernel/WindowServer report
+  for the E10 ending was found in `/Library/Logs/DiagnosticReports`; the newest listed report predates E10.
+
+The recorder preserved 1 MiB of previous flight data under
+`/var/db/rx16-evidence/FC7429AA-AD6A-4B57-BB3F-3AB4E12EB129/`, with postboot SHA-256
+`1b5224a3bf2d02ad12aba1cff1f8638ebac695f76f418c29dc2825aba4fc074a`.
+After the user enabled full access, `previous.json`, the 1 MiB raw record and its SHA-256 file were copied to
+`~/rx16-build/out/codex-e10-analysis-20261116/`; the hash matches both the archive and the postboot report.
+`decoded-flight.jsonl` there contains 4103 decoded records. The originals and E10's output directory were not changed.
+
+**Decoded ending:**
+
+- Reset flags: `fch_s5=0x00800800 cpu-shutdown`; `mcg_status=0`, no valid machine-check bank. This is the same
+  reset flag seen in E5/E8. It is not proof of a triple fault or a specific memory-corruption mechanism.
+- Last GPU progress at estimated 23:58:44.918604: emitted = GFX completed = **92342**. The last submit at
+  23:58:45.009275 is **92357**, seeing **92356** completed. Across the retained 3993 submits, the gap is 1–3.
+  The GPU was progressing through the recorded ending; completion of the final submission is unknown.
+- The final VBL heartbeat is 23:58:45.021120, approximately **8 min 43 s** after workload start. New boot time
+  is 23:59:06 CET (`kern.boottime`). Watchdog state remains 1 (armed/fed), with user-space alive recorded less than
+  one second before the final VBL; the reset flags do not identify a watchdog timeout.
+- All 4096 retained bring-up events are committed: 3993 submits and 103 SMU events spanning 23:58:19.205–23:58:45.009.
+  No VM fault, fault-owner event 17, wave kill, DMA stop or kernel-text event is present in that retained window.
+  Neither writer has an active CPU slot. However, skipped nested scopes total 26794 for bring-up and 754 for the
+  accelerator; an empty active-slot set does not exclude an unrecorded access.
+
+This ending does not show E9's fault/stalled-ring/WindowServer chain. B-49's deferred paths were exercised, but b63
+with BAR from the beginning still did not finish the desktop workload. The silent reset remains unresolved. B-50
+addresses a separate power-transition hazard; the workload telemetry records no GPU freeze/resume, and its uninstalled
+fix must not be described as a demonstrated remedy for E10.
+
+Next experiment candidate: retain the installed E10 b63 binary, BAR, async=1, SSE=0, vsync=1 and the same real-input
+workload, changing only `phx_pm_ms` to 0. Call this **PM-loop-off**, not metrics-only: `pmTick` then skips `pmStep`,
+which includes the frequency policy and GFXOFF/clock-gating maintenance as well as SMU table transfers. Check that
+clock-gating state matches E10 (1) before accepting the comparison; PM frequency/temperature/power values become
+stale when sampling stops and cannot be reported as live measurements. Continue recording independent heartbeat,
+GPU progress, fault/retention counters and memory. No new experiment, installation or reboot has been started.
+
+
+## E11 prepared and armed (Codex, 2026-11-16)
+
+Following the user's instruction to continue, prepared
+`~/rx16-build/out/e11-b63-pm-off-20261116/` and armed one accelerated boot with the installed b63.
+`phxboot-experiment` contains only `phx_pm_ms=0`. `phxboot-off` and `phxfb-alias-off` remain present;
+`phxboot-desktop-once` is armed and NVRAM `phxfb-boot=1` was read back after force sync.
+The installed boot script matches the repository. No kext/EFI installation, commit or reboot was performed.
+
+No workload is registered at login. After the restart, Codex inspects the boot before starting `run.sh`.
+Its `check.sh` requires accelerated BAR, async=1, SSE=0, vsync=1, surface GPU=1, PM interval=0,
+CG state=1, GFXOFF=0, automatic PM mode and clean fault/safety counters. A failed check prevents the workload.
+Current unaccelerated boot correctly fails that check. All four shell scripts pass `bash -n`.
+The session script, video/news page and input/window binaries match E10 byte for byte (manifest in the directory).
+The new harness uses named sampler fields, omits stale PM readings, refuses to overwrite a prior run and stops
+only its own server/sampler/caffeinate processes. Video playback and actual input must be verified after launch.
+The original E10 session deadline is retained, approximately 30–31 minutes plus its last iteration.
+
+Status: **armed, not started**. Next boot must be validated before workload launch; no result yet.
+
+
+## Codex owns execution as well as code (2026-11-16)
+
+The user explicitly delegated reboots, postboot resumption, test execution and reporting to Codex, matching
+Claude's earlier workflow; do not ask the user to reopen Terminal or send an "opened" message.
+Read Claude's original session and its fresh-boot/one-experiment-at-a-time restrictions before making this change.
+
+Backed up `~/rx16-build/out/resume-agent/` scripts and the login plist under
+`before-codex-takeover-20261116-004010/`. The existing `com.rx16.resume` LaunchAgent now calls `resume.sh`,
+which starts `resume_codex.py` without opening Terminal or Claude. The supervisor resumes the SAME session
+`01a1dc99-98dd-7243-a1a7-04a90ef9e1e0` using `codex exec resume`, full access / never approvals.
+A seeded boot UUID prevents an immediate launch on installation; an advisory lock prevents concurrent instances.
+Each new boot gets at most one agent turn (bounded retries only for active-writer contention). There is no GPU
+workload command, automatic experiment chain or shutdown in the login supervisor. The resumed agent reads
+`postboot-task.md`, validates the state and decides when to start the workload.
+
+Seven supervisor safety scenarios pass: same-boot no-op, one launch per boot, concurrent instance rejection,
+no retry of arbitrary partial failures, bounded busy-writer retries, contention recovery and corrupt-state rejection.
+Re-registering the real LaunchAgent on the current boot printed `same_boot_skipped` and started no second agent.
+CLI authentication is present. Existing NOPASSWD rules cover the exact reboot/NVRAM/one-boot commands;
+previous flight data is also readable without sudo using `sysctl -b debug.phx_flight_prev_raw` (1 MiB, verified
+against the E10 hash). Logs are user-readable, so routine postboot investigation need not depend on a sudo cache.
+
+Remaining prerequisite found before reboot: a zero-second `userdriver session 0` performs no input and returns
+`not trusted` in the Codex execution context. Read-only TCC inspection confirms Accessibility was granted to
+Terminal, whereas the E11 userdriver path has auth_value=0. Full shell/sudo access does not provide that GUI
+permission. Requested the user enable this exact test tool in System Settings; did not modify the TCC database.
+The E11 runner now checks this before opening Safari or launching samplers. Reboot/test execution is owned by
+Codex once the OS prerequisite is met. E11 remains armed but unstarted; no reboot yet.
+
+
+## E11 postboot preflight (Codex, 2026-11-20)
+
+The background resume path worked: this SAME Codex session resumed without a Terminal launch.
+Current boot `E0893653-6BC7-4DC8-AA3C-89B1E90D9FF6` began at **10:56:34 CET**. The one-boot
+PhxAMDFB/accelerator bring-up succeeded, BAR was selected before scan-out, `phx_pm_ms=0` was applied,
+and the panel was released at 10:56:51. `rx16_postboot.json` reports build 63 and passed boot guards;
+startup remains disabled for subsequent boots. No kext/EFI changes or additional reboot were performed.
+
+`check.sh` passes: GPU state 67, BAR, async=1, SSE=0, vsync=1, surface GPU=1, PM interval 0,
+CG state 1, CG policy enabled, GFXOFF disabled and automatic PM mode. VM faults, hang kills,
+DMA unsafe, TLB timeouts, kernel-text hits and quarantined BOs are all zero. PM metrics are stale.
+The current console belongs to user 501; this check alone does not establish an unlocked screen.
+
+**Workload NOT started.** No E11 start_epoch/completed.txt exists. A zero-second input preflight
+still returns `not trusted`; requesting the standard native Accessibility prompt also reports
+permission missing. Existing Terminal authorization does not authorize this background userdriver.
+The OS prerequisite identified on November 16 remains unresolved. Do not call this a passed run or
+attribute the four-day date gap to an E11 crash. Saved named preflight counters, check output and
+input-denial evidence beside the E11 scripts; state.json is `blocked_accessibility_not_started`.
+Enable the exact E11 userdriver in System Settings > Privacy & Security > Accessibility, then
+recheck settings, screen lock and input permission before the agent starts the original workload.
+
+## RX16 update and retirement fix, 2026-11-21
+
+Software Update logged the installation of 25G342 and requested a reboot at 11:14:31 CET on November 20.
+The E11 directory contains neither a start marker nor completion evidence. Telemetry showed 1,024 samples
+with PM off, CG state 1 and the queues adopted between 10:56:52 and 11:14:31. No workload or crash can
+be attributed to E11. On November 21 the zero-second Accessibility probe passed in the interactive
+Codex context. The stock b63 boot on 25G342 had GPU state 64, PM interval 250, CG state 0 and kernel
+text monitoring off. The firmware framebuffer was active.
+
+The November 13 panic predates b38 in Claude's installation history. The local original baseline is
+`origin/main` at `8aba872`. Seven commits through b37 include the SMU/clock policy and MES configuration.
+The original baseline already enabled the scan-out alias and immediately released BOs on FREE.
+There is no matched original-baseline desktop run to quantify a change in failure rate.
+
+The six code commits between the original and b37 were `b0931d0` (SMU metrics and clock policy),
+`61a2226` (MES oversubscription timer), `ed747f7` (MES queue/VMID masks), `ae5a464` (MEC doorbell
+range and CP configuration), `0d676f1` (GFX minimum clock limit) and `43d59d1` (opt-in GFXOFF).
+The seventh commit updated BUGS.md. B38's buffer budgets, b40's clock gating and the later flight
+recorder all postdate the documented panic. That ordering narrows the history of the first observed
+panic; it cannot identify which change, if any, increased the frequency of the later desktop resets.
+On the current driver PM=0 skips the whole pmStep callback, including its policy checks, while the
+off timer still wakes once per second to recheck the setting. Holding CG state at 1 keeps the initial
+clock-gating state comparable. A PM comparison tests the periodic callback as a whole.
+
+**B-51.** A submission assigns its sequence before it publishes the queue entry that retirement scans.
+A concurrent observer in the host test returned 1 with fence 0. Access to both queues and their readiness
+now uses the submission lock, including the suspended snapshot. Already locked callers use the locked
+helper, and polling sleeps remain outside the lock. This test exercises a global observation by another
+client. E10's captured submissions do not prove that this race caused its reset.
+
+**B-52.** The text monitor now selects the verified x86 kernel layout by UUID and checks both byte
+signatures before copying. The running UUID, standalone Mach-O and BootKC kernel text bounds and
+signatures agree on 25G342. A host test covers both supported images, an unknown UUID, mismatched signatures,
+allocation failure and a change in the last partial page. The stock b63 source fails both this test
+and the retirement test. All 15 phxbringup test files passed, the submission suite also passed with
+ThreadSanitizer, and the kext built with the existing seven warnings.
+
+On user approval the tested candidate (build number 63, UUID `352B12AD-3727-36A1-B80B-E38A965ACE62`)
+was installed on the verified internal OCT-SLEEP entry. Stock b63 (UUID `B9A0A387-CEEE-3E68-AD0C-1F7932BBD1B4`)
+is preserved alongside it as `PB63BASE`. The one-boot helper now refuses missing runtime files.
+Both GPUBundles links were dangling. The restored NVMTLDriver and RADV match the E9 WindowServer report
+by executable UUID. All 15 runtime files were read back against the manifest and signatures verified.
+The install package, six passing installer/rollback tests, before-images and source snapshot are in
+`~/rx16-build/out/rx16-25G342-20261121/`. The ESP was unmounted after signature and hash verification.
+
+Hardware acceptance is pending. First verify the loaded candidate UUID and kernel text monitor; next run
+headless compute and render with output checks. A desktop baseline on 25G342 must use a new run directory.
+Recheck actual input and video before counting elapsed workload time. E10 and E11 keep their original
+identities. No change has been committed.
+
+### November 21 hardware validation on 25G342
+
+The candidate UUID loaded on boots `BDEA820A-91C8-43B8-9731-D203678CF37A` (11:48:49 CET)
+and `33788AB7-3D53-4DD4-90F7-28047249ACA6` (13:25:09 CET). Both had the firmware framebuffer,
+startup disabled and the kernel text monitor active. On the first boot both queues passed their
+scratch and buffer checks. Headless publication completed at 11:50:49. Between publication and
+11:53:39 all 164 telemetry samples showed GPU state 67 and zero faults, kills, DMA safety stops,
+TLB timeouts, text changes and quarantines. At 11:53:30 loginwindow received a shutdown-dialog
+request. At 11:53:31 it recorded confirmation, then reached LogoutComplete. The shutdown interrupted
+the outstanding user-mode measurements. The next boot's 1 MiB previous-flight snapshot matches its
+archived SHA-256 but has an invalid magic; it provides no decoded events.
+
+On the second boot, the one-time headless setup for the remaining Metal measurements completed.
+Normal-user `mtlprobe` selected the AMD Radeon 780M (RADV PHOENIX, NVMTLDevice, native ABI 1.12,
+build 63). Compute returned 4096/4096 correct. Render returned 32640 red and 32896 blue pixels,
+with zero other pixels. Both command buffers reported status 4 and no error. An independent native
+QUERYINFO client sampled the global retired sequence at 0 before the probes, 0 after enumeration,
+2 after compute and 4 after render. WindowServer PID 203 and the boot UUID were stable throughout
+these probes. The next boot preserved the four submissions and the final flight progress (emitted 4, graphics fence 4). Accounted BO memory returned to zero, with no VM fault, hang kill, DMA safety stop,
+TLB timeout, kernel text change, quarantine or MAP refusal. See `postboot-132509/summary.json` and
+`metal-132509/verified.json` inside the 25G342 evidence package.
+
+The new desktop reference uses a moving native window with a local AVFoundation movie and the
+historical Accessibility-authorized userdriver. It counts decoded buffers with advancing presentation
+times and scroll events received by the window with the driver's source PID. The 36-second fixture
+check on the firmware framebuffer received 292 scroll events and sampled 356 distinct decoded frames.
+It does not count toward accelerated desktop testing. E10 used Safari/YouTube and other apps; a
+comparison of PM settings on this OS must use the same new fixture on both boots.
+
+A check of the active display path explains a limitation of the earlier async toggle. In
+`nvAccelIopFlip` the native flip path requires an `NVRMNVDAFramebuffer`. This panel uses
+`PhxAMDFB`. During the PM=250 run the IOSurface copy counter advanced while the asynchronous
+flip counter stayed at zero. E8 changed the setting; its result alone does not isolate actual
+asynchronous flips. The surface-ready wait is a separate path used during the CPU copy.
+
+In the retained November 15 telemetry, the lifetime maximum surface wait stayed at 31,079 µs
+through the sampled E4 and E5-video intervals, 44,760 µs in E8, and 79,772 µs in E10. In E9
+it went from 50,897 to 100,553 µs in the 20:36:22.923 sample, which also contained the first
+VM fault. The panel copy count then remained at 15,986 as the fault/kill counts rose. This
+distinguishes E9's recorded stall from the last observed E10 samples. Sample timing cannot
+establish the ordering of the fault and the 100 ms wait inside that second. The retained
+telemetry rotation starts after E3. See `historical-display-counters.json` in the package.
+
+### PM=250 desktop reference on 25G342
+
+Boot `DB8A9A5A-0D1C-48FA-8C33-3F0DC3EC2732`, 13:45:27 CET. PhxAMDFB selected BAR before scan-out, with async=1, SSE=0,
+vsync=1, surface GPU=1, PM=250 and CG state=1. Between 13:47:34 and 14:19:10 the test verified
+1868.72 seconds of concurrent video and input. It sampled 15157 decoded buffers,
+received 6646 scroll events from the authorized sender, and moved the test window
+9424 times. The panel copy counter increased from 353 to 55339;
+the global retired sequence advanced from 1592 to 335465. WindowServer PID 203 and the boot
+identity remained stable. All safety counters stayed zero; no new WindowServer or kernel report appeared.
+
+Accounted BO memory was 354.2 MiB at entry, peaked at 651.2 MiB and was 651.2 MiB at the end.
+After the workload exited it was 634.2 MiB at 60 seconds. Dead mappings peaked at 2
+simultaneously held and ended at zero. The total rose by 2701, with
+4 additional MAP waits and zero refusals. Physical zero-copy and
+asynchronous flips stayed at zero. The full run is in `desktop-pm250/result.json`. A matched PM=0
+boot tests the periodic PM callback on this workload. The November E10 workload had a different
+application mix and a substantially higher BO high-water mark.
+
+The following planned reboot preserved a valid v2 flight record from this boot. At the end of the
+workload the last retained submission was 335465 and the live observer had seen 335465 retire.
+At the next submission the graphics fence also read 335465. After the post-workload interval the
+final flight progress recorded 338539 emitted and 338539 complete. There were zero retained fault
+or kill events and zero active slots. The raw and decoded flight record are archived in the PM=250 directory.

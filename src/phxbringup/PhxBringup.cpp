@@ -17,6 +17,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/sysctl.h>
 #include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 #include <kern/thread_call.h>
@@ -424,7 +425,14 @@ public:
     // user BOs are then mapped into the VMID 8 page table and SUBMIT writes INDIRECT_BUFFERs into the queue's ring.
     IOReturn adoptQueue(const uint64_t in[6]);
     IOReturn claimAccel();
-    bool gpuReady() const { return gq[0].ready || gq[1].ready; }
+    bool gpuReady() const {
+        if (!gpuLock)
+            return false;
+        IOLockLock(gpuLock);
+        const bool ready = gpuReadyLocked();
+        IOLockUnlock(gpuLock);
+        return ready;
+    }
     // Entering or in a system sleep: the queues stay "ready" (re-adopted after the wake) but the hardware is off
     // limits. A hint for deferring; vmUnmap checks it again under gpuLock.
     bool gpuParked() const { return suspended || isSleeping; }
@@ -516,6 +524,8 @@ private:
     };
     GpuQueue gq[2]{};
     uint64_t gSeq{0};
+    bool gpuReadyLocked() const { return gq[0].ready || gq[1].ready; }
+    uint64_t gpuRetiredLocked() const;
     uint64_t queueFence(const GpuQueue &q) const;
     IOLock *gpuLock{nullptr};
     // RLC safe mode is one state for the whole GFX block: the hang watchdog (killWaves) and the PM tick (gfxoffPolicy,
@@ -534,6 +544,7 @@ private:
         uint64_t phys;                    // the root table
         uint32_t pages, used;
         bool busy, quarantined;          // reserve tables and hardware VMID until verified reclamation
+        bool tlbDirty;                   // MAP changed PTEs without an acknowledged invalidation (gpuLock held)
         uint32_t hw;                      // the hardware VMID pointed at these tables, 0 = none
         PhxHeldMemory held;
     };
@@ -1014,44 +1025,66 @@ SYSCTL_PROC(_debug, OID_AUTO, phx_cc6, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED
             "1 = core/package C6 as the firmware set it, 0 = off on every CPU");
 
 // ---- kernel text guard (debug.phx_ktext_*) -------------------------------------------------------------------
-// Panics here fault on instructions that cannot fault (a page fault on a register move, #UD at a function's second
-// byte) while other cores ignore the NMI: the signature of code bytes that changed in memory. The guard keeps a copy of
-// mach_kernel's __text (this build only: the unslid IOLog must match) and compares it every 2 s; a changed page is
-// reported once (unslid address, physical address, old and new bytes), logged, and put in the flight record.
-extern "C" void vm_kernel_unslide_or_perm_external(vm_offset_t addr, vm_offset_t *up_addr);
-static constexpr uint64_t kKtUnslidIOLog = 0xffffff800099d9d0ull, kKtText = 0xffffff8000202000ull, kKtLen = 0x8ce1c0ull;
+// Compare the live x86 kernel text with a boot-time copy every two seconds. The
+// same IOLog prologue occurs in images with different section lengths and offsets.
+struct KernelTextLayout {
+    const char *uuid;
+    size_t ioLogOffset;  // within mach_kernel's __TEXT,__text
+    size_t length;
+};
+static constexpr KernelTextLayout kKtLayouts[] = {
+    {"39CC2C26-3F72-3565-89C4-94DFE36DFDF2", 0x79b9d0, 0x8ce1c0},  // 25G83
+    {"28267FD5-3E1E-3686-8A1C-E73E2466FCFB", 0x79e570, 0x8d1190},  // 25G342
+};
+static constexpr uint64_t kKtText = 0xffffff8000202000ull;  // file VM address in both images
 static const uint8_t *gKtLive;
 static uint8_t *gKtCopy;
-static uint64_t gKtSlide;
+static size_t gKtLen;
 static int gKtHits = 0, gKtOn = 0;
 static char gKtLast[1024];
 SYSCTL_INT(_debug, OID_AUTO, phx_ktext_hits, CTLFLAG_RD | CTLFLAG_LOCKED, &gKtHits, 0, "kernel __text pages found changed");
 SYSCTL_INT(_debug, OID_AUTO, phx_ktext_on, CTLFLAG_RD | CTLFLAG_LOCKED, &gKtOn, 0, "1: the kernel text guard runs");
 SYSCTL_STRING(_debug, OID_AUTO, phx_ktext_last, CTLFLAG_RD | CTLFLAG_LOCKED, gKtLast, sizeof(gKtLast), "the last changed kernel text pages");
 static void ktextInit() {
-    // The kernel sits inside the boot kernel collection at an offset of its own, so the unslid address differs from the
-    // file's; the build is checked by its bytes instead: IOLog's prologue and the first bytes of __text.
+    char uuid[37] = {};
+    size_t size = sizeof(uuid);
+    if (sysctlbyname("kern.uuid", uuid, &size, nullptr, 0) || size != sizeof(uuid) || uuid[size - 1]) {
+        snprintf(gKtLast, sizeof(gKtLast), "off: kernel UUID unavailable");
+        return;
+    }
+    const KernelTextLayout *layout = nullptr;
+    for (const auto &candidate : kKtLayouts) {
+        if (!strcmp(uuid, candidate.uuid)) {
+            layout = &candidate;
+            break;
+        }
+    }
+    if (!layout) {
+        snprintf(gKtLast, sizeof(gKtLast), "off: unsupported kernel UUID %s", uuid);
+        return;
+    }
     static const uint8_t kIOLogHead[24] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x81, 0xec, 0x00, 0x02,
                                            0x00, 0x00, 0x48, 0x89, 0xfb, 0x48, 0x89, 0xb5, 0xf8, 0xfd, 0xff, 0xff};
     static const uint8_t kTextHead[16] = {0x55, 0x48, 0x89, 0xe5, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41,
                                           0x57, 0x56, 0x51, 0x48};
     const uint8_t *iolog = reinterpret_cast<const uint8_t *>(&IOLog);
-    const uint8_t *text = iolog - (kKtUnslidIOLog - kKtText);
+    const uint8_t *text = iolog - layout->ioLogOffset;
     if (memcmp(iolog, kIOLogHead, sizeof(kIOLogHead)) || memcmp(text, kTextHead, sizeof(kTextHead))) {
-        vm_offset_t un = 0;
-        vm_kernel_unslide_or_perm_external(reinterpret_cast<vm_offset_t>(&IOLog), &un);
-        snprintf(gKtLast, sizeof(gKtLast), "off: not this kernel build (unslid IOLog 0x%llx)", static_cast<unsigned long long>(un));
+        snprintf(gKtLast, sizeof(gKtLast), "off: kernel text signature mismatch for %s", uuid);
         return;
     }
-    gKtSlide = reinterpret_cast<uint64_t>(text) - kKtText;
-    gKtCopy = static_cast<uint8_t *>(IOMalloc(kKtLen));
-    if (!gKtCopy)
+    gKtCopy = static_cast<uint8_t *>(IOMalloc(layout->length));
+    if (!gKtCopy) {
+        snprintf(gKtLast, sizeof(gKtLast), "off: cannot allocate kernel text snapshot");
         return;
+    }
     gKtLive = text;
-    bcopy(gKtLive, gKtCopy, kKtLen);
+    gKtLen = layout->length;
+    bcopy(gKtLive, gKtCopy, gKtLen);
+    gKtLast[0] = 0;
+    gKtHits = 0;
     gKtOn = 1;
-    IOLog("PhxBringup: kernel text guard on (%llu KiB, slide 0x%llx)\n", static_cast<unsigned long long>(kKtLen >> 10),
-          static_cast<unsigned long long>(gKtSlide));
+    IOLog("PhxBringup: kernel text guard on (%zu KiB, kernel %s)\n", gKtLen >> 10, uuid);
 }
 static uint64_t ktextPhys(uint64_t va) {
     uint64_t pa = 0;
@@ -1067,19 +1100,21 @@ static uint64_t ktextPhys(uint64_t va) {
 static void ktextCheck() {
     if (!gKtOn)
         return;
-    for (uint64_t o = 0; o < kKtLen; o += 4096) {
-        const uint64_t n = kKtLen - o < 4096 ? kKtLen - o : 4096;
+    for (uint64_t o = 0; o < gKtLen; o += 4096) {
+        const uint64_t n = gKtLen - o < 4096 ? gKtLen - o : 4096;
         if (!memcmp(gKtLive + o, gKtCopy + o, n))
             continue;
         uint64_t d = 0;
         while (d < n && gKtLive[o + d] == gKtCopy[o + d])
             d++;
+        if (d == n)
+            continue;
         uint64_t last = n - 1;
         while (last > d && gKtLive[o + last] == gKtCopy[o + last])
             last--;
-        const uint64_t va = kKtText + gKtSlide + o + d, pa = ktextPhys(va);
+        const uint64_t va = reinterpret_cast<uint64_t>(gKtLive + o + d), pa = ktextPhys(va);
         char oldb[3 * 16 + 1] = {0}, newb[3 * 16 + 1] = {0};
-        for (unsigned i = 0; i < 16 && o + d + i < kKtLen; i++) {
+        for (unsigned i = 0; i < 16 && o + d + i < gKtLen; i++) {
             snprintf(oldb + 3 * i, 4, "%02x ", gKtCopy[o + d + i]);
             snprintf(newb + 3 * i, 4, "%02x ", gKtLive[o + d + i]);
         }
@@ -1600,7 +1635,6 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phx_ktext_on);
         sysctl_unregister_oid(&sysctl__debug_phx_ktext_last);
         gWdtSysctlUp = false;
-        gKtOn = 0;
     }
     if (gVmSysctlUp) {
         sysctl_unregister_oid(&sysctl__debug_phx_vm_fault_redirect);
@@ -1620,6 +1654,14 @@ void PhxBringup::stop(IOService *provider) {
         thread_call_cancel_wait(hangCall);
         thread_call_free(hangCall);
         hangCall = nullptr;
+    }
+    // The hang tick is the only scanner and can no longer be using this buffer.
+    gKtOn = 0;
+    if (gKtCopy) {
+        IOFree(gKtCopy, gKtLen);
+        gKtCopy = nullptr;
+        gKtLive = nullptr;
+        gKtLen = 0;
     }
     if (pmCall) {
         pmStop = true;
@@ -1734,7 +1776,7 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
             // contexts can still obtain a real TLB ACK now. Never infer it on wake.
             for (uint32_t i = 0; i < kMaxCtx && reapQuarantined(true); i++) {}
             IOLockLock(gpuLock);
-            retiredAtSleep = gpuRetired();
+            retiredAtSleep = gpuRetiredLocked();
             suspended = true;
             // every adopted queue must be adopted again before submissions are released (adoptQueue)
             for (GpuQueue &q : gq)
@@ -2027,6 +2069,7 @@ uint32_t PhxBringup::vmidAlloc() {
         c.used = 1;
         c.busy = true;
         c.quarantined = false;
+        c.tlbDirty = false;
         c.hw = 0;
         IOLockUnlock(gpuLock);
         return i + 1;
@@ -2044,11 +2087,18 @@ uint32_t PhxBringup::vmBind(uint32_t handle) {
     VmCtx &c = vm[handle - 1];
     const uint64_t now = ++hwTick;
     if (c.hw) {
+        // B-50: a MAP made while parked changed RAM only. Even if adoption retained this binding, no submission
+        // may use it before the deferred invalidation is acknowledged. Failure leaves DMA stopped and memory held.
+        if (c.tlbDirty) {
+            if (!vmFlushTlb(c.hw))
+                return 0;
+            c.tlbDirty = false;
+        }
         hwv[c.hw - kFirstUserVmid].lastUse = now;
         return c.hw;
     }
     int pick = -1;
-    const uint64_t done = gpuRetired();
+    const uint64_t done = gpuRetiredLocked();
     uint64_t oldest = ~0ull;
     for (uint32_t i = 0; i < kNumUserVmids; i++) {
         if (hwv[i].ctx && (vm[hwv[i].ctx - 1].quarantined || vm[hwv[i].ctx - 1].held.active))
@@ -2080,7 +2130,10 @@ uint32_t PhxBringup::vmBind(uint32_t handle) {
     wreg(kRegCtx0StartLo + 2 * vmid + 1, 0);
     wreg(kRegCtx0EndLo + 2 * vmid, 0xffffffff);
     wreg(kRegCtx0EndLo + 2 * vmid + 1, 0xf);
-    return vmFlushTlb(vmid) ? vmid : 0;
+    if (!vmFlushTlb(vmid))
+        return 0;
+    c.tlbDirty = false;
+    return vmid;
 }
 
 // Release only after both execution and invalidation have completed. On failure the context stays busy,
@@ -2094,8 +2147,8 @@ bool PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq) {
     // fence memory after sleep has frozen the queues or while they are unavailable.
     for (int i = 0; i < 2000; i++) {
         IOLockLock(gpuLock);
-        const bool pending = vmCtx(handle) && dmaSafe() && !isSleeping && !suspended && gpuReady() &&
-                             gpuRetired() < lastSeq;
+        const bool pending = vmCtx(handle) && dmaSafe() && !isSleeping && !suspended && gpuReadyLocked() &&
+                             gpuRetiredLocked() < lastSeq;
         if (pending && i == 0)
             OSIncrementAtomic(&gMemCloseBusy);
         IOLockUnlock(gpuLock);
@@ -2114,17 +2167,17 @@ bool PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq) {
         return false;
     }
     VmCtx &c = vm[handle - 1];
-    if (suspended || (isSleeping && !gpuReady())) {
+    if (suspended || (isSleeping && !gpuReadyLocked())) {
         c.quarantined = true;   // no invalidation across an unverified power transition
         IOLockUnlock(gpuLock);
         return false;
     }
-    if (!dmaSafe() || (lastSeq && !gpuReady())) {
+    if (!dmaSafe() || (lastSeq && !gpuReadyLocked())) {
         failDma(handle, "client closed with unavailable or unsafe GPU");
         IOLockUnlock(gpuLock);
         return false;
     }
-    if (gpuRetired() < lastSeq) {
+    if (gpuRetiredLocked() < lastSeq) {
         // Pending work on a healthy queue is not a failed invalidation. The client
         // keeps every BO/import/zombie, and we retain unchanged tables and VMID.
         // Other clients may proceed once the shared queue makes progress.
@@ -2161,6 +2214,7 @@ bool PhxBringup::clearVmLocked(VmCtx &c) {
     c.used = 1;
     c.busy = false;
     c.quarantined = false;
+    c.tlbDirty = false;
     return true;
 }
 
@@ -2196,7 +2250,7 @@ bool PhxBringup::reapQuarantined(bool preparingSleep) {
     PhxHeldMemory held{};
     uint32_t handle = 0;
     IOLockLock(gpuLock);
-    if (!dmaSafe() || !gpuReady() || suspended || (isSleeping && !preparingSleep)) {
+    if (!dmaSafe() || !gpuReadyLocked() || suspended || (isSleeping && !preparingSleep)) {
         IOLockUnlock(gpuLock);
         return false;
     }
@@ -2209,7 +2263,7 @@ bool PhxBringup::reapQuarantined(bool preparingSleep) {
             failDma(i + 1, "quarantine context lost its reservation");
             break;
         }
-        if (gpuRetired() < c.held.lastSeq)
+        if (gpuRetiredLocked() < c.held.lastSeq)
             continue;
         if (!clearVmLocked(c))
             break;
@@ -2346,8 +2400,16 @@ IOReturn PhxBringup::vmMap(uint32_t handle, uint64_t va, IOMemoryDescriptor *md,
             if (pte) { *pte = 0; flushLine(pte); }
         }
     }
-    if (c.hw && !vmFlushTlb(c.hw))   // an unbound context is flushed when it is next bound
-        r = kIOReturnTimeout;
+    // B-50: WindowServer may MAP before wake adoption. PTEs (including a failed MAP's rollback) are system RAM,
+    // but the TLB is off limits while parked. Keep the flush pending through adoption; vmBind must ACK it before
+    // gpuSubmit publishes work, whether the old binding survived or a new hardware VMID is assigned.
+    c.tlbDirty = true;
+    if (c.hw && !isSleeping && !suspended) {
+        if (vmFlushTlb(c.hw))
+            c.tlbDirty = false;
+        else
+            r = kIOReturnTimeout;
+    }
     IOLockUnlock(gpuLock);
     return r;
 }
@@ -2371,6 +2433,8 @@ IOReturn PhxBringup::vmUnmap(uint32_t handle, uint64_t va, uint64_t size) {
         }
     }
     const bool flushed = !c.hw || vmFlushTlb(c.hw);
+    if (c.hw && flushed)
+        c.tlbDirty = false;   // also covers any earlier MAP deferred while parked
     IOLockUnlock(gpuLock);
     return flushed ? kIOReturnSuccess : kIOReturnTimeout;
 }
@@ -2389,8 +2453,18 @@ uint64_t PhxBringup::queueFence(const GpuQueue &q) const {
 }
 
 // Everything up to the returned sequence has finished: the oldest submission still running on any queue, minus one.
-// Lock-free reader: an entry is written before `tail` moves past it.
 uint64_t PhxBringup::gpuRetired() const {
+    if (!gpuLock)
+        return 0;
+    IOLockLock(gpuLock);
+    const uint64_t retired = gpuRetiredLocked();
+    IOLockUnlock(gpuLock);
+    return retired;
+}
+
+// gSeq, both queues' histories and the suspended snapshot must belong to the same
+// publication. gpuSubmit assigns a sequence before it appends its history entry.
+uint64_t PhxBringup::gpuRetiredLocked() const {
     if (suspended)
         return retiredAtSleep;   // the fences are in VRAM, which is gone until the queues are adopted again
     uint64_t r = gSeq;

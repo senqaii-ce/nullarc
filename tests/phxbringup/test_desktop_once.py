@@ -38,6 +38,12 @@ class DesktopOnceTests(unittest.TestCase):
  def setUp(self):
   self.temp=tempfile.TemporaryDirectory();self.r=Path(self.temp.name)
   self.g=self.r/'gpu';(self.g/'phxctl').mkdir(parents=True);(self.r/'bin').mkdir();(self.r/'reports').mkdir()
+  self.runtime = [self.r / name for name in (
+      'NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver',
+      'nvmtl/libvulkan.dylib', 'nvmtl/libvulkan_radeon.dylib', 'nvmtl/radeon_icd.json')]
+  for path in self.runtime:
+   path.parent.mkdir(parents=True,exist_ok=True)
+   path.write_bytes(b'fixture')
   (self.r/'run.sh').write_text(SCRIPT)
   for name in ['ioreg','sysctl','pgrep','sleep','ls','nvram','shutdown','sync']:
    p=self.r/'bin'/name;p.write_text(MOCK);p.chmod(0o755)
@@ -50,6 +56,14 @@ class DesktopOnceTests(unittest.TestCase):
   env={**os.environ,'TEST_ROOT':str(self.r),'PHX_GPU_DIR':str(self.g),'PATH':str(self.r/'bin')+':/usr/bin:/bin',**extra}
   return subprocess.run(['/bin/bash',str(self.r/'run.sh')],env=env,capture_output=True,text=True,timeout=5)
  def calls(self):return (self.r/'calls').read_text()
+ def test_missing_display_runtime_stops_before_bringup(self):
+  for path in self.runtime:
+   with self.subTest(path=path):
+    path.unlink();path.symlink_to('missing-after-update')
+    self.run_script()
+    self.assertNotIn('GPU full.sh',self.calls())
+    self.assertIn(path.name,(self.r/'phxboot.log').read_text())
+    path.unlink();path.write_bytes(b'fixture')
  def test_off_without_one_shot_does_not_touch_gpu(self):
   self.assertEqual(self.run_script(once=False).returncode,0)
   self.assertNotIn('GPU ',self.calls())

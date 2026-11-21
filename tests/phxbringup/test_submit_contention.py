@@ -47,8 +47,10 @@ static std::atomic<int> gSubmitWaits{0},gSubmitBusy{0};
 static int OSIncrementAtomic(std::atomic<int> *p){return (*p)++;}
 static std::function<void()> pollHook;
 static thread_local unsigned gpuDepth=0;
+static thread_local std::function<void()> beforeGpuLock, afterRingWrite;
+static thread_local bool retirementObserver=false;
 struct IOLock {std::mutex mutex;std::condition_variable cv;};
-static void IOLockLock(IOLock *p){assert(!gpuDepth);p->mutex.lock();gpuDepth=1;}
+static void IOLockLock(IOLock *p){assert(!gpuDepth);if(beforeGpuLock)beforeGpuLock();p->mutex.lock();gpuDepth=1;}
 static void IOLockUnlock(IOLock *p){assert(gpuDepth==1);gpuDepth=0;p->mutex.unlock();}
 static void IOLockSleep(IOLock *p,void*,int){
  assert(gpuDepth==1);std::unique_lock<std::mutex> lock(p->mutex,std::adopt_lock);
@@ -59,8 +61,8 @@ static void IOLockSleep(IOLock *p,void*,int){
 [[maybe_unused]] static uint64_t fltNs(){return now.load();}
 static uint64_t mach_absolute_time(){return now.load();}
 static void nanoseconds_to_absolutetime(uint64_t n,uint64_t *v){*v=n;}
-static unsigned fltBegin(uint32_t,uint32_t){assert(gpuDepth==1);return 0;}
-static void fltEnd(unsigned){}
+static unsigned fltBegin(uint32_t,uint32_t operation){assert(gpuDepth==1 || (retirementObserver && operation==4));return operation;}
+static void fltEnd(unsigned operation){if(operation==5&&afterRingWrite)afterRingWrite();}
 static void fltEvent(unsigned,unsigned,uint64_t,uint64_t){}
 static void fltProgress(unsigned,uint64_t,uint64_t){assert(gpuDepth==1);}   // hangCheck holds gpuLock
 static void IOLog(const char*,...){}
@@ -75,7 +77,7 @@ public:
 QUEUE_TYPE
  GpuQueue gq[2]{};
  struct Held {bool active=false;};
- struct VmCtx {bool busy=true,quarantined=false;uint32_t hw=0;uint64_t phys=0x100000;Held held;};
+ struct VmCtx {bool busy=true,quarantined=false,tlbDirty=false;uint32_t hw=0;uint64_t phys=0x100000;Held held;};
  VmCtx vm[96];
  struct HwVmid {uint32_t ctx=0;uint64_t lastSeq=0,lastUse=0;} hwv[8];
  struct Map {alignas(8) uint8_t bytes[32768]{};uintptr_t getVirtualAddress() const{return reinterpret_cast<uintptr_t>(bytes);}} aperture,doorbell;
@@ -85,13 +87,21 @@ QUEUE_TYPE
  char resumeEvent=0;
  uint64_t fbMcBase=0x8000000000ull,gSeq=0,hwTick=0,retiredAtSleep=0;
  unsigned binds=0,kills=0,registerWrites=0;
+ bool checkFlushBeforePublish=false;
  std::vector<unsigned> killedVmids;
  PhxBringup(){gq[0].ready=true;gq[0].ringDw=4096;gq[0].wbOff=20000;gq[0].fenceOff=21000;}
  bool dmaSafe() const{return safe;}
  VmCtx *vmCtx(uint32_t h){return h&&h<=96&&vm[h-1].busy&&!vm[h-1].quarantined&&!vm[h-1].held.active?&vm[h-1]:nullptr;}
  struct GfxGuard {explicit GfxGuard(PhxBringup*){assert(gpuDepth==1);}};
  void wreg(unsigned,unsigned){assert(gpuDepth==1);++registerWrites;}
- bool vmFlushTlb(unsigned){assert(gpuDepth==1);++binds;if(!ack)safe=false;return ack;}
+ bool vmFlushTlb(unsigned){
+  assert(gpuDepth==1);
+  if(checkFlushBeforePublish){
+   assert(gSeq==0&&gq[0].tail==0&&gq[0].wptr==0);
+   assert(*reinterpret_cast<uint32_t*>(aperture.bytes)==0&&*reinterpret_cast<uint64_t*>(doorbell.bytes)==0);
+  }
+  ++binds;if(!ack)safe=false;return ack;
+ }
  void hdpFlush(){assert(gpuDepth==1);}
  void fence(GpuQueue &q,uint64_t n){assert(gpuDepth==1);auto *f=reinterpret_cast<uint64_t*>(aperture.bytes+q.fenceOff);*f=n;}
  void killWaves(unsigned vmid,bool){assert(gpuDepth==1);++kills;killedVmids.push_back(vmid);if(completeOnKill)for(auto &q:gq)if(q.ready)fence(q,gSeq);}
@@ -99,6 +109,7 @@ QUEUE_TYPE
  void ringPut(GpuQueue&,uint32_t,uint32_t);
  uint64_t queueFence(const GpuQueue&) const;
  uint64_t gpuRetired() const;
+ uint64_t gpuRetiredLocked() const;
  IOReturn gpuSubmit(uint32_t,bool,const uint64_t*,const uint32_t*,uint32_t,uint64_t*);
  void hangCheck();
 };
@@ -122,6 +133,37 @@ static void waitPower(unsigned n){
  assert(powerSleeps>=n);
 }
 int main(){unsigned cases=0;
+ // A submitter has assigned its sequence but has not published the queue history yet.
+ // A different client's retirement query must see the pending work before returning.
+ {
+  reset();
+  PhxBringup p;
+  Gate writer, reader;
+  uint64_t seq=0, retired=99;
+  std::thread sender([&]{
+   afterRingWrite=[&]{writer.park();};
+   assert(submit(p,1,&seq)==kIOReturnSuccess);
+  });
+  writer.await(1);
+  std::thread observer([&]{
+   bool waited=false;
+   retirementObserver=true;
+   beforeGpuLock=[&]{waited=true;reader.park();};
+   retired=p.gpuRetired();
+   if(!waited)reader.park();  // the old implementation read the half-published queue
+  });
+  reader.await(1);
+  reader.release();
+  writer.release();
+  sender.join();
+  observer.join();
+  assert(seq==1 && retired==0);
+  IOLockLock(p.gpuLock);
+  p.fence(p.gq[0],seq);
+  IOLockUnlock(p.gpuLock);
+  assert(p.gpuRetired()==seq);
+  ++cases;
+ }
  // Two actual submitter threads stop outside gpuLock. Recovery must acquire it and
  // advance the mocked fences before either submitter is released to revalidate.
  for(unsigned kind=0;kind<3;kind++){
@@ -177,6 +219,22 @@ int main(){unsigned cases=0;
  {reset();PhxBringup p;p.ack=false;uint64_t seq=999;
   assert(submit(p,1,&seq)==kIOReturnNotReady&&!p.safe&&p.gSeq==0&&seq==999&&pollSleeps==0);++cases;}
  {reset();PhxBringup p;uint64_t seq=0;assert(submit(p,1,&seq)==0&&seq==1&&pollSleeps==0&&p.binds==1&&gSubmitWaits==0);++cases;}
+ // B-50: a retained VMID with parked MAPs must obtain its deferred TLB ACK before gpuSubmit publishes any work.
+ // On failure there is no ring packet, sequence allocation or doorbell write, and the dirty flag stays set.
+ for(unsigned fail=0;fail<2;fail++){
+  reset();PhxBringup p;pending(p,0);p.vm[0].tlbDirty=true;p.checkFlushBeforePublish=true;p.ack=!fail;
+  uint64_t seq=999;const IOReturn r=submit(p,1,&seq);
+  assert(p.binds==1);
+  if(fail){
+   assert(r==kIOReturnNotReady&&!p.safe&&p.vm[0].tlbDirty&&seq==999);
+   assert(p.gSeq==0&&p.gq[0].tail==0&&p.gq[0].wptr==0&&pollSleeps==0);
+   assert(*reinterpret_cast<uint32_t*>(p.aperture.bytes)==0&&*reinterpret_cast<uint64_t*>(p.doorbell.bytes)==0);
+  }else{
+   assert(r==0&&seq==1&&!p.vm[0].tlbDirty&&*reinterpret_cast<uint64_t*>(p.doorbell.bytes)==12);
+   p.checkFlushBeforePublish=false;assert(submit(p,1,&seq)==0&&seq==2&&p.binds==1);
+  }
+  ++cases;
+ }
  printf("%u submission contention/state scenarios passed (production methods, real threads, fake hardware).\n",cases);
 }
 '''
@@ -184,6 +242,8 @@ int main(){unsigned cases=0;
 methods = ['uint32_t PhxBringup::vmBind(', 'void PhxBringup::ringPut(',
            'uint64_t PhxBringup::queueFence(', 'uint64_t PhxBringup::gpuRetired(',
            'IOReturn PhxBringup::gpuSubmit(', 'void PhxBringup::hangCheck(']
+if 'uint64_t PhxBringup::gpuRetiredLocked(' in SOURCE:
+    methods.append('uint64_t PhxBringup::gpuRetiredLocked(')
 with tempfile.TemporaryDirectory() as tmp:
     p = Path(tmp)
     (p/'test.cpp').write_text(PRELUDE + '\n'.join(method(s) for s in methods) + TESTS)

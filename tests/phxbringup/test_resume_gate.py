@@ -78,6 +78,7 @@ QUEUE_TYPE
     bool hasQuarantinedVm() const { return false; }
     bool gpuReady() const { return gq[0].ready || gq[1].ready; }
     uint64_t gpuRetired() const { return gSeq; }
+    uint64_t gpuRetiredLocked() const { return gSeq; }
     bool reapQuarantined(bool) { return false; }
     void hdpFlush() {}
     void vmFaultSetup() {}
