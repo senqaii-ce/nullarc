@@ -1860,3 +1860,8 @@ still reads its surface, the summary is logged). The installed plugin is the HEA
 `~/rx16-build/out/e19-appstorm-keepfix-25G342-20261121` (samples also log the IOSurface count; `pre.sh` needs the keep
 summary line, log search limited to this boot and WindowServer's PID). Pass: BO bytes and IOSurface count level off over
 repeated app cycles after warm-up, frames advance, the run completes clean; stop early at E18-level memory pressure.
+
+**E19 armed (2026-11-21 22:06).** The B-55 fix build is installed with `plugdeploy.sh` (old binary
+`/Users/Shared/gpu/backup/NVMTLDriver.20261121-220536`; `codesign --verify --strict` OK; the installed, signed binary
+passes keepprobe too; md5 `b7ef9312…` checked by E19's check.sh). Conf unchanged (`NVMTL_WS_WAIT_INTERNAL=1`,
+`NVMTL_NO_SURFACE_HOST=1`), experiment keys as E18.
