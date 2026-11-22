@@ -60,6 +60,7 @@ vm_map_decl = ('IOReturn vmMap(uint32_t,uint64_t,IOMemoryDescriptor*,uint64_t,ui
                'IOReturn vmMap(uint32_t,uint64_t,IOMemoryDescriptor*,uint64_t,uint64_t,bool writable=true);'
                if 'uint64_t size, bool writable) {' in SOURCE else
                'IOReturn vmMap(uint32_t,uint64_t,IOMemoryDescriptor*,uint64_t,uint64_t);')
+ack_consts = '\n'.join(l for l in SOURCE.splitlines() if l.startswith('static constexpr uint32_t kInvAck'))
 
 PRELUDE = r'''
 #include <cassert>
@@ -110,6 +111,7 @@ static uint64_t gAliveNs;
 static void wdtStop(const char*){}
 class IOService {};
 static constexpr uint32_t kTlbTimeoutUs = 100000;
+ACK_CONSTS
 static volatile SInt32 gTlbSlowAcks, gTlbMaxUs, gFenceRejects;
 static uint64_t timeNs, readCostNs;
 static uint64_t fltNs() { return timeNs; }
@@ -203,6 +205,9 @@ public:
  int ackDelay=0, ackReads=0;
  uint64_t ackAtNs=0;
  uint32_t ackMask=1u<<8;
+ uint32_t lastRequest=0;
+ const uint32_t *ackScript=nullptr;   // one value per reading, then ackMask
+ int ackScriptLen=0;
  bool dmaSafe() const {return __atomic_load_n(&gDmaUnsafe,__ATOMIC_ACQUIRE)==0;}
  bool gpuParked() const {return suspended||isSleeping;}
  bool gpuReady() const {return ready;}
@@ -218,8 +223,9 @@ public:
  uint64_t gpuRetiredLocked() const {assert(gpuDepth==1);return gpuRetired();}
  VM_CTX_METHOD
  uint32_t hwVmidCtx(uint32_t id) {return hwv[id-8].ctx;}
- uint32_t rreg(uint32_t) {++ackReads;timeNs+=readCostNs;return ack && ackReads>ackDelay && timeNs>=ackAtNs ? ackMask : 0;}
- void wreg(uint32_t reg,uint32_t) {++regWrites;if(reg==kRegInvEng17Req)++tlbRequests;}
+ uint32_t rreg(uint32_t) {++ackReads;timeNs+=readCostNs;if(ackReads<=ackScriptLen)return ackScript[ackReads-1];
+  return ack && ackReads>ackDelay && timeNs>=ackAtNs ? ackMask : 0;}
+ void wreg(uint32_t reg,uint32_t v) {++regWrites;if(reg==kRegInvEng17Req){++tlbRequests;lastRequest=v;}}
  void hdpFlush() {assert(gpuDepth==1);}
  void vmFaultSetup() {assert(gpuDepth==1);}
  uint64_t *vmPte(VmCtx&,uint64_t va,bool) {return &ptes[(va/4096)%8];}
@@ -871,6 +877,49 @@ int main() {
   assert(gemVa(c,MAP,0xa,0x11000)==0&&p.ptes[1]==(0x100000|kRo)&&regWrites==0);
   p.setPowerState(1,nullptr);assert(adopt(p,0)==0&&adopt(p,1)==0&&bind(p)==8);
   assert(p.ptes[1]==(0x100000|kRo)&&"B-54 write_permission: parked mapping");++cases;}
+ // B-62 tlb_ack: the request names only its VMID; only a well-formed reading with that VMID's bit acknowledges it
+ for(uint32_t id=8;id<16;id++){
+  reset();PhxBringup p;p.ackMask=1u<<id;assert(p.vmFlushTlb(id));
+  assert(p.lastRequest==(0x00F80000u|1u<<id)&&"B-62 tlb_ack: request mask");++cases;
+ }
+ // SEMAPHORE (16) and the other VMIDs' bits do not spoil an acknowledgement
+ for(uint32_t id=8;id<16;id++)for(uint32_t extra:{0u,1u<<16,1u,0xffffu,0x1ffffu}){
+  reset();PhxBringup p;p.ackMask=extra|1u<<id;
+  assert(p.vmFlushTlb(id)&&p.ackReads==1&&!gDmaUnsafe&&"B-62 tlb_ack: defined bits rejected");++cases;
+ }
+ // not an acknowledgement: other VMIDs, all ones, each reserved bit. A valid reading after them is taken at once.
+ for(uint32_t id=8;id<16;id++){
+  uint32_t bad[21];int n=0;
+  bad[n++]=0;bad[n++]=0x1ffffu&~(1u<<id);bad[n++]=0xffffffffu;bad[n++]=(1u<<id)|0xfffe0000u;
+  for(uint32_t bit=17;bit<32;bit++)bad[n++]=(1u<<id)|(1u<<bit);
+  bad[n++]=0xffff0000u|(1u<<id);bad[n++]=(1u<<(id==8?9:8));
+  assert(n==21);
+  for(int i=0;i<n;i++){
+   reset();PhxBringup p;p.ackMask=1u<<id;p.ackScript=bad+i;p.ackScriptLen=1;
+   assert(p.vmFlushTlb(id));
+   assert(p.ackReads==2&&delays==1&&"B-62 tlb_ack: invalid reading accepted, or a poll read twice");
+   assert(!gDmaUnsafe&&!gTlbTimeouts&&tlbRequests==1);++cases;
+  }
+  reset();PhxBringup p;p.ackMask=(1u<<id)|(1u<<16);p.ackScript=bad;p.ackScriptLen=n;
+  assert(p.vmFlushTlb(id)&&p.ackReads==n+1&&delays==n&&!gDmaUnsafe&&"B-62 tlb_ack: polling stopped early");++cases;
+ }
+ // only invalid readings: the same 100 ms limit, then failDma and everything stays held
+ for(uint32_t bad:{0xffffffffu,(1u<<8)|(1u<<17),(1u<<8)|(1u<<31),1u<<9})for(int path=0;path<5;path++){
+  reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);IOExternalMethodArguments a{{1}};
+  p.ackMask=bad;
+  if(path==0){
+   assert(!p.vmFlushTlb(8)&&"B-62 tlb_ack: persistent invalid reading accepted");
+   assert(timeNs==100000000&&delays==100000&&p.ackReads==100001&&"B-62 tlb_ack: limit or reads per poll");
+  }else{
+   c.bos[1]={&md,4096,2,0,nullptr,true};c.maps[0]={true,1,4096,4096};p.ptes[1]=0x100000|0x77;
+   if(path==1){p.done=10;assert(c.doBoFree(&a)==kIOReturnTimeout);assert(c.bos[1].md==&md&&c.maps[0].used);}
+   if(path==2){p.done=0;assert(c.doBoFree(&a)==0);p.done=10;c.reapZombies(false);assert(c.nZombies==1);}
+   if(path==3){p.done=10;c.clientClose();assert(c.quarantined&&p.vm[0].held.active);}
+   if(path==4){p.done=0;c.clientClose();p.done=10;assert(!p.reapQuarantined()&&p.vm[0].held.active);}
+   assert(!releases&&!completes&&!uncharged&&"B-62 tlb_ack: invalid reading released pages");
+  }
+  assert(gDmaUnsafe&&gTlbTimeouts==1&&tlbRequests==1&&"B-62 tlb_ack: failDma missing");++cases;
+ }
  printf("%d DMA lifetime scenarios passed (production method bodies, fake hardware).\n",cases);
 }
 '''
@@ -888,6 +937,7 @@ with tempfile.TemporaryDirectory(prefix='phx-dma-tests-') as folder:
     prelude = prelude.replace('SHARED_MEMORY_TYPES', '\n'.join(method('struct '+name+' {')+';' for name in ['PhxBo','PhxZombie','PhxHeldMemory']))
     prelude = prelude.replace('FENCE_EVENTS', fence_events).replace('QUEUE_FENCE_DECL', fence_decl)
     prelude = prelude.replace('PAGE_FLAGS', page_flags).replace('PTE_CONSTS', pte_consts).replace('VM_MAP_DECL', vm_map_decl)
+    prelude = prelude.replace('ACK_CONSTS', ack_consts)
     prelude = prelude.replace('RELEASE_HELD_MEMORY', method('static void releaseHeldMemory('))
     prelude = prelude.replace('RECLAIM_PROBE_STATE', marker_and_flag)
     prelude = prelude.replace('RECLAIM_PROBE', method('static void reclaimProbe('))

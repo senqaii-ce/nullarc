@@ -1974,6 +1974,7 @@ static constexpr uint64_t kPtAddrMask = 0x0000FFFFFFFFF000ull;
 // invalidation engine 17
 static constexpr uint32_t kRegCtx0Cntl = 0x28E8, kRegCtx0BaseLo = 0x2953, kRegCtx0StartLo = 0x2973, kRegCtx0EndLo = 0x2993;
 static constexpr uint32_t kRegInvEng17Req = 0x291C, kRegInvEng17Ack = 0x292E;
+static constexpr uint32_t kInvAckReserved = 0xFFFE0000u;          // ENG17_ACK defines 15:0 per VMID and 16 SEMAPHORE only
 
 static inline void flushLine(const volatile void *p) {
     __asm__ __volatile__("clflush (%0)" ::"r"(p) : "memory");
@@ -2076,7 +2077,7 @@ bool PhxBringup::vmFlushTlb(uint32_t vmid) {
         return false;
     GfxGuard awake(this);
     __asm__ __volatile__("mfence" ::: "memory");
-    wreg(kRegInvEng17Req, 0x00F80000u | (1u << vmid) | 1u);
+    wreg(kRegInvEng17Req, 0x00F80000u | (1u << vmid));   // this VMID only, as gfxhub_v3_0_get_invalidate_req
     // Do not turn a normal, delayed ACK into a reboot-only stop after ~1 ms.
     // Count MMIO/recording overhead in the 100 ms deadline, not just IODelay calls.
     // gpuLock serializes requests; keep GFX awake and retain all memory on failure.
@@ -2084,7 +2085,9 @@ bool PhxBringup::vmFlushTlb(uint32_t vmid) {
     bool acknowledged;
     uint64_t elapsed;
     for (;;) {
-        acknowledged = (rreg(kRegInvEng17Ack) & (1u << vmid)) != 0;
+        // B-62: a failed MMIO read returns all ones. Reserved bits set means no ACK was read: keep polling.
+        const uint32_t ack = rreg(kRegInvEng17Ack);
+        acknowledged = (ack & (1u << vmid)) && !(ack & kInvAckReserved);
         elapsed = fltNs() - start;
         if (acknowledged || elapsed >= static_cast<uint64_t>(kTlbTimeoutUs) * 1000)
             break;

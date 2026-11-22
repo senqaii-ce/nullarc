@@ -2272,3 +2272,14 @@ VMID 0 request (mesboot.c:190-194); it says nothing about the client VMIDs 8..15
 
 **Defect visible in the source (B-62):** :2087 accepts an all-ones read of the ACK register (a failed MMIO read) as an
 acknowledgement; bits 17..31 are not defined in that register. Pages are then released. Not seen in any record.
+
+### B-62 TLB ACK (2026-11-22, orch-28): source and tests only, not installed
+
+The request is 0x00F80000 | 1 << vmid. An acknowledgement is a reading with that bit set and bits 17..31 clear; SEMAPHORE
+and other VMIDs' bits do not matter. Anything else keeps polling up to the same 100 ms, then failDma with pages held.
+- DMA lifetime 406 -> 650 scenarios, all 16 test files pass; eleven broken variants and the previous source each fail by
+  an assertion. Nothing in the kext changes VMID 0's translations; bring-up (mesboot) sends its own VMID 0 request.
+- built without installing: `~/rx16-build/out/fence-validation-20261122/tlb-ack-tree`
+  (UUID 58E1B338-FF0E-3A20-84C7-64EA2D303EBC), warnings and imports as the unpatched build.
+This closes the orch-22..28 source round: five driver patches, none installed, none run on the GPU, none shown to be the
+cause of B-54.
