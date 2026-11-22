@@ -2418,3 +2418,8 @@ source hashes; B-64 alone does not block E25. Package r2 resealed with that back
 Second B-64 (17:50:09): hashing the replacement stick before any write (read only, 25 s) ended in the same XHC0 system
 error. Nothing was written by the test or deleted; no backup exists yet. XHC0 is function 3 of the GPU's PCI device,
 so orch-40's "B-64 alone does not block E25" (made on one failure) goes back to the orchestrator.
+
+B-64 split (orch-41 / orch-42, 19:12:48 - 19:18:52): on XHC3 the Verbatim stick passed fsck_exfat -n and a full read of
+its 64 files (9.48 GB, hashes saved), with no disconnect and no controller error; XHC0 had failed twice within a few
+hundred MB. The E25 backup goes to that stick on XHC3 and counts only after eject, replug and read-back. The CachyOS ISO
+was moved to the stick's Trash in Finder before the check; it is left there.
