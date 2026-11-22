@@ -2221,7 +2221,8 @@ keeps 4. 0x8a -> 0x0003000000000037, 0x8e -> 0x0003000000000077, 0x0a / 0x0e unc
 ### B-54 VM flush / HDP ordering audit (2026-11-22, orch-27; static, nothing changed)
 
 PhxBringup at 30a58ac (line numbers below are its), Linux v6.12 in `~/rx16-build/out/amdgpu-v6.12-ref-20261122`,
-bare-metal x86-64 APU, gfx context.
+bare-metal x86-64 APU, gfx context. The Linux ring sequence (base, request, ACK) is the `!ring->is_mes_queue` branch of
+gfx_v11_0_ring_emit_vm_flush, a kernel ring like ours; a MES queue invalidates by another path (gfx_v11_0.c:5744-5745).
 
 **Case A: a PTE changes under a VMID the context already has**
 
@@ -2255,7 +2256,8 @@ flushes HDP first (gmc_v11_0.c:229 calls the HDP function without the APU check)
 
 **What the ACK proves, from the sources:** PER_VMID_INVALIDATE_ACK was read as 1 after a request naming L1 PTE, L2 PTE
 and PDE0..2 (gcvm_invalidate_fields.h), over the whole address range: bring-up programs the engines' ranges
-(mesboot.c:175, as gfxhub_v3_0.c:344-349) and the crash boot logged `ack17=0x1`. Nothing more.
+(mesboot.c:175, as gfxhub_v3_0.c:344-349). Nothing more. The crash boot's logged `ack17=0x1` is the answer to bring-up's
+VMID 0 request (mesboot.c:190-194); it says nothing about the client VMIDs 8..15 at the time of the crash.
 
 **Guarantees the sources do not give (OPEN)**
 1. that the ACK also covers translations or command data the PFP already fetched. Linux's only statement is the comment
