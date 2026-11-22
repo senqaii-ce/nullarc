@@ -55,13 +55,15 @@ class RamCheckTest(unittest.TestCase):
         m = re.search(r'first offset=0x2000a08 expected=(\w+) compared=(\w+)', out)
         self.assertEqual(int(m.group(1), 16) ^ int(m.group(2), 16), 0x5a << 24)
 
-    def variant(self, old, new):
+    def variant(self, *edits):
         with open(os.path.join(ROOT, 'tools', 'diag', 'ramcheck.c')) as f:
             src = f.read()
-        self.assertEqual(src.count(old), 1)
+        for old, new in zip(edits[::2], edits[1::2]):
+            self.assertEqual(src.count(old), 1)
+            src = src.replace(old, new)
         path = os.path.join(self.tmp.name, 'variant.c')
         with open(path, 'w') as f:
-            f.write(src.replace(old, new))
+            f.write(src)
         exe = path[:-2]
         subprocess.check_call(['clang', '-O2', path, '-o', exe])
         r = subprocess.run([exe, '1', '64', '4', '7'], stdout=subprocess.PIPE, universal_newlines=True, timeout=30)
@@ -77,6 +79,12 @@ class RamCheckTest(unittest.TestCase):
 
     def test_swap_growth_is_incomplete(self):
         self.assertIn('swap grew', self.variant('*v = u.xsu_used;', '{ static uint64_t n; *v = n++; }'))
+
+    def test_critical_pressure_at_start_starts_no_writer(self):
+        out = self.variant('return sysctlbyname("kern.memorystatus_vm_pressure_level", v, &n, NULL, 0) ? -1 : 0;',
+                           '(void)n; *v = 4; return 0;',
+                           'static void *writer(void *arg) {\n', 'static void *writer(void *arg) {\n    _exit(9);\n')
+        self.assertIn('critical memory pressure at start', out)
 
     def test_final_check_before_clean(self):
         out = self.variant('    if (!why) why = condition(swap0, &swap, &level);', '    if (!why) why = "final check";')

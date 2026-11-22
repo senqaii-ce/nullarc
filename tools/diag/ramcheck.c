@@ -148,13 +148,14 @@ int main(int argc, char **argv) {
     uint64_t swap0 = 0, swap = 0;
     int level = 0;
     if (readSwap(&swap0) || readPressure(&level)) { printf("INCOMPLETE: cannot read swap usage or memory pressure at start\n"); return 3; }
+    const char *why = condition(swap0, &swap, &level);      // before any thread writes
+    if (why) { printf("INCOMPLETE: %s at start\n", why); return 3; }
     signal(SIGINT, onSignal);
     signal(SIGTERM, onSignal);
     setvbuf(stdout, NULL, _IOLBF, 0);
     const double start = now();
     gEnd = start + seconds;
     printf("start seed=%llu bytes=%zu threads=%u seconds=%.0f swap_used=%llu pressure=%d\n", gSeed, gBytes, gThreads, seconds, swap0, level);
-    const char *why = NULL;
     uint64_t full = 0;
     for (gPass = 0; !atomic_load(&gStop); gPass++) {
         if (both(writer)) { why = "thread"; break; }
