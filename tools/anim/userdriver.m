@@ -6,11 +6,17 @@
 //   userdriver fit APP               moves APP's front window to fill the screen below the menu bar
 //   userdriver session SECONDS       loops: Mission Control, App Expose, space switches, Cmd-Tab, scrolling under the
 //                                    pointer (both directions), Notification Center and Control Center from the menu bar
+// SIGTERM or SIGINT ends a session at once, after releasing held keys and closing what the current step opened.
 // Never types text and never sends Cmd-Q or any other closing shortcut. Escape closes whatever it opened.
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
+#include <signal.h>
 #include <stdio.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t gStop;
+static void onStop(int sig) { (void)sig; gStop = 1; }
+static void nap(double s) { if (!gStop) usleep((useconds_t)(s * 1e6)); }   // a signal cuts it short
 
 enum { kLeft = 123, kRight = 124, kDown = 125, kUp = 126, kTab = 48, kEsc = 53 };
 
@@ -29,8 +35,8 @@ static void cmdTab(int presses) {   // holds Command while Tab is pressed, as a 
     CGEventRef cd = CGEventCreateKeyboardEvent(NULL, 55, true), cu = CGEventCreateKeyboardEvent(NULL, 55, false);
     CGEventSetFlags(cd, kCGEventFlagMaskCommand);
     CGEventPost(kCGHIDEventTap, cd);
-    for (int i = 0; i < presses; i++) { usleep(250000); key(kTab, kCGEventFlagMaskCommand); }
-    usleep(400000);
+    for (int i = 0; i < presses && !gStop; i++) { nap(0.25); key(kTab, kCGEventFlagMaskCommand); }
+    nap(0.4);
     CGEventPost(kCGHIDEventTap, cu);
     CFRelease(cd);
     CFRelease(cu);
@@ -56,7 +62,7 @@ static void click(CGPoint p) {
 
 static void scroll(CGPoint at, int pixelsPerStep, int steps) {   // trackpad-like pixel scrolling at 60 events/s
     moveTo(at);
-    for (int i = 0; i < steps; i++) {
+    for (int i = 0; i < steps && !gStop; i++) {
         CGEventRef e = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, pixelsPerStep);
         CGEventPost(kCGHIDEventTap, e);
         CFRelease(e);
@@ -190,21 +196,24 @@ int main(int argc, char **argv) {
         for (NSRunningApplication *r in NSWorkspace.sharedWorkspace.runningApplications)
             if ([r.bundleIdentifier isEqualToString:@"com.apple.Safari"]) home = r;
         const size_t nOnly = strlen(only);
-        for (unsigned step = 0; [NSDate timeIntervalSinceReferenceDate] - start < seconds; step++) {
-            if (home) { [home activateWithOptions:0]; usleep(400000); }
+        signal(SIGTERM, onStop);
+        signal(SIGINT, onStop);
+        for (unsigned step = 0; !gStop && [NSDate timeIntervalSinceReferenceDate] - start < seconds; step++) {
+            if (home) { [home activateWithOptions:0]; nap(0.4); }
+            if (gStop) break;
             switch (only[step % nOnly] - '0') {
-            case 0: say("mission control (ctrl-up)"); key(kUp, kCGEventFlagMaskControl); sleep(3); key(kEsc, 0); break;
-            case 1: say("app windows (ctrl-down)"); key(kDown, kCGEventFlagMaskControl); sleep(3); key(kEsc, 0); break;
-            case 2: say("space right then left (ctrl-right/left)"); key(kRight, kCGEventFlagMaskControl); sleep(2);
+            case 0: say("mission control (ctrl-up)"); key(kUp, kCGEventFlagMaskControl); nap(3); key(kEsc, 0); break;
+            case 1: say("app windows (ctrl-down)"); key(kDown, kCGEventFlagMaskControl); nap(3); key(kEsc, 0); break;
+            case 2: say("space right then left (ctrl-right/left)"); key(kRight, kCGEventFlagMaskControl); nap(2);
                     key(kLeft, kCGEventFlagMaskControl); break;
             case 3: say("scroll down 6 s"); scroll(mid, -12, 360); break;
-            case 4: say("cmd-tab"); cmdTab(1); sleep(2); cmdTab(1); break;
+            case 4: say("cmd-tab"); cmdTab(1); nap(2); if (!gStop) cmdTab(1); break;
             case 5: say("scroll up 4 s"); scroll(mid, 12, 240); break;
-            case 6: say("notification center (clock)"); click(clock); sleep(3); key(kEsc, 0); break;
-            case 7: say("control center (menu bar)"); click(control); sleep(3); key(kEsc, 0); break;
-            case 8: say("scroll fast down/up"); scroll(mid, -30, 120); scroll(mid, 30, 120); break;
+            case 6: say("notification center (clock)"); click(clock); nap(3); key(kEsc, 0); break;
+            case 7: say("control center (menu bar)"); click(control); nap(3); key(kEsc, 0); break;
+            case 8: say("scroll fast down/up"); scroll(mid, -30, 120); if (!gStop) scroll(mid, 30, 120); break;
             }
-            usleep((useconds_t)(pause * 1e6));
+            nap(pause);
         }
         say("session done");
         return 0;

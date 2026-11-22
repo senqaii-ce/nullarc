@@ -1,0 +1,36 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>E5 B-53 probe</title>
+<style>
+ html,body{margin:0;height:100%;overflow:hidden;background:#111;color:#eee;font:15px -apple-system}
+ #g{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:42vh 58vh;height:100vh;gap:6px}
+ #v,#news{width:100%;height:100%;border:0;display:block}
+ #c{width:100%;height:100%;display:block}
+ #news{grid-column:1/3;background:#fff}
+ #st{position:fixed;right:10px;top:8px;background:#000a;padding:4px 8px;border-radius:6px}
+ #st2{position:fixed;right:10px;top:40px;background:#600a;padding:4px 8px;border-radius:6px}
+</style></head><body>
+<div id="g">
+ <iframe id="v" src="https://www.youtube-nocookie.com/embed/aqz-KE-bpKQ?autoplay=1&mute=1&loop=1&playlist=aqz-KE-bpKQ" allow="autoplay; encrypted-media"></iframe>
+ <canvas id="c"></canvas>
+ <iframe id="news" src="https://en.m.wikipedia.org/wiki/Special:Random"></iframe>
+</div>
+<div id="st"></div><div id="st2"></div>
+<script>
+ const c=document.getElementById('c'),x=c.getContext('2d'),st=document.getElementById('st');let n=0,t0=performance.now(),raf=0,rafAt=0;const st2=document.getElementById('st2');
+ function draw(t){raf++;rafAt=Date.now();c.width=c.clientWidth;c.height=c.clientHeight;
+  for(let i=0;i<40;i++){x.fillStyle=`hsl(${(t/10+i*9)%360},70%,50%)`;
+   x.fillRect((Math.sin(t/700+i)*0.5+0.5)*(c.width-80),(i*13+t/20)%c.height,80,30);}
+  n++;if(t-t0>1000){st.textContent=`canvas ${n} fps · ${new Date().toLocaleTimeString()}`;n=0;t0=t;}
+  requestAnimationFrame(draw);}
+ requestAnimationFrame(draw);
+ // B-53 probe: a timer-driven clock (no rAF) on the panel, and a beacon the local server logs every second
+ // Events over the two cross-origin frames never reach this document; their mouseover / mouseout on the frame element do.
+ const doc=Math.random().toString(36).slice(2,10);let mouseAt=0,mouseType='none',mouseN=0;
+ for(const e of ['mousemove','mouseover','mouseout','mousedown','wheel'])
+  addEventListener(e,()=>{mouseAt=Date.now();mouseType=e;mouseN++;},{capture:true,passive:true});
+ setInterval(()=>{st2.textContent=`timer · ${new Date().toLocaleTimeString()} · rAF ${raf}`;
+  fetch('/beacon?'+new URLSearchParams({doc,ts:Date.now(),raf,rafAt,vis:document.visibilityState,focus:document.hasFocus(),mouseAt,mouseType,mouseN}),{cache:'no-store'}).catch(()=>{});},1000);
+ // the news pane is one full-height page scrolled by real scroll events; every 75 s another page
+ const pages=['https://en.m.wikipedia.org/wiki/Special:Random','https://text.npr.org/','https://news.ycombinator.com/'];let k=0;
+ setInterval(()=>{k++;const u=pages[k%pages.length];document.getElementById('news').src=u+(u.includes('Random')?'?'+Date.now():'');},75000);
+</script></body></html>
