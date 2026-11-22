@@ -2354,3 +2354,26 @@ installed RADV's flags, PTEs not read back).
 What did not run: any submission on the compute queue, every reject path, VMID reuse, host / IOSurface imports,
 concurrent clients, render, sustained load, the accelerated desktop. A PASS of one job does not say that B-54 is gone:
 the earlier long headless loads (E1, E6, E7) were clean on the old driver too.
+
+### Host-import test package (2026-11-22, orch-36b / orch-37): prepared without the GPU, not run
+
+`~/rx16-build/out/headless-import-0b1ea2a-20261122` (SHA-256 of SHA256SUMS 07d63bd2cdaef0f366c6df5557649c806596b4a3e2023f5dd1a8c16bfcce877b),
+pinned to the GPU-off boot 51F6C2C3. Built from the approved compute package; guard, helper, crashwatch, decoder and
+verify.sh unchanged. One bring-up, one compute job whose 16384-byte output is the probe's own pages, then a reboot.
+- import path as read: plugin `newBufferWithBytesNoCopy` (its only fallback is its own logged copy), installed RADV
+  selector 21 with the caller's address (by disassembly, no bounce branch), kext `withAddressRange` + prepare, PTEs from
+  that descriptor's physical segments. The kext writes no flight event for an import.
+- the probe submits only if the plugin log holds both import lines once each, whole, with its pid, address and size,
+  and no other import line; only ENOENT counts as "no STOP". The pages are held to exit (B-60: the deallocator's
+  arguments are not used). A copy, an unclear path or an unseen release within 5 s is INCOMPLETE, with no second attempt.
+- watcher: own process, libSystem only, 512 MiB filled once, wired, read-only, one pass a second: three passes before
+  the bring-up, one before the probe, every pass within 3 s of the one before, one after the last 120 s. A difference
+  (time, offset, expected, first read) stops new work and is FAIL; a lost watcher is INCOMPLETE. Clean covers only that
+  region and time (~3 % of RAM).
+- found while testing: a STOP written in place could be read empty, which turned a difference into INCOMPLETE and could
+  end the watcher before its record; now renamed into place, and a difference wins after any earlier stop.
+- found by orch-37: the probe's own log check took substrings, and a fresh pass could hide the gap before it. Both fixed;
+  orch-37 asked for no further review after passing tests.
+- 82 tests on Python 3.9.6 and 3.15.2 (fake inputs, the packaged probe source on a fake Metal device, the real watcher
+  with injected damage); 46 of 46 broken variants fail by assertion; 140 s watcher rehearsal max gap 1.014 s, no swap;
+  `runner.py check` PASS. None of this touched the GPU.
