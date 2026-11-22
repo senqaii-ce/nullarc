@@ -1001,39 +1001,136 @@ static unsigned gIopLogs = 0;
 #define NVIOP_FAIL(rc, fmt, ...) do { OSAddAtomic64(1, &gCntIopFail); phxflt::event(phxflt::kEvIopFail, __LINE__, (uint64_t)(rc), 0); \
     NVIOPLOG(fmt, ##__VA_ARGS__); return (rc); } while (0)
 
+// IOMemoryDescriptor::prepare() and complete() are not thread-safe on one descriptor (XNU's IOMemoryDescriptor.h). The
+// display pipe's copy sources and NVResource::pageoff take the same IOSurface descriptors, so every such call goes
+// through one lock, held for the call alone (never across a copy). Once made, the lock lives as long as the kext.
+static IOLock *gNVMdPrepLock;
+static IOLock *nvMdPrepLock()
+{
+    IOLock *l = __atomic_load_n(&gNVMdPrepLock, __ATOMIC_ACQUIRE);
+    if (l) return l;
+    IOLock *n = IOLockAlloc();
+    if (!n) return nullptr;
+    if (!OSCompareAndSwapPtr(nullptr, n, (void * volatile *)&gNVMdPrepLock)) IOLockFree(n);
+    return __atomic_load_n(&gNVMdPrepLock, __ATOMIC_ACQUIRE);
+}
+static IOReturn nvMdPrepare(IOMemoryDescriptor *md, IODirection dir)
+{
+    IOLock *l = nvMdPrepLock();
+    if (!l) return kIOReturnNoMemory;   // fail closed: an unserialised prepare could race another
+    IOLockLock(l);
+    const IOReturn r = md->prepare(dir);
+    IOLockUnlock(l);
+    return r;
+}
+static void nvMdComplete(IOMemoryDescriptor *md, IODirection dir)
+{
+    IOLock *l = __atomic_load_n(&gNVMdPrepLock, __ATOMIC_ACQUIRE);   // set by the prepare this completes
+    if (l) IOLockLock(l);
+    md->complete(dir);
+    if (l) IOLockUnlock(l);
+}
+
+// Copied-frame sources (B-47, E23): at a panic (PHYSMAP_PTOV) the panicking CPU's flight slot was in the copy phase,
+// while windows were made and dropped quickly. The cache below used to hand out a bare address: a second transaction
+// could replace that slot, complete() the descriptor and release the map under a copy still reading it. Now each copy
+// holds a reference that keeps the prepared descriptor and the map alive until its last read; the cache lock covers only
+// lookup, replacement and drop. A source never points back at its pipe, so releasing one touches neither the pipe nor
+// its lock. The pipe itself cannot be freed under a lookup: free() runs at its last release, and performTransaction runs
+// on a pipe its caller holds.
+static SInt64 gCntIopSrcMaps, gCntIopSrcBusyEvict;
+
+IOLock *NVDisplayPipe::iopLock()
+{
+    IOLock *l = __atomic_load_n(&fIopLock, __ATOMIC_ACQUIRE);
+    if (l) return l;
+    IOLock *n = IOLockAlloc();
+    if (!n) return nullptr;
+    if (!OSCompareAndSwapPtr(nullptr, n, (void * volatile *)&fIopLock)) IOLockFree(n);
+    return __atomic_load_n(&fIopLock, __ATOMIC_ACQUIRE);
+}
+
+void NVDisplayPipe::iopSrcRelease(NVIopSrcRef *r)
+{
+    if (!r) return;
+    if (OSDecrementAtomic(&r->refs) != 1) return;   // returns the count before the decrement
+    if (r->map) r->map->release();
+    if (r->md)  { nvMdComplete(r->md, kIODirectionNone); r->md->release(); }
+    IOFree(r, sizeof *r);
+}
+
 void NVDisplayPipe::iopDropSources()
 {
+    NVIopSrcRef *drop[kIopSrcSlots];
+    unsigned busy = 0;
+    IOLock *l = __atomic_load_n(&fIopLock, __ATOMIC_ACQUIRE);
+    if (l) IOLockLock(l);
     for (unsigned i = 0; i < kIopSrcSlots; i++) {
-        NVIopSrc *e = &fIopSrc[i];
-        if (e->map) { e->map->release(); e->map = nullptr; }
-        if (e->md)  { e->md->complete(); e->md->release(); e->md = nullptr; }
-        e->id = 0;
+        drop[i] = fIopSrc[i].ref; fIopSrc[i].ref = nullptr;
+        if (drop[i] && __atomic_load_n(&drop[i]->refs, __ATOMIC_ACQUIRE) > 1) busy++;   // a copy still reads it
     }
+    if (l) IOLockUnlock(l);
+    if (busy) OSAddAtomic64(busy, &gCntIopSrcBusyEvict);
+    for (unsigned i = 0; i < kIopSrcSlots; i++) iopSrcRelease(drop[i]);
 }
 
 void NVDisplayPipe::free()
 {
     iopDropSources();
+    if (fIopLock) { IOLockFree(fIopLock); fIopLock = nullptr; }
     IOAccelLegacyDisplayPipe::free();
 }
 
-const void *NVDisplayPipe::iopMapSurface(unsigned id, IOMemoryDescriptor *md, unsigned long long need)
+// The source for one copied frame, with one reference for the caller (iopSrcRelease when its last read is done), or
+// nullptr. A cached source is reused; a new one is prepared and mapped outside the lock and replaces the oldest slot.
+NVDisplayPipe::NVIopSrcRef *NVDisplayPipe::iopMapSurface(unsigned id, IOMemoryDescriptor *md, unsigned long long need, bool *fresh)
 {
-    for (unsigned i = 0; i < kIopSrcSlots; i++)
-        if (fIopSrc[i].md == md && fIopSrc[i].id == id && fIopSrc[i].map)
-            return (fIopSrc[i].map->getLength() >= need) ? (const void *)fIopSrc[i].map->getVirtualAddress() : nullptr;
+    if (fresh) *fresh = false;
+    IOLock *l = iopLock();
+    if (!l) return nullptr;
+    IOLockLock(l);
+    for (unsigned i = 0; i < kIopSrcSlots; i++) {
+        NVIopSrcRef *r = fIopSrc[i].ref;
+        if (r && r->md == md && r->id == id) {
+            if (r->map->getLength() < need) { IOLockUnlock(l); return nullptr; }
+            OSIncrementAtomic(&r->refs);
+            IOLockUnlock(l);
+            return r;
+        }
+    }
+    IOLockUnlock(l);
     if (md->getLength() < need) return nullptr;
-    NVIopSrc *e = &fIopSrc[fIopNext % kIopSrcSlots]; fIopNext++;
-    if (e->map) { e->map->release(); e->map = nullptr; }
-    if (e->md)  { e->md->complete(); e->md->release(); e->md = nullptr; }
-    e->id = 0;
-    if (md->prepare() != kIOReturnSuccess) return nullptr;
+    if (nvMdPrepare(md, kIODirectionNone) != kIOReturnSuccess) return nullptr;
     IOMemoryMap *m = md->map(kIOMapReadOnly);
-    if (!m) { md->complete(); return nullptr; }
-    md->retain(); e->md = md; e->map = m; e->id = id;
-    NVIOPLOG("mapped source surface 0x%x (%llu bytes) into slot %u", id, (unsigned long long)m->getLength(), (fIopNext - 1) % kIopSrcSlots);
-    return (const void *)m->getVirtualAddress();
+    if (!m) { nvMdComplete(md, kIODirectionNone); return nullptr; }
+    if (m->getLength() < need || !m->getVirtualAddress()) { m->release(); nvMdComplete(md, kIODirectionNone); return nullptr; }
+    NVIopSrcRef *r = (NVIopSrcRef *)IOMalloc(sizeof *r);
+    if (!r) { m->release(); nvMdComplete(md, kIODirectionNone); return nullptr; }
+    md->retain();
+    r->md = md; r->map = m; r->id = id; r->refs = 2;   // the cache slot's reference and the caller's
+    IOLockLock(l);
+    r->gen = ++fIopGen;
+    const unsigned slot = fIopNext % kIopSrcSlots; fIopNext++;
+    NVIopSrcRef *old = fIopSrc[slot].ref;
+    fIopSrc[slot].ref = r;
+    const bool busy = old && __atomic_load_n(&old->refs, __ATOMIC_ACQUIRE) > 1;   // its last reader completes it
+    IOLockUnlock(l);
+    if (busy) OSIncrementAtomic64(&gCntIopSrcBusyEvict);
+    iopSrcRelease(old);
+    OSIncrementAtomic64(&gCntIopSrcMaps);
+    if (fresh) *fresh = true;
+    NVIOPLOG("mapped source surface 0x%x (%llu bytes) into slot %u, generation %u", id, (unsigned long long)m->getLength(), slot, r->gen);
+    return r;
 }
+
+// Holds a copy's source reference until performTransaction returns (after the post-copy sample reads).
+struct NVIopSrcHold {
+    NVDisplayPipe::NVIopSrcRef *r = nullptr;
+    NVIopSrcHold() = default;
+    NVIopSrcHold(const NVIopSrcHold &) = delete;
+    NVIopSrcHold &operator=(const NVIopSrcHold &) = delete;
+    ~NVIopSrcHold() { NVDisplayPipe::iopSrcRelease(r); }
+};
 
 IOReturn NVDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *)
 {
@@ -1143,6 +1240,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
 
     const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false, l10r = false;
+    NVIopSrcHold srcHold;   // keeps a surface source prepared and mapped until this function returns
     NVResource *res = OSDynamicCast(NVResource, ro);
     NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
     static SInt32 gIopK6Logs;
@@ -1187,8 +1285,13 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         IOMemoryDescriptor *md = s->getMemoryDescriptor();
         if (!md) NVIOP_FAIL(kIOReturnNoMemory, "surface 0x%x has no memory descriptor", s->getSurfaceID());
         flt.phase(phxflt::kIopCopy | 2); // mapping source pages
-        src = (const volatile unsigned int *)iopMapSurface(s->getSurfaceID(), md, H * P);
-        if (!src) NVIOP_FAIL(kIOReturnVMError, "surface 0x%x would not prepare/map %llu bytes", s->getSurfaceID(), H * P);
+        bool fresh = false;
+        srcHold.r = iopMapSurface(s->getSurfaceID(), md, H * P, &fresh);
+        if (!srcHold.r) NVIOP_FAIL(kIOReturnVMError, "surface 0x%x would not prepare/map %llu bytes", s->getSurfaceID(), H * P);
+        src = (const volatile unsigned int *)srcHold.r->map->getVirtualAddress();
+        // flight record: which source this copy reads (1 newly mapped, 2 cached), its generation, and how many sources
+        // were evicted while a copy still read them
+        phxflt::event(phxflt::kEvIopSrc, s->getSurfaceID(), ((uint64_t)srcHold.r->gen << 8) | (fresh ? 1u : 2u), (uint64_t)__atomic_load_n(&gCntIopSrcBusyEvict, __ATOMIC_RELAXED));
         w = (unsigned)W; h = (unsigned)H; pitch = (unsigned)P;
     } else {
         NVIOP_FAIL(kIOReturnUnsupported, "plane resource %p is not an NVResource with a CPU mapping, and there is no IOSurface", ro);
@@ -1489,6 +1592,8 @@ NVACCEL_CNT(nvaccel_iop_async_refused, gCntIopAsyncRefused, "async swaps NVKMS r
 NVACCEL_CNT(nvaccel_iop_async_drop,    gCntIopAsyncDrop,    "frames dropped because a flip was still in flight past a refresh period");
 static SInt64 gCntIopLate;
 NVACCEL_CNT(nvaccel_iop_late,          gCntIopLate,         "frames kept on the panel because the previous flip had not reached it yet (framebuffer answered busy)");
+NVACCEL_CNT(nvaccel_iop_src_maps,      gCntIopSrcMaps,      "copied-frame sources prepared and mapped (a new cache entry)");
+NVACCEL_CNT(nvaccel_iop_src_busy_evict, gCntIopSrcBusyEvict, "copied-frame sources evicted or dropped while a copy still read them (their complete() waited for that copy)");
 static int gCrcHead = 0;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_crc_head, CTLFLAG_RW | CTLFLAG_LOCKED, &gCrcHead, 0, "b85k-crc: which head debug.nvaccel_crc reads");
 static int nvaccel_crc_sysctl SYSCTL_HANDLER_ARGS;
@@ -1547,6 +1652,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_refused); sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_drop);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_late);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_maps); sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_busy_evict);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h0);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h1);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h2);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h3);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_ok_h4);      sysctl_register_oid(&sysctl__debug_nvaccel_igpu);
@@ -1878,7 +1984,7 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     // normal IOSurfaceLock does on Apple's drivers (the commit marked it pending; see nvmtl_ws_mark_pending)
     nvSurfWaitReady(_ZNK9IOSurface12getSurfaceIDEv(surf));
     IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
-    if (!md || md->prepare(kIODirectionNone) != kIOReturnSuccess) {
+    if (!md || nvMdPrepare(md, kIODirectionNone) != kIOReturnSuccess) {
         gNVSVPageoffFail++;
         ALOG("surfvram pageoff: res %p surface pages could not be wired (md %p) -- family pageoff instead", this, md);
         IOAccelResource2::pageoff(ev, a1, out, a3);
@@ -1944,7 +2050,7 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
         }
         IOFree(pa, pages * sizeof *pa);
     }
-    if (mayUnwire) md->complete(kIODirectionNone);
+    if (mayUnwire) nvMdComplete(md, kIODirectionNone);
     else ALOG("surfvram pageoff: res %p CE copy TIMED OUT -- surface pages stay wired (%llu B)", this, len);
     if (ok) {
         nvSVPend(_ZNK9IOSurface12getSurfaceIDEv(surf), 0);

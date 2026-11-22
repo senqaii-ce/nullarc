@@ -10,6 +10,8 @@ PROGRESS_MAGIC = 0x474f525036325850   # meta[6] from b62: progress block and sub
 BRINGUP_EVENTS = ['?', 'open', 'close', 'submit', 'kill', 'vmfault', 'power', 'adopt',
                   'smu', 'bind', 'hang', 'wdt', 'cc6', 'KTEXT', 'DMA_STOP', 'CTX_HOLD', 'CTX_RECLAIM',
                   'vmfault_owner', 'vmfault_walk_a', 'vmfault_walk_b']
+# phxflight.h: kEvPower 1, kEvFbEvent 2, kEvIopFail 3, kEvResume 4, kEvAliasMap 5, kEvIopSrc 6
+ACCEL_EVENTS = [None, 'power', 'fb_event', 'iop_fail', 'resume', 'alias_map', 'iop_src']
 FAULT_STATES = {0: 'no client', 1: 'live mapping', 2: 'dropped mapping (held)', 3: 'mapping of a freed BO',
                 4: 'unmapped', 5: 'mappings busy'}
 
@@ -58,8 +60,12 @@ def decode(data):
             epoch_us = meta[1] + (ns-meta[0])//1000 if version == 2 and meta[0] else None
             event = {'kind': 'event', 'writer': name, 'sequence': sequence, 'committed': committed,
                      'type_name': (BRINGUP_EVENTS[kind] if name == 'bringup' and kind < len(BRINGUP_EVENTS)
-                                   else 'unknown' if name == 'bringup' else 'accel_event'),
+                                   else 'unknown' if name == 'bringup'
+                                   else ACCEL_EVENTS[kind] if kind < len(ACCEL_EVENTS) and ACCEL_EVENTS[kind] else 'accel_event'),
                      'ns': ns, 'estimated_epoch_us': epoch_us, 'cpu': cpu, 'type': kind, 'a': a, 'b': b, 'c': c}
+            if name == 'accel' and kind == 6:   # B-47: the source a copied frame read (phxflight.h kEvIopSrc)
+                event.update(surface_id=hex(a), generation=b >> 8, source={1: 'new', 2: 'cached'}.get(b & 0xff, 'unknown'),
+                             busy_evictions=c)
             if progress and name == 'bringup' and kind == 3:   # submit: c = queue's completed fence << 1 | gfx
                 event['fence_done'], event['gfx'] = c >> 1, c & 1
             if name == 'bringup' and kind in (18, 19):   # B-54: table entries for the faulting VA

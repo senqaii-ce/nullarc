@@ -21,7 +21,8 @@ static constexpr uint32_t kSlotBase = 0x40000, kEvtBase = 0x50000, kHdrAccel = 0
 // what a slot names
 enum : uint32_t { kVbl = 0x100, kIopCopy = 0x200, kBacklight = 0x300, kRefresh = 0x400, kAlias = 0x500 };
 // event types
-enum : uint16_t { kEvPower = 1, kEvFbEvent = 2, kEvIopFail = 3, kEvResume = 4, kEvAliasMap = 5 };
+// kEvIopSrc: a = surface ID, b = source generation << 8 | kind (1 newly mapped, 2 cached), c = sources evicted while read
+enum : uint16_t { kEvPower = 1, kEvFbEvent = 2, kEvIopFail = 3, kEvResume = 4, kEvAliasMap = 5, kEvIopSrc = 6 };
 struct Slot { uint32_t what, state; uint64_t startNs, count, thread; };   // state 4 = accel
 struct Evt { uint64_t ns; uint16_t cpu, type; uint32_t a; uint64_t b, c; };
 struct HdrAccel { uint64_t hbNs, hbCount, evIdx; };

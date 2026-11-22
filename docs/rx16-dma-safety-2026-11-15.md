@@ -1945,3 +1945,37 @@ repeat of E22 (same configuration, SSE=1 from the experiment file, same load and
 `60 × Δiop_ok / Δphxfb_vbl_n` for each wintest block. If E23 completes clean, without picture damage, and repeats 55–60
 in all five motion blocks, the RX16 one-boot default becomes SSE=1 (an experiment file can still select SSE=0). Next
 priority after that: System Settings time from click to content.
+
+### E23: the SSE repeat panicked after ~6.5 min inside the frame copy; source-lifetime fix for E24 (Claude, orchestrator Codex, 2026-11-22)
+
+Boot `61A1F373-2978-4C21-9658-C70D439AE339`, E22 configuration (SSE=1). E12 mixed load from 00:57:11; the last
+`pipe.log` interval is 01:03:38 (61.0 copies/s, gap1 only), then the machine reset (reset cause `cf9=6`). The next boot
+filed `Kernel-2026-11-22-010412.panic`: `panic(cpu 2): PHYSMAP_PTOV bounds exceeded`, a nested panic, and CPUs 0 and 12
+never answered the debugger NMI. The flight record of that boot (`flight_prev.bin`, SHA-256 c608ba46…, decoded in
+`postboot/flight_decoded.txt`) has the panicking CPU's slot in the display-pipe copy (`kIopCopy|4`, copying pixels)
+and the GPU caught up (gfx fence 98683 of 98683 emitted). So B-47 is not fixed by the leak fix or SSE; SSE only made the
+copy faster, and a crash that earlier came as a watchdog, CF9 or cpu-shutdown reset now came with a panic string.
+
+**Orchestrator (Codex):** the display-pipe copy is the first target, but that the source is released early is not
+proven. Until then the copy's source must be provably alive for the whole copy. **Fix (PhxAccel UUID
+`5C2F6F29-8CEF-38AA-A33D-E9BA49224A9A`, installed into the Aux KC 2026-11-22 05:24, old kext and KC backed up):**
+- each cached source (IOSurface descriptor, its prepare and its read-only map) is now a reference-counted record
+  (`NVIopSrcRef`); the four cache slots hold one reference and the copy in `performTransaction` holds another through an
+  RAII guard (`NVIopSrcHold`) until return, i.e. past the copy, the `sfence` and the post-copy samples. Evicting or
+  dropping a source while a copy reads it only drops the slot's reference; the last holder unmaps, completes and
+  releases. A slot lock (`fIopLock`) guards the slots only and is never held across a copy;
+- `prepare()`/`complete()` on a descriptor are serialized by one global lock (`nvMdPrepare`/`nvMdComplete`), used by the
+  source cache and by `NVResource::pageoff`, since XNU says they are not thread-safe;
+- a map shorter than the frame or with a zero address is unmapped and completed, never cached;
+- counters `debug.nvaccel_iop_src_maps` (new source maps) and `debug.nvaccel_iop_src_busy_evict` (a source evicted or
+  dropped while a copy still held it) and a flight event `iop_src` (6: surface ID, generation, new/cached, busy
+  evictions) per copied surface frame;
+- `kinst.sh` now publishes only after kmutil succeeds, every wanted bundle is in the candidate, the candidate's PhxAccel
+  UUID matches `PHXACCEL_UUID` and the old collection is backed up byte for byte.
+
+Test `tests/phxaccel/test_iop_source.py` compiles the real methods from the source against fakes (real mutexes,
+atomics, ThreadSanitizer): new/cached sources, eviction and drop under a reader, every failure path, a release after
+the pipe's lock is freed, and 8 threads × 400 copies with an overlap detector on prepare/complete; passed, no TSan
+reports. **E24** = E21 exactly (SSE=0), same mixed load; it starts only with the new UUID loaded and
+`nvaccel_iop_src_maps > 0`, and records `src_maps` / `src_busy_evict` at the start and every 5 s. A rising
+`busy_evict` confirms that a source with a live reader was evicted, i.e. the old code could unmap under a copy.

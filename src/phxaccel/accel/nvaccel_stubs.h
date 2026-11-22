@@ -149,11 +149,19 @@ public:
     bool     isTransactionComplete(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
     void     free() APPLE_KEXT_OVERRIDE;
     enum { kIopSrcSlots = 4 };
-    struct NVIopSrc { unsigned id; IOMemoryDescriptor *md; IOMemoryMap *map; } fIopSrc[kIopSrcSlots];
+    // A copied frame's source: the surface's prepared descriptor and its kernel map, kept together by a count of holders
+    // (the cache slot and each copy reading it). A slot replaced or dropped while a copy still reads it leaves the
+    // complete() to that copy's release, so the pages stay prepared and mapped until the last read (B-47, E23).
+    struct NVIopSrcRef { IOMemoryDescriptor *md; IOMemoryMap *map; unsigned id; uint32_t gen; volatile SInt32 refs; };
+    struct NVIopSrc { NVIopSrcRef *ref; } fIopSrc[kIopSrcSlots];
     unsigned fIopNext;
     uint64_t fIopVblSeq;   // PhxFB's VBL tick count when the last frame was copied (debug.nvaccel_iop_vsync)
-    const void *iopMapSurface(unsigned id, IOMemoryDescriptor *md, unsigned long long need);
-    void        iopDropSources();
+    IOLock  *fIopLock;     // guards fIopSrc and fIopNext (lookup, replacement, drop); never held across a copy
+    uint32_t fIopGen;      // generation of the newest mapped source, for the flight record
+    IOLock      *iopLock();
+    NVIopSrcRef *iopMapSurface(unsigned id, IOMemoryDescriptor *md, unsigned long long need, bool *fresh);
+    static void  iopSrcRelease(NVIopSrcRef *r);
+    void         iopDropSources();
 };
 OSDefineMetaClassAndStructors(NVDisplayPipe, IOAccelLegacyDisplayPipe)
 class NVGLContext : public IOAccelGLContext2 {
