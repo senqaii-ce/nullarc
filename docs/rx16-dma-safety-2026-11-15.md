@@ -2140,3 +2140,47 @@ the four, every refusal still counts in `debug.phx_fence_rejects`.
   (UUID 0558AFDE-363F-3FAF-BED9-B80157EC55B0), warnings and imports as the unpatched build.
 - limits: the 4096-event ring can overwrite early refusals; the kext's own text view (`debug.phx_flight_prev`) names
   types up to 16 only, so decode the raw record with tools/phxctl/decode_flight.py.
+
+### B-54 MTYPE audit of host imports (2026-11-22, orch-24; static, nothing changed)
+
+Sources: this repository at 0001984; Linux v6.12 (`~/rx16-build/out/amdgpu-v6.12-ref-20261122`); Mesa f5cb8ee and libdrm
+2.4.123 (`~/rx16-build/out/mesa-f5cb8ee-ref-20261122`). The installed RADV (UUID 30853611-A5F6-358B-A958-9EFBABDF75C1)
+was disassembled, as the Cobalt64 patches it was built with are not on this machine. Values are the PTE without address
+and fragment bits. "0xe" = READABLE | WRITEABLE | EXECUTABLE, MTYPE field DEFAULT.
+
+| Path | Entry | Requested | Ours: final PTE | MTYPE | SNOOPED | Linux v6.12 equivalent | MTYPE | SNOOPED | Equivalence |
+|---|---|---|---|---|---|---|---|---|---|
+| A no-copy Shared, or Managed < 1 MiB | NVMTLDevice_contract.m:56 | 0xe | 0x0004000000000077 | 4 | 1 | userptr, 0x77 | 0 | 1 | determined, for anonymous memory |
+| B no-copy Managed >= 1 MiB: the caller's pages as shadow (or as the buffer when the second allocation fails, :53) | NVMTLDevice_contract.m:46 | 0xe | 0x0004000000000077 | 4 | 1 | userptr, 0x77 | 0 | 1 | determined, for anonymous memory |
+| C A or B over file-backed memory | same | 0xe | 0x0004000000000077 if prepare() accepts it | 4 | 1 | none: ANONONLY refuses a VMA with a file (EPERM) | - | - | **OPEN: no equivalent** |
+| D IOSurface, linear image over its pages | NVMTLDevice.m:934-935 | 0xe, one mapping (the image binds the same memory, nvmtl_vk.c:7568) | 0x0004000000000077 | 4 | 1 | as userptr 0x77; as a dma-buf or native BO it follows that BO's flags | 0 or 3 | 1 or 0 | **OPEN: no single Linux equivalent** |
+| E IOSurface, private image + GPU copy over its pages | NVMTLDevice.m:942, 981 | 0xe for the pages | 0x0004000000000077 | 4 | 1 | as D | 0 or 3 | 1 or 0 | **OPEN: as D** |
+| F IOSurface multi-plane / unaligned / refused import | NVMTLDevice.m:966-983 | the surface's pages are not mapped (CPU copies) | none for the surface | - | - | - | - | - | not a host import |
+| G no-copy refused import (copy) or NULL pointer | NVMTLDevice_contract.m:60, :27 | the pages of the caller are not mapped | none for the caller | - | - | - | - | - | not a host import |
+| H IOSurface "family VRAM" | NVMTLDevice.m:946-960 | - | - | - | - | - | - | - | unreachable: `nvmtl_nvk_stage_import` is absent from the installed RADV (nvmtl_vk.c:1920) |
+
+Our chain, the same for A-E:
+1. nvmtl_vk.c:1463-1466: VkImportMemoryHostPointerInfoEXT.
+2. Mesa radv_amdgpu_bo.c:836 calls va_op with bo_flags 0; :41-47 gives 0xe. Installed binary: `movl $0xe, %r9d` in
+   `radv_amdgpu_winsys_bo_from_ptr`; `acd_kext_gem_va` copies the operation/flags qword unchanged to selector 5.
+3. PhxBringup.cpp:3984 imports with kIODirectionInOut; :3989 wires it.
+4. :4077 stores the flags in the map record; :4079 calls vmMap **without them**.
+5. :2447 writes `pa | kPteSysFlags`; :1968 is 0x77 | 4 << 48. It is the only place that writes a valid leaf PTE.
+
+Linux chain, userptr:
+1. libdrm amdgpu_bo.c:581 ANONONLY | REGISTER | VALIDATE; amdgpu_ttm.c:722-724 refuses file-backed VMAs.
+2. amdgpu_gem.c:445-446 creates the BO with flags 0; amdgpu_ttm.c:1117 makes it ttm_cached.
+3. amdgpu_gem.c:692-694 -> gmc_v11_0.c:437-452: DEFAULT -> MTYPE_NC = 0 (navi10_enum.h:285).
+4. amdgpu_vm.c:1205 -> amdgpu_ttm.c:1354-1355 SNOOPED; :1379 adds the GART default MTYPE_UC | EXECUTABLE.
+5. amdgpu_vm.c:1244 -> gmc_v11_0.c:484-488 replaces EXECUTABLE and MTYPE with the mapping's (so 0, not UC). :501-504
+   would force UC only for COHERENT / EXT_COHERENT / UNCACHED BOs; a userptr BO has none of them.
+6. amdgpu_vm_pt.c:700-742: gmc_v11 has no override_vm_pte_flags, so MTYPE stays 0.
+
+Result:
+- for anonymous no-copy memory the only differing PTE field is MTYPE: ours 4 (C_RW_S), Linux 0 (C_RW_US). SNOOPED,
+  SYSTEM, VALID, R, W, X are equal;
+- for IOSurface and file-backed memory Linux has no single equivalent (rows C, D, E): no target value follows from it;
+- vmMap drops every requested flag. Imports lose nothing today except DEFAULT -> 0. For other BOs a requested UC
+  (GL2_BYPASS, 0x80 in the installed RADV) or a read-only mapping (WRITEABLE absent) becomes MTYPE 4 and writable;
+- not shown: that 4 is wrong on this hardware or causes B-54. Runtime flags were not captured; the plugin was read from
+  the source, not from the installed binary (md5 b7ef9312418538bafa32e4fdd94585e4).
