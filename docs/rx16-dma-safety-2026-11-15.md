@@ -2412,3 +2412,5 @@ first package without `-r2` is superseded). One accelerated desktop boot of 0b1e
 
 First backup attempt for E25 (2026-11-22 16:45:20 - 16:47:01): **failed**, B-64 (USB host system error, volume lost
 mid-write). No verification record was written, so E25's check still refuses. Nothing was installed or armed.
+orch-40: one retry on that stick (another port, screen awake), verified only after eject + replug + read-back against the
+source hashes; B-64 alone does not block E25. Package r2 resealed with that backup tool (21 tests, manifest da3d5aabab964b5c3b476945a71e368c58b3a0bab28505ca0cf3147fcd324a7e).
