@@ -2394,14 +2394,18 @@ It shows one host-import job without a fault and no change in the watched region
 not show that B-54 is gone: the corruption was only ever seen under the accelerated desktop, which has not been run on
 0b1ea2a. The owner asked on 2026-11-22 to stop adding headless tests and get to an on-screen test.
 
-### E25 on-screen test package (2026-11-22, orch-38): prepared, not installed, not armed
+### E25 on-screen test package (2026-11-22, orch-38 / orch-39): prepared, not installed, not armed
 
-`~/rx16-build/out/screen-e25-0b1ea2a-20261122`. One accelerated desktop boot of 0b1ea2a with E24's display settings, at
-most 30 min of E20's storm plus some real input, owner watching; it always ends in a reboot to the GPU-off boot.
-- stops: 512 MiB watcher, eight counters, kernel log, both report directories, WindowServer pid, frames, the owner.
-- three independent ends: the runner, its guard process, and a 40 min timer in phxboot that only a one-shot boot arms
-  (`tools/phxctl/phxboot.sh`; the installed copy is unchanged until the owner agrees to install it).
-- preconditions: a verified backup of the owner's important files and of the commits on another disk (this Mac has no
-  backup), a short review, the owner's explicit consent. A clean run is recorded as "30 dakikada bozulma gözlenmedi",
-  not as fixed.
-- rehearsed without the GPU: 12 tests of the stops plus 24 of the boot script.
+`~/rx16-build/out/screen-e25-r2-0b1ea2a-20261122` (SHA-256 of SHA256SUMS 6d207092c6b8a1c1fb610757f3440e4bc00f9a9dcc8388a3964d3bf7ed9bb6fa; the
+first package without `-r2` is superseded). One accelerated desktop boot of 0b1ea2a with E24's display settings: up to
+30 min of the owner's normal use from "Hazır", no synthetic input, always ended by a reboot to the GPU-off boot.
+- stops: 512 MiB watcher, eight counters, kernel log, both report directories, WindowServer pid, a gap over 5 s in the
+  observation, the owner. A static screen is recorded, not a stop.
+- three independent ends: the runner (only on a verified E25 boot), its guard process, and phxboot's one-shot timer
+  (8 min without "Hazır", else 40 min; no GPU before its child answers). The root script is installed only with the
+  owner's consent and restored afterwards with its digest checked.
+- preconditions: a read-back-verified backup on another disk of the folders the owner chooses, every commit and the
+  uncommitted work (this Mac had none), then the owner's explicit consent. A clean run is recorded as
+  "30 dakikada bozulma gözlenmedi", not as fixed.
+- orch-39 found four defects in the first package (automated load, timer reported success early, wall clock and weak
+  post, an empty backup record passed); fixed, no further review asked. Rehearsed without the GPU: 19 + 26 tests.

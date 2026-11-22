@@ -3,6 +3,7 @@ from pathlib import Path
 import os,signal,subprocess,tempfile,time,unittest
 ROOT=Path(__file__).resolve().parents[2]
 SCRIPT=(ROOT/'tools/phxctl/phxboot.sh').read_text()
+SCRIPT=SCRIPT.replace('READY=/Users/Shared/rx16-desktop-ready','READY="$TEST_ROOT/ready"')
 SCRIPT=SCRIPT.replace('LOG=/var/log/phxboot.log; MARK=/var/db/phxboot.pending;', 'LOG="$TEST_ROOT/phxboot.log"; MARK="$TEST_ROOT/pending";')
 SCRIPT=SCRIPT.replace('ALLOW=/Library/GPUBundles/nvmtl-allow.txt; DR=/Library/Logs/DiagnosticReports', 'ALLOW="$TEST_ROOT/allow"; DR="$TEST_ROOT/reports"')
 MOCK='''#!/bin/bash
@@ -146,7 +147,7 @@ class DesktopOnceTests(unittest.TestCase):
   self.assertNotIn('nvram phxfb-boot=1',self.calls())
  def test_time_limit_is_armed_before_any_gpu_operation(self):
   self.assertEqual(self.run_script().returncode,0)
-  c=self.calls();self.assertLess(c.index('perl '),c.index('GPU '));self.assertIn(' 2400',c[c.index('perl '):c.index('GPU ')])
+  c=self.calls();self.assertLess(c.index('perl '),c.index('GPU '));self.assertIn(' 2400 480 ',c[c.index('perl '):c.index('GPU ')])
   self.assertIn('time limit armed',(self.r/'phxboot.log').read_text())
  def test_no_time_limit_means_no_gpu(self):
   self.run_script(NO_TIMER='1')
@@ -154,18 +155,30 @@ class DesktopOnceTests(unittest.TestCase):
  def test_no_time_limit_outside_a_one_shot(self):
   self.run_script(once=False)
   self.assertNotIn('perl ',self.calls())
- def test_time_limit_reboots_after_the_script_and_its_group_are_gone(self):
+ def real_timer(self,ready,script=lambda s:s):
   (self.r/'bin/perl').unlink()               # the real perl
-  (self.r/'run.sh').write_text(SCRIPT.replace('ONCE_LIMIT=2400','ONCE_LIMIT=3'))
+  (self.r/'run.sh').write_text(script(SCRIPT.replace('ONCE_LIMIT=2400; READY_LIMIT=480','ONCE_LIMIT=6; READY_LIMIT=2')))
+  (self.r/'ready').write_text('stale: from an earlier run')
   (self.g/'phxboot-desktop-once').touch()
   env={**os.environ,'TEST_ROOT':str(self.r),'PHX_GPU_DIR':str(self.g),'PATH':str(self.r/'bin')+':/usr/bin:/bin'}
   p=subprocess.Popen(['/bin/bash',str(self.r/'run.sh')],env=env,start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-  self.assertEqual(p.wait(timeout=3),0)
-  self.assertNotIn('shutdown -r now',self.calls())
+  code=p.wait(timeout=9);begun=time.time()
+  if ready:(self.r/'ready').touch()
   try:os.killpg(p.pid,signal.SIGKILL)        # what launchd does when the job exits
   except (ProcessLookupError,PermissionError):pass
-  end=time.time()+8
-  while time.time()<end and 'shutdown -r now' not in self.calls():time.sleep(0.1)
+  return code,begun
+ def rebooted_after(self,begun,limit=12):
+  while time.time()<begun+limit and 'shutdown -r now' not in self.calls():time.sleep(0.1)
   self.assertIn('shutdown -r now',self.calls())
   time.sleep(0.3)
+  return time.time()-0.3-begun
+ def test_without_a_ready_owner_it_reboots_early(self):
+  code,begun=self.real_timer(False)
+  self.assertEqual(code,0);self.assertLess(self.rebooted_after(begun),4)
+ def test_with_a_ready_owner_it_runs_to_the_limit(self):
+  code,begun=self.real_timer(True)
+  self.assertEqual(code,0);self.assertGreater(self.rebooted_after(begun),3.5)
+ def test_no_gpu_before_the_timer_answers(self):
+  self.real_timer(False,lambda s:s.replace('my $s = setsid();','my $s = -1;'))
+  self.assertNotIn('GPU ',self.calls());self.assertIn('shutdown -r now',self.calls())
 if __name__=='__main__':unittest.main()

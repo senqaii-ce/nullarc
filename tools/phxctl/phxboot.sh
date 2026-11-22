@@ -38,14 +38,21 @@ m2_fail() {
 }
 # PhxAMDFB comes from the Aux KC, which loads well after PhxBringup: wait for the panel's framebuffer (PhxAMDFB, or
 # IONDRV when PhxAMDFB was not armed) before telling which one took it
-ONCE_LIMIT=2400; TIMER=0
+ONCE_LIMIT=2400; READY_LIMIT=480; TIMER=0
+READY=/Users/Shared/rx16-desktop-ready      # the test runner makes it when the owner is ready; removed at each one-shot
 # In a session of its own: launchd ends this job's process group when the script exits, the timer must survive that.
-# It counts seconds instead of reading the clock, which is often set during the boot.
+# It reports success only once it is in that session. It counts seconds instead of reading the clock, which is often set
+# during the boot, and ends the boot at READY_LIMIT without a READY file, else at ONCE_LIMIT.
 once_timer() {
-    perl -e 'use POSIX qw(setsid); my $n = shift; defined(my $p = fork) or exit 1; exit 0 if $p;
-             setsid(); $| = 1; sleep 1 for 1..$n;
+    perl -e 'use POSIX qw(setsid); my ($n, $wait, $file) = @ARGV; pipe(my $r, my $w) or exit 1;
+             defined(my $p = fork) or exit 1;
+             if ($p) { close $w; $SIG{ALRM} = sub { exit 1 }; alarm 5; exit((<$r> // "") eq "ready\n" ? 0 : 1) }
+             close $r; my $s = setsid(); (defined $s && $s > 0) or exit 1;
+             $| = 1; print $w "ready\n"; close $w or exit 1;
+             for my $i (1..$n) { sleep 1; last if $i >= $wait && !-e $file }
              print "one-boot time limit reached: rebooting\n"; system("sync &");
-             for (1..10) { exit 0 if system("shutdown", "-r", "now") == 0; sleep 10 }' "$ONCE_LIMIT" </dev/null
+             for (1..10) { exit 0 if system("shutdown", "-r", "now") == 0; sleep 10 }' \
+        "$ONCE_LIMIT" "$READY_LIMIT" "$READY" </dev/null
 }
 wait_fb() { for i in $(seq 1 90); do ioreg -rc IOFramebuffer -d0 | grep -q 'class ' && break; sleep 1; done; }
 if [ -e "$ONCE" ]; then
@@ -56,7 +63,8 @@ if [ -e "$ONCE" ]; then
     rm "$ONCE" || exit 1
     sync
     echo "one-boot desktop test: startup stays disabled for subsequent boots"
-    once_timer && { TIMER=1; echo "one-boot time limit armed: reboot in $ONCE_LIMIT s"; }
+    rm -f "$READY" && [ ! -e "$READY" ] && once_timer &&
+        { TIMER=1; echo "one-boot time limit armed: reboot in $ONCE_LIMIT s, in $READY_LIMIT s if nobody is ready"; }
 elif [ -e "$OFF" ]; then
     echo "kill switch present: built-in probes only, no GPU initialization"
     apps_only || exit 1
