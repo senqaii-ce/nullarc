@@ -2409,3 +2409,6 @@ first package without `-r2` is superseded). One accelerated desktop boot of 0b1e
   "30 dakikada bozulma gözlenmedi", not as fixed.
 - orch-39 found four defects in the first package (automated load, timer reported success early, wall clock and weak
   post, an empty backup record passed); fixed, no further review asked. Rehearsed without the GPU: 19 + 26 tests.
+
+First backup attempt for E25 (2026-11-22 16:45:20 - 16:47:01): **failed**, B-64 (USB host system error, volume lost
+mid-write). No verification record was written, so E25's check still refuses. Nothing was installed or armed.
