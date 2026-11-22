@@ -2079,3 +2079,38 @@ Differences from Linux, none shown to cause B-54:
 
 Defect found (B-60): `-[NVMTLBuffer dealloc]` retires the buffer, which zeroes `_b` for imported memory, and only then
 calls the caller's deallocator with `_b.map` / `_b.size`: a no-copy import's deallocator gets (NULL, 0).
+
+### B-54 RAM check on the firmware framebuffer (2026-11-22 07:56:55 - 08:56:57, boot 14B344D0)
+
+`~/rx16-build/out/ramcheck-fwfb-20261122`, d5ea40d, seed 1795330615538805000: 3170 MiB of 16 GiB, 8 threads, 3600 s.
+CLEAN: 8965 passes, 29 800 721 809 408 bytes verified, no difference, swap 0 and pressure 1 in every pass line, exit 0,
+no new crash report or signal exit (crashwatch), no matching kernel corruption / machine-check line. The same kernel
+query does find the 06:32:34.454 "Text page corruption" lines.
+
+What it does not show: the other ~81% of RAM, the memory controller under GPU load, or that H2 is false. It covers only
+the pages this process held and a CPU-only load.
+
+### B-54 audit, second pass: saved fences, VMID reuse, submit packets (Claude, 2026-11-22; read-only, no fix applied)
+
+Saved flight records of E17, E23 and the 06:32 step run (11 884 submit events, all on gfx):
+- `fence_done` is never ahead of its submission, never goes back and is always a submitted sequence. Only the read
+  made at submission is recorded, not the reads that authorize a release, so this does not clear the fence path;
+- the saved windows are short (24.7 / 13.4 / 33.2 s). In them one context submits (ctx 1), apart from three submissions
+  of ctx 2 after the 06:32 hang, so no submission there could have taken another context's VMID before the hang.
+  VMID binds are not recorded and earlier time is not covered;
+- 06:32: 360723 (ctx 1, VMID 8) submitted 33.502, when 360722 had finished; it never completed.
+  The first crash on the damaged text is 34.454, 0.95 s later; CTX_HOLD 35.720; kill 36.959. The order does not say
+  which is the cause.
+
+Code read: submit, free, GEMVA and host import of one client are serialized by the client lock, so free cannot miss
+that client's `lastSeq` update; only vmFlushTlb uses invalidation engine 17 in PhxBringup.
+
+Against v6.12 sources (`~/rx16-build/out/amdgpu-v6.12-ref-20261122`, SHA256 there), beyond the first pass:
+5. no FRAME_CONTROL start/end around a gfx job's IBs (Linux `emit_frame_cntl`, every job);
+6. the ring is not padded to the 256-dword fetch size before the wptr update (`amdgpu_ring_commit`, align_mask 0xff:
+   "We pad to match fetch size");
+7. no HDP flush before a direct TLB invalidation and no HDP flush packet before the IBs (gpuSubmit flushes HDP by MMIO);
+8. the root page-table address has no SNOOPED bit (`c.phys | 3`), the lower PDEs have it (`| 7`). Linux sets it for
+   cached page-table memory. The tables are clflushed after CPU writes.
+MTYPE confirmed from the headers: gfx11 `map_mtype` can return only 0, 1, 2 or 3; 4 is a defined encoding (C_RW_S).
+None of these is shown to cause B-54.
