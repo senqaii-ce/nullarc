@@ -2315,7 +2315,7 @@ invalidation happens with the GPU off.
 
 ### Headless compute test package (2026-11-22, orch-32): prepared, not run
 
-`~/rx16-build/out/headless-compute-0b1ea2a-20261122` (manifest SHA-256 fec1bc4439e63cd2a40fcafdede5b3cc0ccb9ed0212539546af9e0640d37c522), pinned to boot 3A7AB012 and the installed
+`~/rx16-build/out/headless-compute-0b1ea2a-20261122` (manifest SHA-256 08e8a2cbb6e92e60f0d16af4590a4fc3672197a67b4518b4f0ad2a3b5faac184), pinned to boot 3A7AB012 and the installed
 tool / plugin hashes.
 - `runner.py check`: read-only (passed). `run`: preflight, observer, one `rx16_headless_test.py --run`, one argument-less
   mtlprobe, 120 s of 1 Hz counters, kernel corruption lines and new reports, at most 600 s; the first deviation stops new
@@ -2325,6 +2325,10 @@ tool / plugin hashes.
   closed by it; addresses are reused, so opens and closes pair in order); only verified samples count, by when they began;
   the guard starts nothing after a STOP; the allow list is restored only on a verified GPU-off boot from a matching
   backup; unreadable report directories and failed reboot commands are reported (also fixed in tools/phxctl/crashwatch.py).
-- 41 tests with a fake machine, 20 of 20 rounds on two pythons, 12 broken variants caught; the probe judge accepts eight
+- orch-34: a submission is the probe's only when its client is the only one open then; post needs a read, valid, different
+  boot UUID before it writes. The bring-up flight ring holds 4096 events and SMU telemetry writes 4 a second, so it is
+  full 17 min after boot: instead of refusing a wrapped ring, the runner takes a registry census (0 native clients) just
+  before mtlprobe and the judge requires a record reaching back to before the run.
+- 47 tests with a fake machine, 20 of 20 rounds on two pythons, 12 broken variants caught; the probe judge accepts eight
   saved real outputs; the flight judge passes the clean 11-21 headless record and fails the 06:32 one.
 - A PASS would show one compute job with the desktop off, not that B-54 is gone.
