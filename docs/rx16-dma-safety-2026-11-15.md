@@ -2286,11 +2286,12 @@ cause of B-54.
 
 ### Install package for 0b1ea2a (2026-11-22, orch-29..30): prepared, not installed
 
-`~/rx16-build/out/phx-install-0b1ea2a-20261122` (manifest SHA-256 5a5e6d1b585e12fca62c96e39c6c36e9bcd2fa09164c58fdec0e3ab2865476c7). The build in
+`~/rx16-build/out/phx-install-0b1ea2a-20261122` (manifest SHA-256 a7b3f4c6148e3d00422f91f991cfada1a18bfd8f94d830a69f9e8071fc1d676b). The build in
 `phxbringup-candidate-0b1ea2a` is unsigned (build.sh does not sign) and is not the package to install; the package is
 ad-hoc signed, same UUID 58E1B338-FF0E-3A20-84C7-64EA2D303EBC, binary SHA-256
 92617d14dffbff6bae919fde1fef0edf7310d550438724bb0fcb30581ed664d3.
 - `run.sh check|apply|rollback`, `verify.sh after|before`, `ROLLBACK.txt` (for a Tahoe that does not boot: two folder
   renames from CachyOS). Replaces EFI/OCT-SLEEP/Kexts/PhxBringup.kext only; the 6C550A97 build stays as PBWALK63.
-- tests: installer 14 (APFS and a FAT32 image), scripts 16 with fake commands. The ESP was not mounted.
+- orch-31: reserved directory names compare without case (FAT32).
+- tests: installer 15 (APFS and a FAT32 image), scripts 16 with fake commands. The ESP was not mounted.
 - EFI write and reboot need the user's explicit consent; a GPU test needs a separate one.
