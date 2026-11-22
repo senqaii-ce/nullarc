@@ -1,6 +1,6 @@
 """Run the actual boot script against fake commands and an isolated filesystem."""
 from pathlib import Path
-import os,subprocess,tempfile,unittest
+import os,signal,subprocess,tempfile,time,unittest
 ROOT=Path(__file__).resolve().parents[2]
 SCRIPT=(ROOT/'tools/phxctl/phxboot.sh').read_text()
 SCRIPT=SCRIPT.replace('LOG=/var/log/phxboot.log; MARK=/var/db/phxboot.pending;', 'LOG="$TEST_ROOT/phxboot.log"; MARK="$TEST_ROOT/pending";')
@@ -24,6 +24,7 @@ case "$name" in
     *) echo 1 ;;
    esac ;;
  pgrep) [[ "$*" == *-qx* ]] || echo 203 ;;
+ perl) [[ "${NO_TIMER:-0}" != 1 ]] ;;
  sleep) [[ "$1" != 15 || "${LATE_REPORT:-0}" == 1 ]] ;;
  ls)
    n=0; [[ -f "$TEST_ROOT/ls-count" ]] && n=$(cat "$TEST_ROOT/ls-count")
@@ -45,7 +46,7 @@ class DesktopOnceTests(unittest.TestCase):
    path.parent.mkdir(parents=True,exist_ok=True)
    path.write_bytes(b'fixture')
   (self.r/'run.sh').write_text(SCRIPT)
-  for name in ['ioreg','sysctl','pgrep','sleep','ls','nvram','shutdown','sync']:
+  for name in ['ioreg','sysctl','pgrep','sleep','ls','nvram','shutdown','sync','perl']:
    p=self.r/'bin'/name;p.write_text(MOCK);p.chmod(0o755)
   for p in [self.g/'full.sh',self.g/'phxctl/mesboot']:
    p.write_text('#!/bin/bash\necho "GPU '+p.name+' $*" >> "$TEST_ROOT/calls"\n');p.chmod(0o755)
@@ -143,4 +144,28 @@ class DesktopOnceTests(unittest.TestCase):
   self.run_script(LATE_REPORT='1')
   self.assertIn('shutdown -r now',self.calls());self.assertIn('-WindowServer',(self.r/'allow').read_text())
   self.assertNotIn('nvram phxfb-boot=1',self.calls())
+ def test_time_limit_is_armed_before_any_gpu_operation(self):
+  self.assertEqual(self.run_script().returncode,0)
+  c=self.calls();self.assertLess(c.index('perl '),c.index('GPU '));self.assertIn(' 2400',c[c.index('perl '):c.index('GPU ')])
+  self.assertIn('time limit armed',(self.r/'phxboot.log').read_text())
+ def test_no_time_limit_means_no_gpu(self):
+  self.run_script(NO_TIMER='1')
+  self.assertNotIn('GPU ',self.calls());self.assertIn('shutdown -r now',self.calls())
+ def test_no_time_limit_outside_a_one_shot(self):
+  self.run_script(once=False)
+  self.assertNotIn('perl ',self.calls())
+ def test_time_limit_reboots_after_the_script_and_its_group_are_gone(self):
+  (self.r/'bin/perl').unlink()               # the real perl
+  (self.r/'run.sh').write_text(SCRIPT.replace('ONCE_LIMIT=2400','ONCE_LIMIT=3'))
+  (self.g/'phxboot-desktop-once').touch()
+  env={**os.environ,'TEST_ROOT':str(self.r),'PHX_GPU_DIR':str(self.g),'PATH':str(self.r/'bin')+':/usr/bin:/bin'}
+  p=subprocess.Popen(['/bin/bash',str(self.r/'run.sh')],env=env,start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+  self.assertEqual(p.wait(timeout=3),0)
+  self.assertNotIn('shutdown -r now',self.calls())
+  try:os.killpg(p.pid,signal.SIGKILL)        # what launchd does when the job exits
+  except (ProcessLookupError,PermissionError):pass
+  end=time.time()+8
+  while time.time()<end and 'shutdown -r now' not in self.calls():time.sleep(0.1)
+  self.assertIn('shutdown -r now',self.calls())
+  time.sleep(0.3)
 if __name__=='__main__':unittest.main()

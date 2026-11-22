@@ -2393,3 +2393,15 @@ verify.sh unchanged. One bring-up, one compute job whose 16384-byte output is th
 It shows one host-import job without a fault and no change in the watched region (~3 % of RAM) for that time. It does
 not show that B-54 is gone: the corruption was only ever seen under the accelerated desktop, which has not been run on
 0b1ea2a. The owner asked on 2026-11-22 to stop adding headless tests and get to an on-screen test.
+
+### E25 on-screen test package (2026-11-22, orch-38): prepared, not installed, not armed
+
+`~/rx16-build/out/screen-e25-0b1ea2a-20261122`. One accelerated desktop boot of 0b1ea2a with E24's display settings, at
+most 30 min of E20's storm plus some real input, owner watching; it always ends in a reboot to the GPU-off boot.
+- stops: 512 MiB watcher, eight counters, kernel log, both report directories, WindowServer pid, frames, the owner.
+- three independent ends: the runner, its guard process, and a 40 min timer in phxboot that only a one-shot boot arms
+  (`tools/phxctl/phxboot.sh`; the installed copy is unchanged until the owner agrees to install it).
+- preconditions: a verified backup of the owner's important files and of the commits on another disk (this Mac has no
+  backup), a short review, the owner's explicit consent. A clean run is recorded as "30 dakikada bozulma gözlenmedi",
+  not as fixed.
+- rehearsed without the GPU: 12 tests of the stops plus 24 of the boot script.

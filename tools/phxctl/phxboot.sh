@@ -6,7 +6,8 @@
 # turns itself off and leaves PhxAMDFB off (the marker survives a hang); WindowServer crashing 3 times in 90 s is taken
 # off the GPU; NVRAM phxfb-boot is armed again only after a good M2 boot and only while $G/phxboot-m2 exists.
 # Kill switch: the file $G/phxboot-off. A phxboot-desktop-once request overrides it
-# for one attempt only, retains OFF, allows only WindowServer/probes and never rearms NVRAM.
+# for one attempt only, retains OFF, allows only WindowServer/probes and never rearms NVRAM. That boot also ends by
+# itself after ONCE_LIMIT seconds, whether or not a test runner ever starts.
 G=${PHX_GPU_DIR:-/Users/Shared/gpu}
 LOG=/var/log/phxboot.log; MARK=/var/db/phxboot.pending; OFF=$G/phxboot-off
 ONCE=$G/phxboot-desktop-once; DESKTOP_ONCE=0
@@ -37,6 +38,15 @@ m2_fail() {
 }
 # PhxAMDFB comes from the Aux KC, which loads well after PhxBringup: wait for the panel's framebuffer (PhxAMDFB, or
 # IONDRV when PhxAMDFB was not armed) before telling which one took it
+ONCE_LIMIT=2400; TIMER=0
+# In a session of its own: launchd ends this job's process group when the script exits, the timer must survive that.
+# It counts seconds instead of reading the clock, which is often set during the boot.
+once_timer() {
+    perl -e 'use POSIX qw(setsid); my $n = shift; defined(my $p = fork) or exit 1; exit 0 if $p;
+             setsid(); $| = 1; sleep 1 for 1..$n;
+             print "one-boot time limit reached: rebooting\n"; system("sync &");
+             for (1..10) { exit 0 if system("shutdown", "-r", "now") == 0; sleep 10 }' "$ONCE_LIMIT" </dev/null
+}
 wait_fb() { for i in $(seq 1 90); do ioreg -rc IOFramebuffer -d0 | grep -q 'class ' && break; sleep 1; done; }
 if [ -e "$ONCE" ]; then
     # Consume before any GPU operation. OFF remains present even after success,
@@ -46,6 +56,7 @@ if [ -e "$ONCE" ]; then
     rm "$ONCE" || exit 1
     sync
     echo "one-boot desktop test: startup stays disabled for subsequent boots"
+    once_timer && { TIMER=1; echo "one-boot time limit armed: reboot in $ONCE_LIMIT s"; }
 elif [ -e "$OFF" ]; then
     echo "kill switch present: built-in probes only, no GPU initialization"
     apps_only || exit 1
@@ -76,6 +87,7 @@ bringup_fail() {
     [ "$M2" = 1 ] && m2_fail "$1"
     release; exit 1
 }
+[ "$DESKTOP_ONCE" = 0 ] || [ "$TIMER" = 1 ] || bringup_fail "one-boot time limit not armed"
 touch "$MARK" || bringup_fail "cannot persist attempt marker"
 sync
 apps_only || bringup_fail "cannot restrict Metal allow list"
