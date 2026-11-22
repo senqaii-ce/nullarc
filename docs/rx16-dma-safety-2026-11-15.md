@@ -2428,3 +2428,13 @@ Third B-64 (19:19:41, XHC3): the backup write on the "good" controller ended in 
 record, no backup. **Correction:** the XHC3 read that passed used F_NOCACHE, while the three failing transfers were
 cached, so it did not separate the controllers. By orch-41's own condition E25 is postponed. The stick takes no more
 writes (orch-40); it was ejected, nothing was deleted.
+
+Linux check of B-64 (orch-44, 2026-11-22): the owner read the Windows ISO from a read-only mount in the same XHC3
+socket. The SHA-256 was correct. The same boot also logged eight `sdb` read errors at 77.3 and
+79.49 s. Their read is unknown: the grep we gave did not select reset, disconnect or hostbyte lines. The photos do not
+show the macOS 0x20 error in Linux and do not exclude it; this is not a clean run and does not unlock E25.
+
+Memory map from that boot's e820 against macOS: System RAM 12682514432 bytes against Conventional 12682510336, one page apart.
+0x340000000-0x43fffffff lies in an e820 reserved range, as do the fixed physical mappings found on our GPU-off path
+(flight record, FCH/watchdog MMIO). For macOS only totals were compared, so this comparison cannot determine whether macOS gives these addresses to the page cache.
+It also says nothing about the IOMMU state under macOS or about dynamic DMA addresses.
