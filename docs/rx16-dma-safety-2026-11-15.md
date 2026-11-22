@@ -2312,3 +2312,15 @@ One new report: the shutdown stall of the previous boot (still the old kext), B-
 with `spindump -i`: none of its 775 kernel frames lies in the address ranges of PhxBringup, PhxAccel or PhxCPPC.
 This boot shows only that the kext loads and stays idle. None of the five fixes has run: no queue, mapping or
 invalidation happens with the GPU off.
+
+### Headless compute test package (2026-11-22, orch-32): prepared, not run
+
+`~/rx16-build/out/headless-compute-0b1ea2a-20261122` (manifest SHA-256 62ebf9bd3c224f8fc009eda04f1cf7ce59d19a62628581ffccd02c6899f5650a), pinned to boot 3A7AB012 and the installed
+tool / plugin hashes.
+- `runner.py check`: read-only (passed). `run`: preflight, observer, one `rx16_headless_test.py --run`, one argument-less
+  mtlprobe, 120 s of 1 Hz counters, kernel corruption lines and new reports, at most 600 s; the first deviation stops new
+  work; a root guard reboots on completion, a dead runner or the deadline. `post`: verdict PASS / FAIL / INCOMPLETE from
+  the live result, flight_prev (fence progress, bad events), reset reason, reports, allow list.
+- 22 tests with a fake machine on both pythons; the probe judge accepts eight saved real outputs, the flight judge fails
+  the 06:32 and E17 records.
+- A PASS would show one compute job with the desktop off, not that B-54 is gone.
