@@ -2414,3 +2414,7 @@ First backup attempt for E25 (2026-11-22 16:45:20 - 16:47:01): **failed**, B-64 
 mid-write). No verification record was written, so E25's check still refuses. Nothing was installed or armed.
 orch-40: one retry on that stick (another port, screen awake), verified only after eject + replug + read-back against the
 source hashes; B-64 alone does not block E25. Package r2 resealed with that backup tool (21 tests, manifest da3d5aabab964b5c3b476945a71e368c58b3a0bab28505ca0cf3147fcd324a7e).
+
+Second B-64 (17:50:09): hashing the replacement stick before any write (read only, 25 s) ended in the same XHC0 system
+error. Nothing was written by the test or deleted; no backup exists yet. XHC0 is function 3 of the GPU's PCI device,
+so orch-40's "B-64 alone does not block E25" (made on one failure) goes back to the orchestrator.
