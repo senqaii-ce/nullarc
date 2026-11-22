@@ -5,9 +5,12 @@
   b53lab.py RUNDIR run     2 min without input, then E12's steps one by one until a stall (at most 20 min)
 
 A stall is a visible page of the same document whose timer beacons keep coming while a rAF counter that had advanced
-stands still for 5 s. The observer stops input by holding Shift for a second (rAF may run while the panel is stale).
-On a stall: input stops at once, a sound plays (take two photos a few seconds apart), 60 s hands off; if it is still
-stalled, one 45 s wintest. The page stays open. RUNDIR holds userdriver and wintest. Started by hand, never at login.
+stands still for 5 s, counted from the first visible beacon. The observer stops input by holding Shift for a second
+(rAF may run while the panel is stale). On a stall: input stops at once, a sound plays (take two photos a few seconds
+apart), 60 s hands off; then one 45 s wintest, only if a current beacon of that document confirms the stall or, after
+the second sound, the observer confirms it with another hold of Shift within 20 s. No wintest runs while searching.
+A failed step ends the run as incomplete (exit 4). The page stays open. RUNDIR holds userdriver and wintest. Started
+by hand, never at login.
 """
 import ctypes
 import http.server
@@ -33,13 +36,13 @@ class Detector:
 
     def __init__(self, emit):
         self.emit = emit
-        self.doc = self.raf = self.since = self.last = None
-        self.advanced = self.gap = self.stalled = self.tripped = False
+        self.doc = self.raf = self.since = self.last = self.tripped_doc = None
+        self.advanced = self.gap = self.stalled = self.tripped = self.unresumed = False
         self.vis = None
 
     def beacon(self, now, b):
         if self.last is not None and now - self.last > self.GAP_S:
-            self.since = now                    # a stall must be observed for 5 s without a gap
+            self.since, self.stalled = now, False   # a stall must be observed for 5 s without a gap
         if self.gap:
             self.gap = False
             self.emit('measurement gap over')
@@ -48,25 +51,32 @@ class Detector:
         if doc != self.doc:
             self.emit('document %s -> %s' % (self.doc, doc))
             self.doc, self.raf, self.since = doc, raf, now
-            self.advanced = self.stalled = False
+            self.advanced = self.stalled = self.unresumed = False
         if vis != self.vis:
             self.emit('visibility %s -> %s' % (self.vis, vis))
-            self.vis = vis
+            self.vis, self.since = vis, now     # count from the first visible beacon
         if raf != self.raf:
-            if self.stalled:
+            if self.unresumed:
                 self.emit('rAF RESUMED at %s' % raf)
             self.raf, self.since = raf, now
-            self.advanced, self.stalled = True, False
+            self.advanced, self.stalled, self.unresumed = True, False, False
         elif vis != 'visible':
-            self.since = now
+            self.since, self.stalled = now, False
         elif self.advanced and not self.stalled and now - self.since >= self.STALL_S:
-            self.stalled = self.tripped = True
+            self.stalled = self.unresumed = True
+            if not self.tripped:
+                self.tripped, self.tripped_doc = True, doc
             self.emit('STALL rAF %s unchanged for %.1f s, last rAF at %s' % (raf, now - self.since, b.get('rafAt')))
 
     def poll(self, now):
         if self.last is not None and not self.gap and now - self.last > self.GAP_S:
-            self.gap = True
+            self.gap, self.stalled = True, False
             self.emit('measurement gap: no beacon for %.1f s' % (now - self.last))
+
+    def confirmed(self, now):
+        """A current, visible beacon of the document that stalled says that it still is."""
+        return (self.stalled and self.vis == 'visible' and self.doc == self.tripped_doc
+                and self.last is not None and now - self.last <= self.GAP_S)
 
 
 def make_server(page, on_beacon, port=PORT):
@@ -132,6 +142,8 @@ class Lab:
         self.beacons = open(os.path.join(rundir, 'beacons.jsonl'), 'a')
         self.det = Detector(self.event)
         self.obs = Observer(probe or shift_probe())
+        self.deadline = None
+        self.incomplete = None
 
     def event(self, text):
         now = time.time()
@@ -150,6 +162,12 @@ class Lab:
     def stop_wanted(self):
         return self.det.tripped or self.obs.marks > 0
 
+    def time_up(self):
+        return self.deadline is not None and time.monotonic() >= self.deadline
+
+    def cut_wanted(self):
+        return self.stop_wanted() or self.time_up()
+
     def tick(self):
         now = time.monotonic()
         with self.lock:
@@ -161,14 +179,15 @@ class Lab:
         end = time.monotonic() + seconds
         while True:
             self.tick()
-            if stoppable and self.stop_wanted():
+            if stoppable and self.cut_wanted():
                 return False
             if time.monotonic() >= end:
                 return True
             time.sleep(0.05)
 
-    def spawn(self, label, argv, stoppable=True):
-        if stoppable and self.stop_wanted():
+    def spawn(self, label, argv, stoppable=True, may_be_gone=False):
+        """True if the step completed. A failure marks the run incomplete; may_be_gone is for pkill's "no process"."""
+        if stoppable and self.cut_wanted():
             return False
         self.event('begin ' + label)
         with open(os.path.join(self.dir, 'children.log'), 'a') as out:
@@ -176,7 +195,7 @@ class Lab:
             try:
                 while p.poll() is None:
                     self.tick()
-                    if stoppable and self.stop_wanted():
+                    if stoppable and self.cut_wanted():
                         self.event('cut ' + label)
                         return False
                     time.sleep(0.05)
@@ -188,7 +207,14 @@ class Lab:
                     except subprocess.TimeoutExpired:
                         p.kill()
         self.event('end %s rc=%d' % (label, p.returncode))
-        return True
+        if p.returncode == 0:
+            return True
+        if may_be_gone and p.returncode == 1:
+            self.event('already gone before ' + label)
+            return True
+        self.incomplete = '%s rc=%d' % (label, p.returncode)
+        self.event('INCOMPLETE: ' + self.incomplete)
+        return False
 
     def tool(self, name):
         return os.path.join(self.dir, name)
@@ -209,18 +235,24 @@ class Lab:
         if n == 1:
             return (self.spawn('settings Displays', [op, prefs % 'Displays']) and self.wait(4)
                     and self.spawn('settings Wallpaper', [op, prefs % 'Wallpaper']) and self.wait(4)
-                    and self.spawn('settings quit', ['/usr/bin/pkill', '-x', 'System Settings']))
+                    and self.spawn('settings quit', ['/usr/bin/pkill', '-x', 'System Settings'], may_be_gone=True))
         app, secs = ('Calculator', 4) if n == 2 else ('Notes', 5)
         return (self.spawn(app, [op, '-a', app]) and self.wait(secs)
-                and self.spawn(app + ' quit', ['/usr/bin/pkill', '-x', app]))
+                and self.spawn(app + ' quit', ['/usr/bin/pkill', '-x', app], may_be_gone=True))
 
     def e12(self, limit):
-        """E12's session.sh, step by step, so that a step can be named and cut."""
-        start = last_burst = time.monotonic()
+        """E12's session.sh without its bursts, step by step, so that a step can be named and cut."""
+        self.deadline = time.monotonic() + limit
+        try:
+            self.e12_steps()
+        finally:
+            self.deadline = None
+
+    def e12_steps(self):
         if not self.home():
             return
         visit = 0
-        while time.monotonic() - start < limit:
+        while not self.cut_wanted():
             t0, i = time.monotonic(), 0
             while time.monotonic() - t0 < 75:
                 n = i % len(STEPS)
@@ -230,24 +262,29 @@ class Lab:
                 i += 1
             if not (self.visit(visit % 4) and self.home()):
                 return
-            if time.monotonic() - last_burst >= 300:
-                if not (self.burst() and self.home()):
-                    return
-                last_burst = time.monotonic()
             visit += 1
 
-    def after_stop(self, hands_off=60, after=30):
+    def after_stop(self, hands_off=60, after=30, answer=20):
         by_raf = self.det.tripped
-        marks = self.obs.marks
         self.event('INPUT STOPPED (%s): take two photos; %d s hands off' % ('rAF' if by_raf else 'observer', hands_off))
         self.alert()
         self.wait(hands_off, stoppable=False)
-        # without a rAF stall only the observer knows: a second Shift hold says "recovered"
-        still = self.det.stalled if by_raf else self.obs.marks == marks
+        with self.lock:
+            still = self.det.confirmed(time.monotonic())
+        if not still and not by_raf:
+            # rAF runs while the panel is stale: only the observer can confirm that
+            self.event('OBSERVER: still frozen? hold Shift within %d s' % answer)
+            self.alert()
+            marks, end = self.obs.marks, time.monotonic() + answer
+            while time.monotonic() < end and self.obs.marks == marks:
+                self.wait(0.05, stoppable=False)
+            still = self.obs.marks > marks
         if still:
-            self.event('still stalled: one wintest')
+            self.event('stall confirmed: one wintest')
             self.burst(stoppable=False)
             self.wait(after, stoppable=False)
+        else:
+            self.event('stall not confirmed: no wintest')
         self.event('END after stop: rAF stalled=%s, observer marks=%d; page left open' % (self.det.stalled, self.obs.marks))
 
     def alert(self):
@@ -277,15 +314,18 @@ def main(argv):
             lab.wait(20, stoppable=False)
             lab.event('END dry: advanced=%s stalled=%s visibility=%s' % (lab.det.advanced, lab.det.stalled, lab.det.vis))
             return 0
-        lab.spawn('fit Safari', [lab.tool('userdriver'), 'fit', 'Safari'])
-        lab.event('idle 120 s')
-        if lab.wait(120):
-            lab.event('E12 steps begin')
-            lab.e12(20 * 60)
+        if lab.spawn('fit Safari', [lab.tool('userdriver'), 'fit', 'Safari']):
+            lab.event('idle 120 s')
+            if lab.wait(120):
+                lab.event('E12 steps begin')
+                lab.e12(20 * 60)
         if lab.stop_wanted():
             lab.after_stop()
-        else:
+        elif not lab.incomplete:
             lab.event('END: no stall seen')
+        if lab.incomplete:
+            lab.event('END incomplete: ' + lab.incomplete)
+            return 4
         return 0
     finally:
         server.shutdown()

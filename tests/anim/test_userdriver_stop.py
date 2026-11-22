@@ -73,6 +73,30 @@ class StopTest(unittest.TestCase):
     def test_cmd_tab_releases_command(self):
         self.assertIn('U 55', self.stop(4, 0.9))
 
+    def stop_after_event(self, event, nth=1):
+        p = subprocess.Popen([self.exe, 'session', '0.1', '4', '4'], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                             universal_newlines=True, bufsize=1)
+        seen = []
+        while seen.count(event) < nth:
+            line = p.stderr.readline().strip()
+            self.assertTrue(line, 'ended before ' + event)
+            seen.append(line)
+        time.sleep(0.03)
+        p.send_signal(signal.SIGTERM)
+        rest = p.stderr.read().split('\n')
+        self.assertEqual(p.wait(10), 0)
+        p.stderr.close()
+        return [x for x in rest if x]
+
+    def test_cut_before_tab_only_releases_command(self):
+        self.assertEqual(self.stop_after_event('D 55'), ['U 55'])
+
+    def test_cut_after_tab_only_releases_command(self):
+        self.assertEqual(self.stop_after_event('U 48'), ['U 55'])
+
+    def test_cut_between_switches_presses_nothing(self):
+        self.assertEqual(self.stop_after_event('U 55'), [])
+
     def test_pause_is_cut(self):
         self.stop(1, 4.5)
 

@@ -41,10 +41,10 @@ class DetectorTest(unittest.TestCase):
         self.feed(1, 60)
         for t in range(2, 20):
             self.feed(t, 60, 'hidden')
-        for t in range(20, 24):
+        for t in range(20, 25):
             self.feed(t, 60)
         self.assertFalse(self.d.tripped)
-        self.feed(24, 60)
+        self.feed(25, 60)
         self.assertTrue(self.d.tripped)
 
     def test_gap_is_recorded_and_resets(self):
@@ -67,6 +67,46 @@ class DetectorTest(unittest.TestCase):
         self.assertFalse(self.d.stalled)
         self.assertTrue(self.d.tripped)
         self.assertIn('rAF RESUMED at 99', self.said)
+
+    def stall(self):
+        self.feed(0, 1)
+        for t in range(1, 7):
+            self.feed(t, 60)
+        self.assertTrue(self.d.confirmed(6))
+
+    def test_hiding_clears_the_current_stall_only(self):
+        self.stall()
+        self.feed(7, 60, 'hidden')
+        self.assertFalse(self.d.stalled)
+        self.assertTrue(self.d.tripped)
+        self.feed(8, 60)
+        self.assertFalse(self.d.confirmed(8))
+        for t in range(9, 14):
+            self.feed(t, 60)
+        self.assertTrue(self.d.confirmed(13))
+
+    def test_gap_clears_the_current_stall_only(self):
+        self.stall()
+        self.assertFalse(self.d.confirmed(9.5))
+        self.d.poll(9.5)
+        self.assertFalse(self.d.stalled)
+        self.assertTrue(self.d.tripped)
+        self.feed(10, 60)
+        self.assertFalse(self.d.stalled)
+
+    def test_resume_after_hidden_is_still_logged(self):
+        self.stall()
+        self.feed(7, 60, 'hidden')
+        self.feed(8, 90)
+        self.assertIn('rAF RESUMED at 90', self.said)
+
+    def test_other_document_does_not_confirm(self):
+        self.stall()
+        self.feed(7, 1, doc='b')
+        for t in range(8, 16):
+            self.feed(t, 50, doc='b')
+        self.assertTrue(self.d.stalled)
+        self.assertFalse(self.d.confirmed(15))
 
     def test_new_document_must_advance_again(self):
         self.feed(0, 1)
@@ -110,9 +150,65 @@ class LabTest(unittest.TestCase):
         self.assertFalse(self.lab.spawn('must not start', ['/nonexistent']))
 
     def test_one_burst_if_still_stalled(self):
-        self.lab.det.tripped = self.lab.det.stalled = True
+        self.stalled_now()
         self.lab.after_stop(0, 0)
         self.assertEqual(len(self.bursts), 1)
+
+    def stalled_now(self, age=0.0):
+        d = self.lab.det
+        d.tripped = d.stalled = True
+        d.vis, d.doc, d.tripped_doc, d.last = 'visible', 'a', 'a', time.monotonic() - age
+
+    def test_no_burst_on_stale_beacon(self):
+        self.stalled_now(age=4)
+        self.lab.after_stop(0, 0)
+        self.assertEqual(self.bursts, [])
+
+    def test_no_burst_without_observer_confirmation(self):
+        self.lab.obs.marks = 1
+        self.lab.after_stop(0, 0, 0.1)
+        self.assertEqual(self.bursts, [])
+
+    def test_burst_with_observer_confirmation(self):
+        self.lab.obs.marks = 1
+        self.shift = True
+        self.lab.after_stop(0, 0, 3)
+        self.assertEqual(len(self.bursts), 1)
+
+    def test_failed_step_is_incomplete(self):
+        self.assertFalse(self.lab.spawn('fails', ['/usr/bin/false']))
+        self.assertIn('fails rc=1', self.lab.incomplete)
+
+    def test_pkill_of_gone_app_is_recorded(self):
+        self.assertTrue(self.lab.spawn('quit', ['/usr/bin/pkill', '-x', 'no-such-process-b53'], may_be_gone=True))
+        self.assertIsNone(self.lab.incomplete)
+        with open(os.path.join(self.tmp.name, 'events.log')) as f:
+            self.assertIn('already gone before quit', f.read())
+
+    def test_deadline_cuts_a_step(self):
+        self.lab.deadline = time.monotonic() + 0.2
+        t = time.monotonic()
+        self.assertFalse(self.lab.spawn('sleep', ['/bin/sleep', '10']))
+        self.assertLess(time.monotonic() - t, 1.5)
+        self.assertIsNone(self.lab.incomplete)
+
+    def test_deadline_covers_steps_and_never_bursts(self):
+        seen = []
+
+        def spawn(label, argv, stoppable=True, may_be_gone=False):
+            if self.lab.cut_wanted():
+                return False
+            seen.append(label)
+            time.sleep(0.01)
+            return True
+        self.lab.spawn = spawn
+        self.lab.wait = lambda s, stoppable=True: not self.lab.cut_wanted()
+        t = time.monotonic()
+        self.lab.e12(0.3)
+        self.assertLess(time.monotonic() - t, 1.0)
+        self.assertGreater(len(seen), 5)
+        self.assertEqual(self.bursts, [])
+        self.assertIsNone(self.lab.deadline)
 
     def test_no_burst_if_recovered(self):
         self.lab.det.tripped = True

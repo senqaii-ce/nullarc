@@ -35,7 +35,11 @@ static void cmdTab(int presses) {   // holds Command while Tab is pressed, as a 
     CGEventRef cd = CGEventCreateKeyboardEvent(NULL, 55, true), cu = CGEventCreateKeyboardEvent(NULL, 55, false);
     CGEventSetFlags(cd, kCGEventFlagMaskCommand);
     CGEventPost(kCGHIDEventTap, cd);
-    for (int i = 0; i < presses && !gStop; i++) { nap(0.25); key(kTab, kCGEventFlagMaskCommand); }
+    for (int i = 0; i < presses; i++) {
+        nap(0.25);
+        if (gStop) break;   // only release Command
+        key(kTab, kCGEventFlagMaskCommand);
+    }
     nap(0.4);
     CGEventPost(kCGHIDEventTap, cu);
     CFRelease(cd);
