@@ -2002,3 +2002,41 @@ median, 30.0 per 60 VBL in all five window bursts (the expected SSE=0 rate).
   E15, before that run's panic (added to B-54). Evidence: `postrun/app-crash-exits.log` in the E24 run directory.
 - Perturbation during the run: three 2 s `sample`s of Safari's processes at 05:32:41 and read-only log queries
   05:32–05:43.
+
+### B-53 step run: no stall; code and heap corrupted in byte 3 of 4, WindowServer down (Claude, orchestrator Codex, 2026-11-22)
+
+Same boot as E24 (`BC463B8C…`, SSE=0, 67 min up), run directory `~/rx16-build/out/b53-steps-25G342-20261122`, evidence
+in `postboot/` (flight record SHA-256 980cb182…). 2 min idle, then E12's steps one by one from 06:23:41, no bursts.
+652 beacons over 654 s, 59.5 rAF/s, never still: **no B-53 stall** before the system failed.
+
+Timeline (local time; flight-record times are estimated from the boot's epoch):
+- 06:32:31.805 System Settings' Wallpaper pane starts (Displays 4 s earlier);
+- 06:32:33.465 last display-pipe copy; gfx fence stuck at 360722 (360723 never retires); last beacon 33.83;
+- 06:32:34.451/.454 Wallpaper and AppleIDSettings SIGSEGV on the same shared-cache instruction,
+  `-[__CFNotification dealloc]`+0xa0; kernel: **`Text page corruption detected for pid 31166`**;
+- 06:32:36.67 WindowServer 203 SIGBUS in `objc_msgSend` from `nvmtl_bind_embedded`+3775;
+- 06:32:36.96 hang at 360723 (VMID 8) declared and killed; no VM-fault event in the record;
+- 06:32:45 report filed; phxboot: "M2 failed (WindowServer report …): PhxAMDFB off, rebooting"; orderly restart 06:33,
+  `phxboot-off` set, firmware framebuffer. Not a kernel panic (`cf9=6` is that restart).
+
+**What was corrupted (measured):**
+- Both app reports saved the same 192 instruction bytes. Against the clean shared cache (same UUID, `textcheck.py`)
+  exactly 16 bytes differ: byte 3 of every 32-bit word of one 64-byte line (cache+0x2f41a00..a3f). The other three
+  bytes of each word and the lines on both sides are intact. New bytes `00 32 23 5e 04 73 c8 ca 73 73 1e 88 7e ec 2e
+  2e`; not found as a stripe or a run in the first 160 MB of the cache. Both faulting addresses equal what the damaged
+  instruction computes (`rbx + 0x45234800`), so the CPU executed these bytes.
+- WindowServer sent `objectAtIndexedSubscript:` to an object whose class pointer was 0x7ff83bacb438. `__NSArrayI` is
+  0x7ff84cacb438 in that process: **again only byte 3 differs** (4c → 3b), this time in heap data. objc_msgSend's own
+  bytes were intact.
+- The log store (since 9 November) has one more `Text page corruption detected`: pid 162 (bluetoothd, SIGBUS)
+  2026-11-21 22:06:04, on E18's boot, where surface host imports were off (`newBufferWithBytesNoCopy` still imported
+  9 216 000 bytes of caller pages). No report of it exists. It was wrongly set aside as "outside the runs" on
+  2026-11-22. So E18's boot, stopped by hand without a freeze, was corrupting memory too.
+
+**What this does and does not show:** memory is being corrupted; this is no longer an inference from reset causes. It
+is not specific to the display-pipe source (only read; `busy_evict` 0) and needs neither SSE nor surface host imports.
+The writer is not identified. Two families fit "byte 3 of each word in one 64-byte line" and are not yet separated:
+(1) a DMA/GPU write with byte enables to a wrong or stale physical page (alpha-only colour write of a 32-bit surface is
+the obvious example; no such pipeline was seen in the rate-limited log), (2) a DDR5 byte lane failing under this load
+(a 32-bit subchannel with burst 16 gives the same shape; ECC disabled, DDR5-4800). The older kernel #UD panics are not
+all explained by a byte-3 change of the faulting instruction alone. Runs recorded as clean only mean "nothing crashed".
