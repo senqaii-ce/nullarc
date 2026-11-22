@@ -82,6 +82,72 @@ static void say(const char *what) {
     fflush(stdout);
 }
 
+static NSString *axString(AXUIElementRef e, CFStringRef attribute) {
+    CFTypeRef v = NULL;
+    if (AXUIElementCopyAttributeValue(e, attribute, &v) != kAXErrorSuccess || !v) return nil;
+    id o = (__bridge_transfer id)v;
+    return [o isKindOfClass:NSString.class] ? o : nil;
+}
+
+// The first tab button of a test page below e, retained. Never looks inside a page.
+static AXUIElementRef copyTestTab(AXUIElementRef e, int depth) {
+    if (depth > 14) return NULL;
+    NSString *role = axString(e, kAXRoleAttribute);
+    if ([role isEqualToString:@"AXWebArea"]) return NULL;
+    if ([role isEqualToString:@"AXRadioButton"]
+        && ([axString(e, kAXTitleAttribute) hasPrefix:@"E5 "] || [axString(e, kAXDescriptionAttribute) hasPrefix:@"E5 "]))
+        return (AXUIElementRef)CFRetain(e);
+    CFArrayRef kids = NULL;
+    if (AXUIElementCopyAttributeValue(e, kAXChildrenAttribute, (CFTypeRef *)&kids) != kAXErrorSuccess || !kids) return NULL;
+    AXUIElementRef found = NULL;
+    for (CFIndex i = 0; !found && i < CFArrayGetCount(kids); i++)
+        found = copyTestTab((AXUIElementRef)CFArrayGetValueAtIndex(kids, i), depth + 1);
+    CFRelease(kids);
+    return found;
+}
+
+static bool hasKeyFocus(AXUIElementRef app, AXUIElementRef w) {
+    CFTypeRef front = NULL, focused = NULL;
+    AXUIElementCopyAttributeValue(app, kAXFrontmostAttribute, &front);
+    AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &focused);
+    const bool ok = front && focused && CFEqual(front, kCFBooleanTrue) && CFEqual(focused, w);
+    if (front) CFRelease(front);
+    if (focused) CFRelease(focused);
+    return ok;
+}
+
+// Closes the window's test tabs. No blind key presses: a key with nobody to take it plays the alert sound, and lands
+// in whatever is frontmost. The only key sent is Cmd-W, while that window has the keys and shows a test page.
+static unsigned closeTestTabs(NSRunningApplication *safari, AXUIElementRef app, AXUIElementRef w) {
+    unsigned closed = 0;
+    for (int guard = 0; guard < 20; guard++) {
+        NSString *now = axString(w, kAXTitleAttribute);
+        if (!now) break;        // the window went away with its last tab
+        if (![now hasPrefix:@"E5 "]) {
+            AXUIElementRef tab = copyTestTab(w, 0);
+            if (!tab) break;
+            const AXError err = AXUIElementPerformAction(tab, kAXPressAction);
+            CFRelease(tab);
+            if (err != kAXErrorSuccess) { printf("could not select a test tab, left open\n"); break; }
+            usleep(500000);
+            now = axString(w, kAXTitleAttribute);
+            if (![now hasPrefix:@"E5 "]) { printf("test tab did not come up, left open\n"); break; }
+        }
+        [safari activateWithOptions:0];
+        AXUIElementPerformAction(w, kAXRaiseAction);
+        usleep(500000);
+        if (!hasKeyFocus(app, w) || ![axString(w, kAXTitleAttribute) hasPrefix:@"E5 "]) {
+            printf("test page does not have the keys, left open\n");
+            break;
+        }
+        key(13, kCGEventFlagMaskCommand);
+        closed++;
+        printf("closed Safari tab %s\n", now.UTF8String);
+        usleep(700000);
+    }
+    return closed;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc >= 2 && !strcmp(argv[1], "check")) {
@@ -157,24 +223,7 @@ int main(int argc, char **argv) {
                         }
                         continue;
                     }
-                    // Safari: walk the window's tabs with Ctrl-Tab and close (Cmd-W) only the test pages ("E5 ...")
-                    [r activateWithOptions:0];
-                    AXUIElementPerformAction(w, kAXRaiseAction);
-                    usleep(500000);
-                    for (int guard = 0; guard < 80; guard++) {
-                        CFStringRef ct = NULL;
-                        AXUIElementCopyAttributeValue(w, kAXTitleAttribute, (CFTypeRef *)&ct);
-                        NSString *now = (__bridge_transfer NSString *)ct ?: @"";
-                        if ([now hasPrefix:@"E5 "]) {
-                            key(13, kCGEventFlagMaskCommand);   // Cmd-W: close this tab
-                            closedTabs++;
-                            printf("closed Safari tab %s\n", now.UTF8String);
-                            usleep(700000);
-                        } else {
-                            key(kTab, kCGEventFlagMaskControl);   // next tab
-                            usleep(300000);
-                        }
-                    }
+                    closedTabs += closeTestTabs(r, a, w);   // Safari: only the test pages ("E5 ...")
                 }
                 if (wins) CFRelease(wins);
                 CFRelease(a);
