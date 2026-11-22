@@ -206,6 +206,7 @@ static_assert(__builtin_offsetof(phx_smu13_0_4_metrics, MetricsCounter) == 156, 
 #define PHX_AMDGPU_VA_OP_UNMAP   2u
 #define PHX_AMDGPU_VA_OP_CLEAR   3u
 #define PHX_AMDGPU_VA_OP_REPLACE 4u
+#define PHX_AMDGPU_VM_PAGE_WRITEABLE  (1u << 2)
 #define PHX_AMDGPU_VM_PAGE_EXECUTABLE (1u << 3)
 #define PHX_AMDGPU_VM_PAGE_PRT        (1u << 4)
 #define PHX_AMDGPU_CTX_OP_ALLOC_CTX    1u

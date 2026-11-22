@@ -2184,3 +2184,22 @@ Result:
   (GL2_BYPASS, 0x80 in the installed RADV) or a read-only mapping (WRITEABLE absent) becomes MTYPE 4 and writable;
 - not shown: that 4 is wrong on this hardware or causes B-54. Runtime flags were not captured; the plugin was read from
   the source, not from the installed binary (md5 b7ef9312418538bafa32e4fdd94585e4).
+
+### B-54 / B-61 write permission (2026-11-22, orch-25): source and tests only, not installed
+
+orch-25 approved the MTYPE table. doGemVa now passes WRITEABLE to vmMap and only bit 6 of the leaf PTE follows it:
+0xe -> 0x0004000000000077 (as before), 0xa -> 0x0004000000000037.
+- DMA lifetime 129 -> 183 scenarios, all 16 test files pass; ten broken variants and the previous source each fail by
+  an assertion. Built without installing: `~/rx16-build/out/fence-validation-20261122/write-permission-tree`
+  (UUID 78E523C4-7469-3842-B7CA-C7372091AD6E), warnings and imports as the unpatched build.
+- callers: RADV (0xe, or 0xa for read-only BOs and the guard page) and tools/iosurf/import_test.c (0xe). RADV creates
+  read-only: command buffers, gfx init, descriptor pools, the queue descriptor, border colours, the zero page, shader
+  arenas.
+- after an install a GPU write to those becomes a write-protection fault: the context register enables it (0x01fffe07,
+  bits 19/20) and the hub redirects it to the dummy page (debug.phx_vm_fault_redirect = 1 by default). Read from the
+  sources; not seen on the GPU. Faults that were silent writes until now may therefore appear.
+
+Open, found while checking the callers: RADV creates command buffers with 0xd2 (CPU_ACCESS | GL2_BYPASS |
+NO_INTERPROCESS_SHARING | READ_ONLY; installed binary, radv_amdgpu_cs_create / _grow), which its va_op turns into 0x8a:
+READABLE | EXECUTABLE | MTYPE_UC. Linux maps them UC (3); we map them MTYPE 4. The submission fence writes GL2 back but
+does not invalidate it, and the CPU reuses these buffers. That the CP can fetch stale commands this way is a hypothesis.

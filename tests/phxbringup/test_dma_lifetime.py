@@ -51,6 +51,14 @@ else:
                     '[[maybe_unused]] static uint32_t gFenceRejectLogged[2];')
     fence_decl, reader_arg = 'uint64_t queueFence(const GpuQueue&) const;', ''
 
+# Leaf PTE bits, page flags and vmMap's shape as the driver has them; older sources take no permission.
+ABI = (ROOT / 'src/phxbringup/PhxNativeABI.h').read_text()
+page_flags = '\n'.join(l for l in ABI.splitlines() if l.startswith('#define PHX_AMDGPU_VM_PAGE_'))
+pte_consts = '\n'.join(l for l in SOURCE.splitlines() if l.startswith(('static constexpr uint64_t kPteSysFlags', 'static constexpr uint64_t kPteWrite')))
+vm_map_decl = ('IOReturn vmMap(uint32_t,uint64_t,IOMemoryDescriptor*,uint64_t,uint64_t,bool writable=true);'
+               if 'uint64_t size, bool writable) {' in SOURCE else
+               'IOReturn vmMap(uint32_t,uint64_t,IOMemoryDescriptor*,uint64_t,uint64_t);')
+
 PRELUDE = r'''
 #include <cassert>
 #include <cstdint>
@@ -71,8 +79,7 @@ constexpr int kIOReturnSuccess=0, kIOReturnNotReady=1, kIOReturnTimeout=2,
 #define PHX_AMDGPU_VA_OP_UNMAP   2u
 #define PHX_AMDGPU_VA_OP_CLEAR   3u
 #define PHX_AMDGPU_VA_OP_REPLACE 4u
-#define PHX_AMDGPU_VM_PAGE_EXECUTABLE (1u << 3)
-#define PHX_AMDGPU_VM_PAGE_PRT        (1u << 4)
+PAGE_FLAGS
 struct phxn_gem_va {
     uint32_t handle, _pad, operation, flags;
     uint64_t va_address, offset_in_bo, map_size;
@@ -89,7 +96,8 @@ constexpr int kMaxMaps=8;
 constexpr uint32_t kFirstUserVmid=8, kRegInvEng17Req=1, kRegInvEng17Ack=2, kFltEvHang=100, kFltEvAdopt=7;
 constexpr uint32_t kFltEvPower=6;
 constexpr uint32_t kNumUserVmids=8, kRegCtx0BaseLo=3, kRegCtx0Cntl=4, kRegCtx0StartLo=5, kRegCtx0EndLo=6;
-constexpr uint64_t kPtAddrMask=0xfffff000, kPteSysFlags=7;
+constexpr uint64_t kPtAddrMask=0xfffff000;
+PTE_CONSTS
 constexpr int kIOMemoryMapperNone=0;
 static volatile SInt32 gDmaUnsafe, gTlbTimeouts, gMemQuarantined, gMemCloseBusy, gMemDeferred;
 static volatile SInt32 gMemQuarantineTotal, gMemReclaimed;
@@ -226,7 +234,7 @@ public:
  void failDma(uint32_t,const char*);
  bool vmFlushTlb(uint32_t);
  bool vmidFree(uint32_t,uint64_t);
- IOReturn vmMap(uint32_t,uint64_t,IOMemoryDescriptor*,uint64_t,uint64_t);
+ VM_MAP_DECL
  IOReturn vmUnmap(uint32_t,uint64_t,uint64_t);
  void releaseSession() {}
 };
@@ -305,6 +313,10 @@ static void push(PhxBringup &p,unsigned qi,uint64_t seq) {
 }
 static uint64_t retired(PhxBringup &p) {
  IOLockLock(p.gpuLock);const uint64_t r=p.gpuRetiredLocked();IOLockUnlock(p.gpuLock);return r;
+}
+static IOReturn gemVa(IOAccelPhxNativeClient &c,uint32_t op,uint32_t flags,uint64_t va,uint64_t size=4096,uint64_t off=0,uint32_t h=1) {
+ phxn_gem_va v{};v.handle=h;v.operation=op;v.flags=flags;v.va_address=va;v.map_size=size;v.offset_in_bo=off;
+ IOExternalMethodArguments a{};a.structureInput=&v;return c.doGemVa(&a);
 }
 static uint32_t bind(PhxBringup &p, uint32_t handle=1) {
  IOLockLock(p.gpuLock);const uint32_t id=p.vmBind(handle);IOLockUnlock(p.gpuLock);return id;
@@ -762,6 +774,62 @@ int main() {
   assert(rejectEvents[qi]==4&&rejectEvents[1-qi]==0&&gFenceRejects==6&&"B-54 fence_reject: re-adoption renewed the limit");
   ++cases;
  }
+ // B-54 write_permission: the leaf's write bit (6) is the mapping's WRITEABLE request. 0xe is what RADV asks for a
+ // writable BO, 0xa for a read-only one.
+ constexpr uint64_t kRw=0x0004000000000077ull,kRo=0x0004000000000037ull;
+ const uint32_t MAP=PHX_AMDGPU_VA_OP_MAP,UNMAP=PHX_AMDGPU_VA_OP_UNMAP;
+ // 0xa against 0xe, every page, host import and ordinary BO: nothing but the write bit differs
+ for(int host=0;host<2;host++){
+  uint64_t got[2][2];
+  for(int w=0;w<2;w++){
+   reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);c.lastSeq=0;
+   c.bos[1]={&md,8192,2,0,nullptr,host==1};
+   assert(gemVa(c,MAP,w?0xe:0xa,0x11000,8192)==0);
+   for(int i=0;i<2;i++)got[w][i]=p.ptes[1+i];
+  }
+  for(int i=0;i<2;i++){
+   const uint64_t pa=0x100000+i*4096;
+   assert(got[1][i]==(pa|kRw)&&"B-54 write_permission: a writable mapping changed");
+   assert(got[0][i]==(pa|kRo)&&"B-54 write_permission: a read-only mapping is writable or lost another bit");
+   assert((got[0][i]^got[1][i])==0x40&&"B-54 write_permission: more than the write bit differs");
+  }
+  ++cases;
+ }
+ // two VAs of one BO, either order: each keeps its own permission through the other's map, unmap and remap
+ for(int first=0;first<2;first++){
+  reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);c.lastSeq=0;
+  c.bos[1]={&md,4096,2,0,nullptr,false};
+  const uint32_t f1=first?0xe:0xa,f2=first?0xa:0xe;
+  const uint64_t e1=0x100000|(first?kRw:kRo),e2=0x100000|(first?kRo:kRw);
+  assert(gemVa(c,MAP,f1,0x11000)==0&&p.ptes[1]==e1);
+  assert(gemVa(c,MAP,f2,0x12000)==0);
+  assert(p.ptes[1]==e1&&p.ptes[2]==e2&&"B-54 write_permission: mappings of one BO share a permission");
+  assert(gemVa(c,UNMAP,0,0x11000)==0&&!p.ptes[1]&&p.ptes[2]==e2);
+  assert(gemVa(c,MAP,f2,0x11000)==0);
+  assert(p.ptes[1]==e2&&p.ptes[2]==e2&&"B-54 write_permission: a remap kept the old permission");++cases;
+ }
+ // only the WRITEABLE bit decides; the requested MTYPE (bits 5..8) does not reach the entry
+ for(uint32_t mtype=0;mtype<6;mtype++)for(uint32_t bits=0;bits<16;bits+=2){
+  reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);c.lastSeq=0;
+  c.bos[1]={&md,4096,2,0,nullptr,false};
+  assert(gemVa(c,MAP,bits|mtype<<5,0x11000)==0);
+  assert(p.ptes[1]==(0x100000|(bits&4?kRw:kRo))&&"B-54 write_permission: another flag changed the entry");++cases;
+ }
+ // in flight: a dropped mapping keeps its permission, the next one over its VA gets only its own
+ {reset();PhxBringup p;IOMemoryDescriptor m1,m2;m2.base=0x200000;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&m1,4096,2,0,nullptr,false};c.bos[2]={&m2,4096,2,0,nullptr,false};
+  c.lastSeq=0;assert(gemVa(c,MAP,0xe,0x11000)==0);
+  c.lastSeq=10;p.done=0;
+  assert(gemVa(c,UNMAP,0,0x11000)==0&&p.ptes[1]==(0x100000|kRw));
+  assert(gemVa(c,MAP,0xa,0x11000,4096,0,2)==kIOReturnBusy&&p.ptes[1]==(0x100000|kRw));
+  p.done=10;assert(gemVa(c,MAP,0xa,0x11000,4096,0,2)==0);
+  assert(p.ptes[1]==(0x200000|kRo)&&"B-54 write_permission: reuse of a VA");++cases;}
+ // parked (B-50): written in RAM with its permission, unchanged by re-adoption and the first bind
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);c.lastSeq=0;p.done=10;
+  p.gq[0].ready=p.gq[1].ready=true;c.bos[1]={&md,4096,2,0,nullptr,false};p.setPowerState(0,nullptr);
+  assert(gemVa(c,MAP,0xa,0x11000)==0&&p.ptes[1]==(0x100000|kRo)&&regWrites==0);
+  p.setPowerState(1,nullptr);assert(adopt(p,0)==0&&adopt(p,1)==0&&bind(p)==8);
+  assert(p.ptes[1]==(0x100000|kRo)&&"B-54 write_permission: parked mapping");++cases;}
  printf("%d DMA lifetime scenarios passed (production method bodies, fake hardware).\n",cases);
 }
 '''
@@ -778,6 +846,7 @@ with tempfile.TemporaryDirectory(prefix='phx-dma-tests-') as folder:
     prelude = prelude.replace('VA_HELPERS', 'static constexpr uint64_t kVaMask = (1ull << 48) - 1;\n' + method('static bool vaCanonical('))
     prelude = prelude.replace('SHARED_MEMORY_TYPES', '\n'.join(method('struct '+name+' {')+';' for name in ['PhxBo','PhxZombie','PhxHeldMemory']))
     prelude = prelude.replace('FENCE_EVENTS', fence_events).replace('QUEUE_FENCE_DECL', fence_decl)
+    prelude = prelude.replace('PAGE_FLAGS', page_flags).replace('PTE_CONSTS', pte_consts).replace('VM_MAP_DECL', vm_map_decl)
     prelude = prelude.replace('RELEASE_HELD_MEMORY', method('static void releaseHeldMemory('))
     prelude = prelude.replace('RECLAIM_PROBE_STATE', marker_and_flag)
     prelude = prelude.replace('RECLAIM_PROBE', method('static void reclaimProbe('))
