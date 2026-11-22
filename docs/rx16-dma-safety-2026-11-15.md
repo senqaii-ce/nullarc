@@ -2423,3 +2423,8 @@ B-64 split (orch-41 / orch-42, 19:12:48 - 19:18:52): on XHC3 the Verbatim stick 
 its 64 files (9.48 GB, hashes saved), with no disconnect and no controller error; XHC0 had failed twice within a few
 hundred MB. The E25 backup goes to that stick on XHC3 and counts only after eject, replug and read-back. The CachyOS ISO
 was moved to the stick's Trash in Finder before the check; it is left there.
+
+Third B-64 (19:19:41, XHC3): the backup write on the "good" controller ended in the same system error after 16 s; no
+record, no backup. **Correction:** the XHC3 read that passed used F_NOCACHE, while the three failing transfers were
+cached, so it did not separate the controllers. By orch-41's own condition E25 is postponed. The stick takes no more
+writes (orch-40); it was ejected, nothing was deleted.
