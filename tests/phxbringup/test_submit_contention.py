@@ -24,6 +24,16 @@ def method(signature):
 queue_start = SOURCE.index('    struct GpuQueue {')
 queue_end = SOURCE.index('    GpuQueue gq[2]', queue_start)
 
+# The fence_reject declarations as the driver has them; older sources have neither them nor the reader argument.
+if 'static constexpr uint16_t kFltEvFenceReject' in SOURCE:
+    fence_events = SOURCE[SOURCE.index('static constexpr uint16_t kFltEvFenceReject'):SOURCE.index('gFenceRejectLogged[2];')] + 'gFenceRejectLogged[2];'
+    fence_decl, reader_arg = 'uint64_t queueFence(const GpuQueue &q, uint32_t reader) const;', ',kFenceRetire'
+else:
+    fence_events = ('constexpr uint16_t kFltEvFenceReject=kFltEvHang+10;\n'
+                    '[[maybe_unused]] constexpr uint32_t kFenceSubmit=0,kFenceRetire=1,kFenceHangCheck=2,kFenceRejectEvents=4;\n'
+                    '[[maybe_unused]] static uint32_t gFenceRejectLogged[2];')
+    fence_decl, reader_arg = 'uint64_t queueFence(const GpuQueue&) const;', ''
+
 PRELUDE = r'''
 #include <atomic>
 #include <cassert>
@@ -47,7 +57,7 @@ static std::atomic<int> gSubmitWaits{0},gSubmitBusy{0},gFenceRejects{0};
 static int OSIncrementAtomic(std::atomic<int> *p){return (*p)++;}
 static std::function<void()> pollHook;
 static thread_local unsigned gpuDepth=0;
-static thread_local std::function<void()> beforeGpuLock, afterRingWrite;
+static thread_local std::function<void()> beforeGpuLock, afterRingWrite, afterBarRead;
 static thread_local bool retirementObserver=false;
 struct IOLock {std::mutex mutex;std::condition_variable cv;};
 static void IOLockLock(IOLock *p){assert(!gpuDepth);if(beforeGpuLock)beforeGpuLock();p->mutex.lock();gpuDepth=1;}
@@ -62,8 +72,14 @@ static void IOLockSleep(IOLock *p,void*,int){
 static uint64_t mach_absolute_time(){return now.load();}
 static void nanoseconds_to_absolutetime(uint64_t n,uint64_t *v){*v=n;}
 static unsigned fltBegin(uint32_t,uint32_t operation){assert(gpuDepth==1 || (retirementObserver && operation==4));return operation;}
-static void fltEnd(unsigned operation){if(operation==5&&afterRingWrite)afterRingWrite();}
-static void fltEvent(unsigned,unsigned,uint64_t,uint64_t){}
+static void fltEnd(unsigned operation){if(operation==5&&afterRingWrite)afterRingWrite();if(operation==4&&afterBarRead)afterBarRead();}
+FENCE_EVENTS
+struct Reject {unsigned a;uint64_t raw,kept;};
+static std::vector<Reject> rejectEvents;
+static void fltEvent(unsigned type,unsigned a,uint64_t b,uint64_t c){
+ if(type!=kFltEvFenceReject)return;
+ assert(gpuDepth==1);rejectEvents.push_back({a,b,c});
+}
 static void fltProgress(unsigned,uint64_t,uint64_t){assert(gpuDepth==1);}   // hangCheck holds gpuLock
 static void IOLog(const char*,...){}
 struct Gate {
@@ -107,16 +123,16 @@ QUEUE_TYPE
  void killWaves(unsigned vmid,bool){assert(gpuDepth==1);++kills;killedVmids.push_back(vmid);if(completeOnKill)for(auto &q:gq)if(q.ready)fence(q,gSeq);}
  uint32_t vmBind(uint32_t);
  void ringPut(GpuQueue&,uint32_t,uint32_t);
- uint64_t queueFence(const GpuQueue&) const;
+ QUEUE_FENCE_DECL
  uint64_t gpuRetired() const;
  uint64_t gpuRetiredLocked() const;
  IOReturn gpuSubmit(uint32_t,bool,const uint64_t*,const uint32_t*,uint32_t,uint64_t*);
  void hangCheck();
 };
-'''.replace('QUEUE_TYPE', SOURCE[queue_start:queue_end])
+'''.replace('QUEUE_TYPE', SOURCE[queue_start:queue_end]).replace('FENCE_EVENTS', fence_events).replace('QUEUE_FENCE_DECL', fence_decl)
 
 TESTS = r'''
-static void reset(){assert(!gpuDepth);now=0;pollSleeps=powerSleeps=0;pollHook={};gSubmitWaits=gSubmitBusy=gFenceRejects=0;}
+static void reset(){assert(!gpuDepth);now=0;pollSleeps=powerSleeps=0;pollHook={};gSubmitWaits=gSubmitBusy=gFenceRejects=0;afterBarRead={};rejectEvents.clear();gFenceRejectLogged[0]=gFenceRejectLogged[1]=0;}
 static IOReturn submit(PhxBringup &p,unsigned handle,uint64_t *seq){const uint64_t va=0x100000;const uint32_t dw=8;return p.gpuSubmit(handle,false,&va,&dw,1,seq);}
 static void pending(PhxBringup &p,unsigned count){
  auto &q=p.gq[0];q.tail=count;q.wptr=count*12;p.gSeq=count;
@@ -135,7 +151,7 @@ static void push(PhxBringup &p,unsigned qi,uint64_t seq){
  if(seq>p.gSeq)p.gSeq=seq;
 }
 static uint64_t readFence(PhxBringup &p,unsigned qi,uint64_t raw){
- IOLockLock(p.gpuLock);p.fence(p.gq[qi],raw);const uint64_t done=p.queueFence(p.gq[qi]);IOLockUnlock(p.gpuLock);return done;
+ IOLockLock(p.gpuLock);p.fence(p.gq[qi],raw);const uint64_t done=p.queueFence(p.gq[qi] READER_ARG);IOLockUnlock(p.gpuLock);return done;
 }
 static void waitPower(unsigned n){
  const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(2);
@@ -295,6 +311,41 @@ int main(){unsigned cases=0;
    assert(p.kills==1&&"B-54 fence_validation: garbage restarted the hang clock");
    assert(p.gq[qi].lastDone==0&&gFenceRejects>=8);++cases;}
  }
+ // B-54 fence_reject: which queue, which reader, the value that reading saw and the value kept, all 64 bits
+ for(unsigned qi=0;qi<2;qi++)for(unsigned reader=0;reader<3;reader++){
+  reset();PhxBringup p;twoQueues(p);
+  const uint64_t base=uint64_t(5)<<32,raw=0xfedcba9876543210ull;
+  push(p,qi,base);assert(readFence(p,qi,base)==base);push(p,qi,base+1);   // base is the last accepted value
+  p.vm[0].hw=8;p.hwv[0]={1,base+1,1};          // bound: gpuSubmit itself needs no retirement reading
+  IOLockLock(p.gpuLock);p.fence(p.gq[qi],raw);IOLockUnlock(p.gpuLock);
+  unsigned reads=0;
+  // the cell changes right after the reading: the event must carry what was read, not a second reading
+  afterBarRead=[&]{if(++reads==1&&reader==0)p.fence(p.gq[qi],base);
+                   if(reader&&reads==qi+1)p.fence(p.gq[qi],base);};
+  if(reader==0){const uint64_t va=0x100000;const uint32_t dw=8;uint64_t seq=0;assert(p.gpuSubmit(1,qi==1,&va,&dw,1,&seq)==0);}
+  if(reader==1)assert(p.gpuRetired()==base);
+  if(reader==2)p.hangCheck();
+  afterBarRead={};
+  assert(rejectEvents.size()==1&&gFenceRejects==1&&"B-54 fence_reject: event missing");
+  assert(rejectEvents[0].a==(qi|reader<<8)&&"B-54 fence_reject: wrong queue or reader");
+  assert(rejectEvents[0].raw==raw&&rejectEvents[0].kept==base&&"B-54 fence_reject: wrong values");++cases;
+ }
+ // a gfx request served by the compute queue is reported as the compute queue
+ {reset();PhxBringup p;p.vm[0].hw=8;p.hwv[0]={1,0,1};
+  IOLockLock(p.gpuLock);p.fence(p.gq[0],77);IOLockUnlock(p.gpuLock);
+  const uint64_t va=0x100000;const uint32_t dw=8;uint64_t seq=0;assert(p.gpuSubmit(1,true,&va,&dw,1,&seq)==0);
+  assert(rejectEvents.size()==1&&rejectEvents[0].a==0&&rejectEvents[0].raw==77);++cases;}
+ // four events per queue, independently; every rejection is still counted, a valid reading is not
+ for(unsigned qi=0;qi<2;qi++){
+  reset();PhxBringup p;twoQueues(p);push(p,qi,1);
+  for(unsigned i=0;i<9;i++)assert(readFence(p,qi,100+i)==0);
+  assert(rejectEvents.size()==4&&gFenceRejects==9&&"B-54 fence_reject: limit");
+  for(unsigned i=0;i<4;i++)assert(rejectEvents[i].raw==100+i&&(rejectEvents[i].a&0xff)==qi);
+  for(unsigned i=0;i<9;i++)assert(readFence(p,1-qi,200+i)==0);
+  assert(rejectEvents.size()==8&&gFenceRejects==18&&"B-54 fence_reject: queues share a limit");
+  for(unsigned i=4;i<8;i++)assert(rejectEvents[i].raw==196+i&&(rejectEvents[i].a&0xff)==1-qi);
+  assert(readFence(p,qi,1)==1&&rejectEvents.size()==8&&gFenceRejects==18);++cases;
+ }
  printf("%u submission contention/state scenarios passed (production methods, real threads, fake hardware).\n",cases);
 }
 '''
@@ -306,7 +357,7 @@ if 'uint64_t PhxBringup::gpuRetiredLocked(' in SOURCE:
     methods.append('uint64_t PhxBringup::gpuRetiredLocked(')
 with tempfile.TemporaryDirectory() as tmp:
     p = Path(tmp)
-    (p/'test.cpp').write_text(PRELUDE + '\n'.join(method(s) for s in methods) + TESTS)
+    (p/'test.cpp').write_text(PRELUDE + '\n'.join(method(s) for s in methods) + TESTS.replace(' READER_ARG', reader_arg))
     subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
                     '-fsanitize='+os.environ.get('PHX_SANITIZERS', 'address,undefined'),
                     str(p/'test.cpp'), '-o', str(p/'test')], check=True)

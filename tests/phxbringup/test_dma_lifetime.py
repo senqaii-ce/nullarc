@@ -41,6 +41,16 @@ methods += [m for m in ['bool IOAccelPhxNativeClient::reapDeadMaps(', 'bool IOAc
                         'void IOAccelPhxNativeClient::dropDeadCount(']
             if m in SOURCE]
 
+# The fence_reject declarations as the driver has them; older sources have neither them nor the reader argument.
+if 'static constexpr uint16_t kFltEvFenceReject' in SOURCE:
+    fence_events = SOURCE[SOURCE.index('static constexpr uint16_t kFltEvFenceReject'):SOURCE.index('gFenceRejectLogged[2];')] + 'gFenceRejectLogged[2];'
+    fence_decl, reader_arg = 'uint64_t queueFence(const GpuQueue &q, uint32_t reader) const;', ',kFenceRetire'
+else:
+    fence_events = ('constexpr uint16_t kFltEvFenceReject=kFltEvHang+10;\n'
+                    '[[maybe_unused]] constexpr uint32_t kFenceSubmit=0,kFenceRetire=1,kFenceHangCheck=2,kFenceRejectEvents=4;\n'
+                    '[[maybe_unused]] static uint32_t gFenceRejectLogged[2];')
+    fence_decl, reader_arg = 'uint64_t queueFence(const GpuQueue&) const;', ''
+
 PRELUDE = r'''
 #include <cassert>
 #include <cstdint>
@@ -116,7 +126,11 @@ void IOLockFree(void*) {}
 void IOLockWakeup(void*,void*,bool) {assert(gpuDepth==1);}
 void IOFree(void *p, size_t) {assert(!gpuDepth);++metadataFrees;std::free(p);}
 void flushLine(void*) {}
-void fltEvent(uint32_t,uint32_t,uint64_t,uint64_t) {}
+FENCE_EVENTS
+static int rejectEvents[2];
+void fltEvent(uint32_t type,uint32_t a,uint64_t,uint64_t) {
+ if(type==kFltEvFenceReject){assert((a&0xff)<2);++rejectEvents[a&0xff];}
+}
 unsigned fltBegin(uint32_t,uint32_t) {return 0;}
 void fltEnd(unsigned) {}
 void IOLog(const char*, ...) {}
@@ -188,7 +202,7 @@ public:
  GpuQueue gq[2]{};
  void publishGpuStateLocked() {published=(ready?3:0)|(isSleeping?4:0)|(suspended?8:0);}
  bool realFence=false;   // retire through the driver's own fence reading and history walk, not `done`
- uint64_t queueFence(const GpuQueue&) const;
+ QUEUE_FENCE_DECL
  uint64_t realRetiredLocked() const;
  uint64_t gpuRetired() const {++fenceReads;if(realFence)return realRetiredLocked();return suspended?retiredAtSleep:done;}
  uint64_t gpuRetiredLocked() const {assert(gpuDepth==1);return gpuRetired();}
@@ -260,6 +274,7 @@ void reset() {
  timeNs=readCostNs=0;gTlbSlowAcks=gTlbMaxUs=0;
  assert(!gpuDepth&&!clientDepth);metadataFrees=0;unlockHook=nullptr;releaseHook=nullptr;
  gWdtSuspended=false;gAliveNs=42;gFenceRejects=0;
+ rejectEvents[0]=rejectEvents[1]=0;gFenceRejectLogged[0]=gFenceRejectLogged[1]=0;
 }
 '''
 
@@ -735,6 +750,18 @@ int main() {
   }
   ++cases;
  }
+ // B-54 fence_reject: re-adoption (here after a sleep) does not renew a queue's four events
+ for(unsigned qi=0;qi<2;qi++){
+  reset();PhxBringup p;p.realFence=true;p.gSeq=0;
+  assert(adopt(p,0)==0&&adopt(p,1)==0);
+  for(unsigned i=0;i<3;i++){setFence(p,qi,100+i);retired(p);}
+  assert(rejectEvents[qi]==3);
+  setFence(p,qi,0);p.setPowerState(0,nullptr);p.setPowerState(1,nullptr);
+  assert(adopt(p,0)==0&&adopt(p,1)==0&&!p.suspended);
+  for(unsigned i=0;i<3;i++){setFence(p,qi,200+i);retired(p);}
+  assert(rejectEvents[qi]==4&&rejectEvents[1-qi]==0&&gFenceRejects==6&&"B-54 fence_reject: re-adoption renewed the limit");
+  ++cases;
+ }
  printf("%d DMA lifetime scenarios passed (production method bodies, fake hardware).\n",cases);
 }
 '''
@@ -750,6 +777,7 @@ with tempfile.TemporaryDirectory(prefix='phx-dma-tests-') as folder:
     prelude = prelude.replace('QUEUE_TYPE', method('struct GpuQueue {')+';')
     prelude = prelude.replace('VA_HELPERS', 'static constexpr uint64_t kVaMask = (1ull << 48) - 1;\n' + method('static bool vaCanonical('))
     prelude = prelude.replace('SHARED_MEMORY_TYPES', '\n'.join(method('struct '+name+' {')+';' for name in ['PhxBo','PhxZombie','PhxHeldMemory']))
+    prelude = prelude.replace('FENCE_EVENTS', fence_events).replace('QUEUE_FENCE_DECL', fence_decl)
     prelude = prelude.replace('RELEASE_HELD_MEMORY', method('static void releaseHeldMemory('))
     prelude = prelude.replace('RECLAIM_PROBE_STATE', marker_and_flag)
     prelude = prelude.replace('RECLAIM_PROBE', method('static void reclaimProbe('))

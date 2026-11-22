@@ -528,7 +528,7 @@ private:
     uint64_t gSeq{0};
     bool gpuReadyLocked() const { return gq[0].ready || gq[1].ready; }
     uint64_t gpuRetiredLocked() const;
-    uint64_t queueFence(const GpuQueue &q) const;
+    uint64_t queueFence(const GpuQueue &q, uint32_t reader) const;
     IOLock *gpuLock{nullptr};
     // RLC safe mode is one state for the whole GFX block: the hang watchdog (killWaves) and the PM tick (gfxoffPolicy,
     // cgPolicy) run on separate thread calls, so entering and leaving it is serialized.
@@ -780,6 +780,12 @@ static inline void fltEnd(unsigned c) {
 }
 enum { kFltEvClientOpen = 1, kFltEvClientClose, kFltEvSubmit, kFltEvKill, kFltEvVmFault, kFltEvPower, kFltEvAdopt,
        kFltEvSmu, kFltEvBind, kFltEvHang };
+// B-54 fence_reject: a = queue (0 compute, 1 gfx) | reader << 8, b = the value read, c = the value kept. The first
+// kFenceRejectEvents of each queue in a boot are recorded; re-adoption does not renew them.
+static constexpr uint16_t kFltEvFenceReject = kFltEvHang + 10;
+enum FenceReader : uint32_t { kFenceSubmit = 0, kFenceRetire = 1, kFenceHangCheck = 2 };
+static constexpr uint32_t kFenceRejectEvents = 4;
+static uint32_t gFenceRejectLogged[2];   // gpuLock held
 static void fltEvent(uint16_t type, uint32_t a, uint64_t b, uint64_t c) {
     if (!gFlt)
         return;
@@ -2496,7 +2502,7 @@ void PhxBringup::ringPut(GpuQueue &q, uint32_t idx, uint32_t value) {
 // gpuLock held. B-54: the value read through BAR0 decides what is retired, and so which pages and VMIDs are reused.
 // RELEASE_MEM writes only this queue's own sequences, in order: anything but the last accepted value or a later
 // pending submission of this queue is refused and counted, and the last accepted value stands.
-uint64_t PhxBringup::queueFence(const GpuQueue &q) const {
+uint64_t PhxBringup::queueFence(const GpuQueue &q, uint32_t reader) const {
     const unsigned record = fltBegin(q.fenceOff, 4);
     const volatile uint32_t *f = reinterpret_cast<const volatile uint32_t *>(fbAper->getVirtualAddress() + q.fenceOff);
     const uint64_t seq = static_cast<uint64_t>(f[0]) | (static_cast<uint64_t>(f[1]) << 32);
@@ -2512,6 +2518,11 @@ uint64_t PhxBringup::queueFence(const GpuQueue &q) const {
             }
     }
     OSIncrementAtomic(&gFenceRejects);
+    const uint32_t qi = static_cast<uint32_t>(&q - gq);
+    if (gFenceRejectLogged[qi] < kFenceRejectEvents) {
+        gFenceRejectLogged[qi]++;
+        fltEvent(kFltEvFenceReject, qi | (reader << 8), seq, q.validFence);
+    }
     return q.validFence;
 }
 
@@ -2534,7 +2545,7 @@ uint64_t PhxBringup::gpuRetiredLocked() const {
     for (const GpuQueue &q : gq) {
         if (!q.ready)
             continue;
-        const uint64_t done = queueFence(q);
+        const uint64_t done = queueFence(q, kFenceRetire);
         const uint32_t tail = q.tail;
         for (uint32_t i = q.head; i != tail; i++) {
             if (q.fseq[i & 63] > done) {
@@ -2579,7 +2590,7 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
             IOLockUnlock(gpuLock);
             return kIOReturnBadArgument;
         }
-        const uint64_t done = queueFence(q);
+        const uint64_t done = queueFence(q, kFenceSubmit);
         seenDone = done;
         while (q.head != q.tail && q.fseq[q.head & 63] <= done) {
             q.doneEnd = q.fend[q.head & 63];
@@ -2700,7 +2711,7 @@ void PhxBringup::hangCheck() {
     for (GpuQueue &q : gq) {
         if (!q.ready)
             continue;
-        const uint64_t done = queueFence(q);
+        const uint64_t done = queueFence(q, kFenceHangCheck);
         fltProgress(q.gfx ? 1 : 0, done, gSeq);
         const uint32_t tail = q.tail;
         uint32_t oldest = 0;

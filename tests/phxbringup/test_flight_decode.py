@@ -1,4 +1,5 @@
 import importlib.util
+import re
 from pathlib import Path
 import struct
 import unittest
@@ -65,5 +66,38 @@ class FlightDecodeTests(unittest.TestCase):
         rows=list(m.decode(data))
         self.assertFalse(any(r['kind']=='gpu_progress' for r in rows))
         self.assertNotIn('fence_done',[r for r in rows if r['kind']=='event'][0])
+
+    def test_fence_reject_keeps_both_64_bit_values(self):
+        source=(Path(__file__).resolve().parents[2]/'src/phxbringup/PhxBringup.cpp').read_text()
+        names=re.search(r'enum \{ kFltEvClientOpen = 1,(.*?)\};',source,re.S).group(1).replace('\n',' ').split(',')
+        hang=[n.strip() for n in names].index('kFltEvHang')+2
+        kind=hang+int(re.search(r'kFltEvFenceReject = kFltEvHang \+ (\d+);',source).group(1))
+        self.assertEqual(m.BRINGUP_EVENTS[kind],'fence_reject')
+        readers=re.search(r'enum FenceReader : uint32_t \{(.*?)\};',source).group(1)
+        self.assertEqual([n.lower() for n in re.findall(r'kFence(\w+) =',readers)],[n.lower() for n in m.FENCE_READERS])
+        data=bytearray(1048576)
+        cases=[(q,r,2**64-1-r,(5<<32)+q) for q in (0,1) for r in (0,1,2)]+[(7,9,1,2)]
+        struct.pack_into('<QIIQQQQ',data,0,m.MAGIC,2,3,100,30,2,len(cases))
+        for i,(q,r,raw,kept) in enumerate(cases):
+            struct.pack_into('<QHHIQQ',data,0x900+i*32,100,1,kind,q|(r<<8),raw,kept)
+            struct.pack_into('<Q',data,0x70000+i*8,i+1)
+        events=[r for r in m.decode(data) if r['kind']=='event']
+        self.assertEqual([(e['type_name'],e['queue'],e['reader'],e['fence_read'],e['fence_kept']) for e in events],
+                         [('fence_reject',q,r,raw,kept) for (q,r),(_,_,raw,kept) in
+                          zip([(q,r) for q in ('compute','gfx') for r in ('submit','retire','hangCheck')]+[('unknown','unknown')],cases)])
+
+    def test_older_records_decode_as_before(self):
+        # every older type, in both format versions: names and fields unchanged, no fence_reject fields
+        old=['?','open','close','submit','kill','vmfault','power','adopt','smu','bind','hang','wdt','cc6','KTEXT',
+             'DMA_STOP','CTX_HOLD','CTX_RECLAIM','vmfault_owner','vmfault_walk_a','vmfault_walk_b']
+        for version in (1,2):
+            data=bytearray(1048576)
+            struct.pack_into('<QIIQQQQ',data,0,m.MAGIC,version,3,100,30,2,len(old))
+            for kind in range(len(old)):
+                struct.pack_into('<QHHIQQ',data,0x900+kind*32,100,1,kind,0x101,7,8)
+                struct.pack_into('<Q',data,0x70000+kind*8,kind+1)
+            events=[r for r in m.decode(data) if r['kind']=='event']
+            self.assertEqual([e['type_name'] for e in events],old)
+            self.assertFalse(any('fence_read' in e or 'reader' in e or 'queue' in e for e in events))
 
 if __name__=='__main__':unittest.main()

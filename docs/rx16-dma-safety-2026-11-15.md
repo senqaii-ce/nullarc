@@ -2128,3 +2128,15 @@ starts it at the value it writes. Anything else keeps the last accepted value an
 - limits: a bad reading equal to a pending sequence of the same queue still passes; a fence that stays invalid keeps
   memory pinned and the queue busy instead of releasing it; the counter is lost at a reboot and the flight record
   stores the validated value, not the raw one.
+
+### B-54 fence_reject flight event (2026-11-22, orch-23): source and tests only, not installed
+
+orch-23 approved the fence validation. The first four refused readings of each queue in a boot now write event 20:
+a = queue | reader << 8 (submit, retire, hangCheck), b = the value read, c = the value kept; re-adoption does not renew
+the four, every refusal still counts in `debug.phx_fence_rejects`.
+- 16 test files pass (submit 40, DMA lifetime 129, decoder 7); 14 broken variants and the two earlier sources each fail
+  by an assertion. The 14 readable saved records decode identically, the one unreadable snapshot is refused as before.
+- built without installing: `~/rx16-build/out/fence-validation-20261122/reject-event-tree`
+  (UUID 0558AFDE-363F-3FAF-BED9-B80157EC55B0), warnings and imports as the unpatched build.
+- limits: the 4096-event ring can overwrite early refusals; the kext's own text view (`debug.phx_flight_prev`) names
+  types up to 16 only, so decode the raw record with tools/phxctl/decode_flight.py.

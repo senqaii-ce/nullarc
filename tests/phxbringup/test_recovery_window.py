@@ -19,7 +19,7 @@ harness = r'''
 #include <vector>
 static uint64_t now;
 static int gHangMs=3000;
-static const unsigned kFltEvHang=10;
+static const unsigned kFltEvHang=10,kFenceHangCheck=2;
 static uint64_t mach_absolute_time(){return now;}
 static void nanoseconds_to_absolutetime(uint64_t n,uint64_t *v){*v=n;}
 static void fltEvent(unsigned,unsigned,uint64_t,bool){}
@@ -44,7 +44,7 @@ public:
  uint64_t gSeq=0;
  bool dmaSafe() const{return safe;}
  std::vector<Kill> kills;
- uint64_t queueFence(const GpuQueue&) const{return done;}
+ uint64_t queueFence(const GpuQueue&,unsigned reader) const{assert(reader==kFenceHangCheck);return done;}
  void killWaves(unsigned vmid,bool all){assert(gpuDepth==1);kills.push_back({now,vmid,all});}
  void hangCheck();
 };

@@ -9,7 +9,9 @@ MAGIC = 0x31544c4636315852
 PROGRESS_MAGIC = 0x474f525036325850   # meta[6] from b62: progress block and submit fences
 BRINGUP_EVENTS = ['?', 'open', 'close', 'submit', 'kill', 'vmfault', 'power', 'adopt',
                   'smu', 'bind', 'hang', 'wdt', 'cc6', 'KTEXT', 'DMA_STOP', 'CTX_HOLD', 'CTX_RECLAIM',
-                  'vmfault_owner', 'vmfault_walk_a', 'vmfault_walk_b']
+                  'vmfault_owner', 'vmfault_walk_a', 'vmfault_walk_b', 'fence_reject']
+FENCE_QUEUES = ('compute', 'gfx')
+FENCE_READERS = ('submit', 'retire', 'hangCheck')   # PhxBringup.cpp FenceReader
 # phxflight.h: kEvPower 1, kEvFbEvent 2, kEvIopFail 3, kEvResume 4, kEvAliasMap 5, kEvIopSrc 6
 ACCEL_EVENTS = [None, 'power', 'fb_event', 'iop_fail', 'resume', 'alias_map', 'iop_src']
 FAULT_STATES = {0: 'no client', 1: 'live mapping', 2: 'dropped mapping (held)', 3: 'mapping of a freed BO',
@@ -72,6 +74,11 @@ def decode(data):
                 base = 0 if kind == 18 else 2
                 event.update(levels=a & 0xff, into_page_tables=bool(a & 0x100),
                              **{f'entry{base}': hex(b), f'entry{base + 1}': hex(c)})
+            if name == 'bringup' and kind == 20:   # B-54: a refused queue fence reading
+                queue, reader = a & 0xff, a >> 8
+                event.update(queue=FENCE_QUEUES[queue] if queue < len(FENCE_QUEUES) else 'unknown',
+                             reader=FENCE_READERS[reader] if reader < len(FENCE_READERS) else 'unknown',
+                             fence_read=b, fence_kept=c)
             if name == 'bringup' and kind == 17:   # b63: the owner of the vmfault just before it
                 event.update(pid=a, last_submit=b & 0xffffffff, retired=b >> 32,
                              state=FAULT_STATES.get(c & 0xff, 'unknown'), bo=(c >> 8) & 0xffff, held_to=c >> 24)
