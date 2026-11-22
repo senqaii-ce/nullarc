@@ -2438,3 +2438,8 @@ Memory map from that boot's e820 against macOS: System RAM 12682514432 bytes aga
 0x340000000-0x43fffffff lies in an e820 reserved range, as do the fixed physical mappings found on our GPU-off path
 (flight record, FCH/watchdog MMIO). For macOS only totals were compared, so this comparison cannot determine whether macOS gives these addresses to the page cache.
 It also says nothing about the IOMMU state under macOS or about dynamic DMA addresses.
+
+Owner's addition to the Linux check (orch-46): there were two runs. The stick was pulled by accident during the first;
+it stayed in for the second, whose hash was correct. The pull can explain the eight errors, but the photos do not show
+which run they belong to. The journal is optional and the backup does not wait for it: next is a verified backup to a
+non-USB target the owner picks. An uncached-write trial on an empty stick would need its own consent.
