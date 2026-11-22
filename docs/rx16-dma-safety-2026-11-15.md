@@ -2295,3 +2295,10 @@ ad-hoc signed, same UUID 58E1B338-FF0E-3A20-84C7-64EA2D303EBC, binary SHA-256
 - orch-31: reserved directory names compare without case (FAT32).
 - tests: installer 15 (APFS and a FAT32 image), scripts 16 with fake commands. The ESP was not mounted.
 - EFI write and reboot need the user's explicit consent; a GPU test needs a separate one.
+
+### 0b1ea2a installed (2026-11-22 11:02:16): EFI only, before the first boot with it
+
+The user chose "Kurulumu onaylıyorum" for backup, install, a reboot with acceleration off, and rollback if needed (not a
+GPU test). `run.sh check`, then `run.sh apply`: exit 0. Re-read from a read-only mount: UUID 58E1B338, binary
+92617d14..., signature valid, PBWALK63 = 56c1409c... (6C550A97), config.plist unchanged, no ._ files. Independent copy
+in `live-before` matches. The menu entries named in ROLLBACK.txt exist. Next: reboot, `verify.sh after`.
