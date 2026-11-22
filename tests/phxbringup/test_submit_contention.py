@@ -43,7 +43,7 @@ constexpr unsigned kRegCtx0BaseLo=0,kRegCtx0Cntl=64,kRegCtx0StartLo=128,kRegCtx0
 static int gHangMs=3000;
 static std::atomic<uint64_t> now{0};
 static std::atomic<unsigned> pollSleeps{0},powerSleeps{0};
-static std::atomic<int> gSubmitWaits{0},gSubmitBusy{0};
+static std::atomic<int> gSubmitWaits{0},gSubmitBusy{0},gFenceRejects{0};
 static int OSIncrementAtomic(std::atomic<int> *p){return (*p)++;}
 static std::function<void()> pollHook;
 static thread_local unsigned gpuDepth=0;
@@ -116,7 +116,7 @@ QUEUE_TYPE
 '''.replace('QUEUE_TYPE', SOURCE[queue_start:queue_end])
 
 TESTS = r'''
-static void reset(){assert(!gpuDepth);now=0;pollSleeps=powerSleeps=0;pollHook={};gSubmitWaits=gSubmitBusy=0;}
+static void reset(){assert(!gpuDepth);now=0;pollSleeps=powerSleeps=0;pollHook={};gSubmitWaits=gSubmitBusy=gFenceRejects=0;}
 static IOReturn submit(PhxBringup &p,unsigned handle,uint64_t *seq){const uint64_t va=0x100000;const uint32_t dw=8;return p.gpuSubmit(handle,false,&va,&dw,1,seq);}
 static void pending(PhxBringup &p,unsigned count){
  auto &q=p.gq[0];q.tail=count;q.wptr=count*12;p.gSeq=count;
@@ -126,6 +126,16 @@ static void pending(PhxBringup &p,unsigned count){
 static void fullVmids(PhxBringup &p){
  pending(p,8);p.hwTick=8;
  for(unsigned i=0;i<8;i++){p.vm[i].hw=8+i;p.hwv[i]={i+1,i+1,i+1};p.gq[0].fvmid[i]=8+i;}
+}
+static void twoQueues(PhxBringup &p){
+ auto &g=p.gq[1];g.ready=g.gfx=true;g.ringDw=4096;g.ringOff=16384;g.wbOff=23000;g.fenceOff=22000;g.dbByte=8;
+}
+static void push(PhxBringup &p,unsigned qi,uint64_t seq){
+ auto &q=p.gq[qi];q.fseq[q.tail&63]=seq;q.wptr+=12;q.fend[q.tail&63]=q.wptr;q.fvmid[q.tail&63]=8;q.tail=q.tail+1;
+ if(seq>p.gSeq)p.gSeq=seq;
+}
+static uint64_t readFence(PhxBringup &p,unsigned qi,uint64_t raw){
+ IOLockLock(p.gpuLock);p.fence(p.gq[qi],raw);const uint64_t done=p.queueFence(p.gq[qi]);IOLockUnlock(p.gpuLock);return done;
 }
 static void waitPower(unsigned n){
  const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(2);
@@ -234,6 +244,56 @@ int main(){unsigned cases=0;
    p.checkFlushBeforePublish=false;assert(submit(p,1,&seq)==0&&seq==2&&p.binds==1);
   }
   ++cases;
+ }
+ // B-54 fence_validation, for each queue as the one under test (compute, gfx); its sequences are interleaved
+ // with the other queue's.
+ for(unsigned qi=0;qi<2;qi++){
+  const unsigned other=1-qi;
+  // valid readings: repeated, several submissions completed at once, the last one reread after its history is popped
+  {reset();PhxBringup p;twoQueues(p);
+   for(uint64_t s=1;s<=5;s++)push(p,qi,s);
+   assert(readFence(p,qi,0)==0&&p.gpuRetired()==0);
+   assert(readFence(p,qi,3)==3&&readFence(p,qi,3)==3&&p.gpuRetired()==3);
+   assert(readFence(p,qi,5)==5&&p.gpuRetired()==5);
+   const uint64_t va=0x100000;const uint32_t dw=8;uint64_t seq=0;
+   assert(p.gpuSubmit(1,qi==1,&va,&dw,1,&seq)==0&&seq==6);
+   assert(p.gq[qi].tail-p.gq[qi].head==1);   // the five finished ones left the history
+   assert(readFence(p,qi,5)==5&&p.gpuRetired()==5&&readFence(p,qi,6)==6&&p.gpuRetired()==6);
+   assert(gFenceRejects==0);++cases;}
+  // regression, future, torn and all-ones readings, and the other queue's sequences
+  {reset();PhxBringup p;twoQueues(p);
+   for(uint64_t s:{1,3,5})push(p,qi,s);
+   for(uint64_t s:{2,4,6})push(p,other,s);
+   assert(readFence(p,qi,3)==3&&p.gpuRetired()==1&&gFenceRejects==0);
+   const uint64_t bad[]={0,1,2,4,6,7,1000,uint64_t(1)<<32,(uint64_t(1)<<32)|5,0xffffffffull,~0ull};
+   int rejected=0;
+   for(uint64_t raw:bad){
+    assert(readFence(p,qi,raw)==3&&"B-54 fence_validation: invalid reading accepted");
+    assert(gFenceRejects==++rejected);
+    assert(p.gpuRetired()==1);++rejected;assert(gFenceRejects==rejected);
+   }
+   assert(readFence(p,qi,5)==5&&gFenceRejects==rejected);   // a later valid reading still advances
+   assert(p.gpuRetired()==1&&readFence(p,other,6)==6&&p.gpuRetired()==6);++cases;}
+  // the history ring and its 32-bit indices wrap
+  {reset();PhxBringup p;twoQueues(p);p.gq[qi].head=p.gq[qi].tail=0xfffffffeu;
+   for(uint64_t s=1;s<=4;s++)push(p,qi,s);
+   assert(readFence(p,qi,9)==0&&readFence(p,qi,4)==4&&p.gpuRetired()==4&&gFenceRejects==1);++cases;}
+  // a bad reading at submission neither pops the history nor frees ring space or a hardware VMID
+  for(unsigned pressure=0;pressure<2;pressure++){
+   reset();PhxBringup p;twoQueues(p);const unsigned count=pressure?8:63;
+   for(uint64_t s=1;s<=count;s++)push(p,qi,s);
+   p.hwTick=8;for(unsigned i=0;i<8;i++){p.vm[i].hw=8+i;p.hwv[i]={i+1,count,i+1};}
+   IOLockLock(p.gpuLock);p.fence(p.gq[qi],~0ull);IOLockUnlock(p.gpuLock);
+   const uint64_t va=0x100000;const uint32_t dw=8;uint64_t seq=999;
+   assert(p.gpuSubmit(9,qi==1,&va,&dw,1,&seq)==kIOReturnBusy&&"B-54 fence_validation: bad reading recycled resources");
+   assert(p.gq[qi].head==0&&p.gq[qi].doneEnd==0&&p.gSeq==count&&p.binds==0&&gFenceRejects>0);++cases;}
+  // changing garbage is not progress: the hang clock keeps running
+  {reset();PhxBringup p;twoQueues(p);push(p,qi,1);p.completeOnKill=false;
+   for(uint64_t t=0;t<=7;t++){
+    now=t*500000000ull;IOLockLock(p.gpuLock);p.fence(p.gq[qi],1000+t);IOLockUnlock(p.gpuLock);p.hangCheck();
+   }
+   assert(p.kills==1&&"B-54 fence_validation: garbage restarted the hang clock");
+   assert(p.gq[qi].lastDone==0&&gFenceRejects>=8);++cases;}
  }
  printf("%u submission contention/state scenarios passed (production methods, real threads, fake hardware).\n",cases);
 }

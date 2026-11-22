@@ -47,6 +47,7 @@ PRELUDE = r'''
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 using SInt32 = int32_t;
 using UInt32 = uint32_t;
 using IOOptionBits = uint32_t;
@@ -89,7 +90,7 @@ static uint64_t gAliveNs;
 static void wdtStop(const char*){}
 class IOService {};
 static constexpr uint32_t kTlbTimeoutUs = 100000;
-static volatile SInt32 gTlbSlowAcks, gTlbMaxUs;
+static volatile SInt32 gTlbSlowAcks, gTlbMaxUs, gFenceRejects;
 static uint64_t timeNs, readCostNs;
 static uint64_t fltNs() { return timeNs; }
 static int sleeps, delays, regWrites, tlbRequests, releases, completes, failures, metadataFrees;
@@ -116,6 +117,8 @@ void IOLockWakeup(void*,void*,bool) {assert(gpuDepth==1);}
 void IOFree(void *p, size_t) {assert(!gpuDepth);++metadataFrees;std::free(p);}
 void flushLine(void*) {}
 void fltEvent(uint32_t,uint32_t,uint64_t,uint64_t) {}
+unsigned fltBegin(uint32_t,uint32_t) {return 0;}
+void fltEnd(unsigned) {}
 void IOLog(const char*, ...) {}
 void memUncharge(uint64_t n) { uncharged+=n; }
 int OSIncrementAtomic(volatile SInt32 *p) { return ++*p; }
@@ -184,7 +187,10 @@ public:
  QUEUE_TYPE
  GpuQueue gq[2]{};
  void publishGpuStateLocked() {published=(ready?3:0)|(isSleeping?4:0)|(suspended?8:0);}
- uint64_t gpuRetired() const {++fenceReads;return suspended?retiredAtSleep:done;}
+ bool realFence=false;   // retire through the driver's own fence reading and history walk, not `done`
+ uint64_t queueFence(const GpuQueue&) const;
+ uint64_t realRetiredLocked() const;
+ uint64_t gpuRetired() const {++fenceReads;if(realFence)return realRetiredLocked();return suspended?retiredAtSleep:done;}
  uint64_t gpuRetiredLocked() const {assert(gpuDepth==1);return gpuRetired();}
  VM_CTX_METHOD
  uint32_t hwVmidCtx(uint32_t id) {return hwv[id-8].ctx;}
@@ -253,7 +259,7 @@ void reset() {
  sleeps=delays=regWrites=tlbRequests=releases=completes=failures=0;uncharged=0;sleepHook=nullptr;
  timeNs=readCostNs=0;gTlbSlowAcks=gTlbMaxUs=0;
  assert(!gpuDepth&&!clientDepth);metadataFrees=0;unlockHook=nullptr;releaseHook=nullptr;
- gWdtSuspended=false;gAliveNs=42;
+ gWdtSuspended=false;gAliveNs=42;gFenceRejects=0;
 }
 '''
 
@@ -274,6 +280,16 @@ static IOReturn adopt(PhxBringup &p,unsigned qi) {
  const uint64_t base=qi?0x8000:0x1000;
  const uint64_t in[6]={base,256,base+0x1000,qi*8ull,0,(base+0x2000)|qi};
  return p.adoptQueue(in);
+}
+static void setFence(PhxBringup &p,unsigned qi,uint64_t v) {
+ auto *f=reinterpret_cast<volatile uint32_t*>(p.fbAper->getVirtualAddress()+p.gq[qi].fenceOff);
+ f[0]=uint32_t(v);f[1]=uint32_t(v>>32);
+}
+static void push(PhxBringup &p,unsigned qi,uint64_t seq) {
+ auto &q=p.gq[qi];q.fseq[q.tail&63]=seq;q.tail=q.tail+1;if(seq>p.gSeq)p.gSeq=seq;
+}
+static uint64_t retired(PhxBringup &p) {
+ IOLockLock(p.gpuLock);const uint64_t r=p.gpuRetiredLocked();IOLockUnlock(p.gpuLock);return r;
 }
 static uint32_t bind(PhxBringup &p, uint32_t handle=1) {
  IOLockLock(p.gpuLock);const uint32_t id=p.vmBind(handle);IOLockUnlock(p.gpuLock);return id;
@@ -653,6 +669,72 @@ int main() {
  {reset();PhxBringup p;IOMemoryDescriptor md;md.failAt=1;p.suspended=true;
   assert(p.vmMap(1,4096,&md,0,8192)==kIOReturnVMError);
   assert(p.ptes[1]==0&&p.ptes[2]==0&&regWrites==0&&!gDmaUnsafe);++cases;}
+ // B-54 fence_validation: real adoption, fence reading and retirement. Work 10 is pending on the queue under test,
+ // 11 on the other one; no invalid reading may release the BO, remove its entries or unpin its host pages.
+ for(unsigned qi=0;qi<2;qi++)for(uint64_t bad:{uint64_t(11),uint64_t(1000),uint64_t(1)<<32,~uint64_t(0)})
+ for(int path=0;path<5;path++){
+  reset();PhxBringup p;p.realFence=true;p.gSeq=0;
+  assert(adopt(p,0)==0&&adopt(p,1)==0&&bind(p)==8);
+  IOMemoryDescriptor md,m2;m2.base=0x200000;IOAccelPhxNativeClient c(&p);
+  c.bos[1]={&md,4096,2,0,nullptr,true};c.bos[2]={&m2,4096,2,0,nullptr,false};
+  c.maps[0]={true,1,4096+0x10000,4096};assert(p.vmMap(1,4096+0x10000,&md,0,4096)==0);
+  const uint64_t pte=p.ptes[1];assert(pte);
+  push(p,qi,10);push(p,1-qi,11);c.lastSeq=10;setFence(p,qi,bad);
+  IOExternalMethodArguments a{{1}};phxn_gem_va v{};v.handle=1;v.va_address=0x11000;v.map_size=4096;
+  IOExternalMethodArguments g{};g.structureInput=&v;
+  if(path==0||path==4){                         // FREE, open client
+   assert(c.doBoFree(&a)==0);
+   assert(releases==0&&completes==0&&"B-54 fence_validation: invalid reading released pages");
+   c.reapZombies(false);assert(c.nZombies==1);
+  }else if(path==1){                            // UNMAP, then the same VA for another BO
+   v.operation=PHX_AMDGPU_VA_OP_UNMAP;assert(c.doGemVa(&g)==0);
+   assert(p.ptes[1]==pte&&"B-54 fence_validation: invalid reading removed a mapping");
+   v.handle=2;v.operation=PHX_AMDGPU_VA_OP_MAP;assert(c.doGemVa(&g)==kIOReturnBusy);
+  }else{                                        // client close; path 3: then the sleep drain
+   c.clientClose();
+   assert(c.quarantined&&"B-54 fence_validation: invalid reading closed a busy context");
+   assert(!p.reapQuarantined());
+   if(path==3){
+    p.setPowerState(0,nullptr);
+    assert(p.suspended&&p.retiredAtSleep<10&&p.vm[0].held.active);
+   }
+  }
+  assert(p.ptes[1]==pte&&releases==0&&completes==0&&!gDmaUnsafe&&gFenceRejects>0);
+  if(path==3){++cases;continue;}                // frozen with work pending: held until reboot
+  if(path==4){                                  // open client asleep with the bad reading: held until re-adoption
+   p.setPowerState(0,nullptr);assert(p.retiredAtSleep<10);
+   p.setPowerState(1,nullptr);c.reapZombies(false);assert(p.ptes[1]==pte&&releases==0);
+   assert(adopt(p,qi)==0&&p.suspended);c.reapZombies(false);assert(p.ptes[1]==pte&&releases==0);
+   ++cases;continue;
+  }
+  setFence(p,qi,10);                            // the real completion
+  if(path==1){v.handle=2;assert(c.doGemVa(&g)==0&&p.ptes[1]&&p.ptes[1]!=pte);}
+  else{
+   if(path==0){c.reapZombies(false);assert(!p.ptes[1]);}else assert(p.reapQuarantined());
+   assert(md.released==1&&completes==1&&releases==(path==0?1:2));   // a closed client gives up its second BO too
+  }
+  ++cases;
+ }
+ // B-54 fence_after_wake: re-adoption, in either order, starts each queue from the value written then.
+ for(unsigned first=0;first<2;first++){
+  reset();PhxBringup p;p.realFence=true;p.gSeq=0;
+  assert(adopt(p,0)==0&&adopt(p,1)==0);
+  push(p,0,20);push(p,1,21);setFence(p,0,20);setFence(p,1,21);assert(retired(p)==21&&gFenceRejects==0);
+  p.setPowerState(0,nullptr);assert(p.retiredAtSleep==21);p.setPowerState(1,nullptr);
+  setFence(p,0,~0ull);setFence(p,1,~0ull);      // the carve-out after the power cycle
+  assert(adopt(p,first)==0&&p.suspended&&retired(p)==21&&gFenceRejects==0);
+  assert(adopt(p,1-first)==0&&!p.suspended&&retired(p)==21&&gFenceRejects==0);
+  for(unsigned qi=0;qi<2;qi++){
+   const uint64_t seq=22+qi;push(p,qi,seq);assert(retired(p)==seq-1);
+   for(uint64_t bad:{uint64_t(0),uint64_t(20),seq+1,~uint64_t(0)}){
+    const int before=gFenceRejects;setFence(p,qi,bad);
+    assert(retired(p)==seq-1&&"B-54 fence_after_wake: stale or invalid reading accepted");
+    assert(gFenceRejects==before+1);
+   }
+   const int before=gFenceRejects;setFence(p,qi,seq);assert(retired(p)==seq&&gFenceRejects==before);
+  }
+  ++cases;
+ }
  printf("%d DMA lifetime scenarios passed (production method bodies, fake hardware).\n",cases);
 }
 '''
@@ -671,7 +753,9 @@ with tempfile.TemporaryDirectory(prefix='phx-dma-tests-') as folder:
     prelude = prelude.replace('RELEASE_HELD_MEMORY', method('static void releaseHeldMemory('))
     prelude = prelude.replace('RECLAIM_PROBE_STATE', marker_and_flag)
     prelude = prelude.replace('RECLAIM_PROBE', method('static void reclaimProbe('))
-    source.write_text(prelude + '\n\n'.join(method(m) for m in methods) + TESTS)
+    real = [method('uint64_t PhxBringup::queueFence('),
+            method('uint64_t PhxBringup::gpuRetiredLocked(').replace('::gpuRetiredLocked(', '::realRetiredLocked(')]
+    source.write_text(prelude + '\n\n'.join([method(m) for m in methods] + real) + TESTS)
     subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fsanitize=address,undefined',
                     str(source),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True)

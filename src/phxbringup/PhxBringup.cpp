@@ -190,7 +190,7 @@ static volatile SInt32 gDmaUnsafe, gTlbTimeouts, gMemQuarantined;
 static volatile SInt32 gMemDeadMaps, gMemDeadTotal, gMemMapWaits, gMemMapRefused;   // B-49 deferred unmapping
 static volatile SInt32 gMemQuarantineTotal, gMemReclaimed;
 static constexpr uint32_t kTlbTimeoutUs = 100000; // amdgpu's normal ACK budget, measured by elapsed time here
-static volatile SInt32 gTlbSlowAcks, gTlbMaxUs;
+static volatile SInt32 gTlbSlowAcks, gTlbMaxUs, gFenceRejects;
 SYSCTL_QUAD(_debug, OID_AUTO, phx_mem_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gMemBytes,
             "bytes of BOs and host imports held by all clients");
 SYSCTL_QUAD(_debug, OID_AUTO, phx_mem_peak, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gMemPeak, "peak of phx_mem_bytes");
@@ -216,6 +216,7 @@ PHX_MEM_RO(phx_dma_unsafe, gDmaUnsafe, "1: DMA safety lost; submissions stopped 
 PHX_MEM_RO(phx_tlb_timeouts, gTlbTimeouts, "GPUVM invalidations without an acknowledgement");
 PHX_MEM_RO(phx_tlb_slow_acks, gTlbSlowAcks, "successful GPUVM invalidations taking at least 1 ms");
 PHX_MEM_RO(phx_tlb_max_us, gTlbMaxUs, "longest observed GPUVM acknowledgement wait, microseconds");
+PHX_MEM_RO(phx_fence_rejects, gFenceRejects, "queue fence readings refused: not a pending submission of that queue (B-54)");
 PHX_MEM_RO(phx_mem_quarantined, gMemQuarantined, "closed clients whose GPU memory is still held");
 PHX_MEM_RO(phx_mem_quarantine_total, gMemQuarantineTotal, "closed clients placed in quarantine since boot");
 PHX_MEM_RO(phx_mem_reclaimed, gMemReclaimed, "quarantined clients reclaimed after retirement and TLB acknowledgement");
@@ -272,7 +273,7 @@ static struct sysctl_oid *const kMemOids[] = {
     &sysctl__debug_phx_reclaim_probe, &sysctl__debug_phx_reclaim_probe_hits,
     &sysctl__debug_phx_reclaim_probe_slots, &sysctl__debug_phx_reclaim_probe_good,
     &sysctl__debug_phx_dma_unsafe, &sysctl__debug_phx_tlb_timeouts, &sysctl__debug_phx_mem_quarantined,
-    &sysctl__debug_phx_tlb_slow_acks, &sysctl__debug_phx_tlb_max_us,
+    &sysctl__debug_phx_tlb_slow_acks, &sysctl__debug_phx_tlb_max_us, &sysctl__debug_phx_fence_rejects,
     &sysctl__debug_phx_mem_quarantine_total, &sysctl__debug_phx_mem_reclaimed,
     &sysctl__debug_phx_mem_bytes, &sysctl__debug_phx_mem_peak, &sysctl__debug_phx_mem_cap_mb,
     &sysctl__debug_phx_mem_ref_vis, &sysctl__debug_phx_mem_ref_hi, &sysctl__debug_phx_mem_ref_gtt,
@@ -517,6 +518,7 @@ private:
         uint32_t fvmid[64];                     // the hardware VMID each outstanding submission runs under
         volatile uint32_t head, tail;
         uint64_t lastDone, lastProgress;        // the hang watchdog's view: fence seen last, and when it last moved
+        mutable uint64_t validFence;            // the last fence value queueFence accepted (gpuLock held)
         uint64_t killedSeq; bool killedAll;
         // Adopted before the last sleep froze the queues and not adopted again since: its ring, fence and wptr
         // belong to the GPU as it was before the power cycle. Submissions stay held until no queue is stale.
@@ -2385,6 +2387,7 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
     q.fenceOff = static_cast<uint32_t>(fenceOff);
     q.dbByte = dbByte;
     q.wptr = q.doneEnd = wptr;
+    q.validFence = gSeq;   // the value written to the fence below
     volatile uint32_t *fence = reinterpret_cast<volatile uint32_t *>(fbAper->getVirtualAddress() + fenceOff);
     fence[0] = static_cast<uint32_t>(gSeq);
     fence[1] = static_cast<uint32_t>(gSeq >> 32);
@@ -2490,12 +2493,26 @@ void PhxBringup::ringPut(GpuQueue &q, uint32_t idx, uint32_t value) {
     *reinterpret_cast<volatile uint32_t *>(fbAper->getVirtualAddress() + q.ringOff + slot * 4) = value;
 }
 
+// gpuLock held. B-54: the value read through BAR0 decides what is retired, and so which pages and VMIDs are reused.
+// RELEASE_MEM writes only this queue's own sequences, in order: anything but the last accepted value or a later
+// pending submission of this queue is refused and counted, and the last accepted value stands.
 uint64_t PhxBringup::queueFence(const GpuQueue &q) const {
     const unsigned record = fltBegin(q.fenceOff, 4);
     const volatile uint32_t *f = reinterpret_cast<const volatile uint32_t *>(fbAper->getVirtualAddress() + q.fenceOff);
     const uint64_t seq = static_cast<uint64_t>(f[0]) | (static_cast<uint64_t>(f[1]) << 32);
     fltEnd(record);
-    return seq;
+    if (seq == q.validFence)
+        return seq;
+    if (seq > q.validFence) {
+        const uint32_t tail = q.tail;
+        for (uint32_t i = q.head; i != tail; i++)
+            if (q.fseq[i & 63] == seq) {
+                q.validFence = seq;
+                return seq;
+            }
+    }
+    OSIncrementAtomic(&gFenceRejects);
+    return q.validFence;
 }
 
 // Everything up to the returned sequence has finished: the oldest submission still running on any queue, minus one.

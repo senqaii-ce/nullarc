@@ -2116,3 +2116,15 @@ Against v6.12 sources (`~/rx16-build/out/amdgpu-v6.12-ref-20261122`, SHA256 ther
    cached page-table memory. The tables are clflushed after CPU writes.
 MTYPE confirmed from the headers: gfx11 `map_mtype` can return only 0, 1, 2 or 3; 4 is a defined encoding (C_RW_S).
 None of these is shown to cause B-54.
+
+### B-54 fence validation (2026-11-22, orch-22): source and tests only, not installed
+
+`queueFence` accepts, per queue, only the last accepted value or a later pending submission of that queue; adoption
+starts it at the value it writes. Anything else keeps the last accepted value and counts in `debug.phx_fence_rejects`.
+- tests/phxbringup: submit contention 19 -> 31 scenarios, DMA lifetime 85 -> 127; all 16 test files pass. The previous
+  source and eight broken variants of the check each fail at least one of the two.
+- built without installing in `~/rx16-build/out/fence-validation-20261122/patched-tree` (UUID
+  C07B619A-993C-3920-A8F9-2254B4CD8EE5); warnings and undefined symbols equal the unpatched build.
+- limits: a bad reading equal to a pending sequence of the same queue still passes; a fence that stays invalid keeps
+  memory pinned and the queue busy instead of releasing it; the counter is lost at a reboot and the flight record
+  stores the validated value, not the raw one.
