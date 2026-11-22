@@ -2053,3 +2053,29 @@ all explained by a byte-3 change of the faulting instruction alone. Runs recorde
 Next, with the user's agreement: `tools/diag/ramcheck.c` for 60 min on the firmware framebuffer
 (`~/rx16-build/out/ramcheck-fwfb-20261122/run.sh`), address-dependent patterns and inverses, stops at the first
 difference with the expected and read cache line. In parallel a read-only audit of the import and BO release paths.
+
+### B-54 audit, first pass: imports, retirement, invalidation, page tables (Claude, 2026-11-22; static, no fix applied)
+
+Compared with amdgpu of Linux v6.12 (`gfx_v11_0.c`, `gmc_v11_0.c`, `gfxhub_v3_0.c`, `amdgpu_ib.c`).
+
+Checked, no defect seen:
+- the submission fence is dword for dword `gfx_v11_0_ring_emit_fence` (GL2 write-back, GLM, CACHE_FLUSH_AND_INV_TS);
+- the invalidation request (0x00F80000 | 1 << vmid) has the fields of `gfxhub_v3_0_get_invalidate_req`;
+- BO free / unmap defer mappings and wired pages to the client's last sequence (B-49) and remove PTEs + flush before
+  the pages go; page-table chunks are zeroed and flushed and never returned to the OS;
+- the carve-out does not look shared with macOS: at boot 1 157 477 pages (4.42 GiB) stay wired and are never given to
+  the VM (`vm_page_bootstrap`: 2 501 283 wired, of which up to 1 343 806 delayed free), which holds the 4 GiB at
+  0x340000000. This is accounting, not a read of the firmware's memory map.
+
+Differences from Linux, none shown to cause B-54:
+1. every system-memory PTE, host imports included, gets MTYPE 4 (`C_RW_S` in soc21_enum.h). Linux maps GPUVM pages
+   MTYPE_NC (0) by default and GART UC (3); it never chooses 4. The value came from mesboot's "does a write land" scan;
+2. a VMID's table base and TLB flush are done by MMIO only. Linux puts them on the ring before the job
+   (`emit_vm_flush`) followed on gfx by PFP_SYNC_ME ("otherwise we might get invalid PFP reads"), and when MES/KIQ run
+   sends even direct flushes through firmware "for GFXOFF to function properly";
+3. no CONTEXT_CONTROL before a job (Linux `emit_cntxcntl`);
+4. the fence value read through BAR0 is trusted as it is (no monotonic / upper bound check): one bad read retires
+   everything, and the pages behind it are released.
+
+Defect found (B-60): `-[NVMTLBuffer dealloc]` retires the buffer, which zeroes `_b` for imported memory, and only then
+calls the caller's deallocator with `_b.map` / `_b.size`: a no-copy import's deallocator gets (NULL, 0).
