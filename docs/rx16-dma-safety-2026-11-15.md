@@ -2302,3 +2302,13 @@ The user chose "Kurulumu onaylıyorum" for backup, install, a reboot with accele
 GPU test). `run.sh check`, then `run.sh apply`: exit 0. Re-read from a read-only mount: UUID 58E1B338, binary
 92617d14..., signature valid, PBWALK63 = 56c1409c... (6C550A97), config.plist unchanged, no ._ files. Independent copy
 in `live-before` matches. The menu entries named in ROLLBACK.txt exist. Next: reboot, `verify.sh after`.
+
+### 0b1ea2a first boot (2026-11-22 11:04:16, boot 3A7AB012-3401-49FC-BB4A-E4D108735931, GPU not initialized)
+
+`verify.sh after` passed: UUID 58E1B338, IONDRVFramebuffer active, no PhxAMDFB / NMXAccel, phxboot-off present, nothing
+armed, TLB timeouts / DMA stop / VM faults / quarantine / fence rejects 0, gpu_state 64. Orderly restart (previous
+shutdown cause 5, no valid machine-check bank, no panic report, no matching corruption line in the kernel log).
+One new report: the shutdown stall of the previous boot (still the old kext), B-31, 43rd kept on this install. Decoded
+with `spindump -i`: none of its 775 kernel frames lies in the address ranges of PhxBringup, PhxAccel or PhxCPPC.
+This boot shows only that the kext loads and stays idle. None of the five fixes has run: no queue, mapping or
+invalidation happens with the GPU off.
