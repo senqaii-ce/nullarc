@@ -20,17 +20,14 @@ EXIT = re.compile(r'^(\S+ \S+) .*\[\w+<(.+)>:(\d+)\] termination reported by lau
 
 
 def snapshot(dirs=DIRS):
+    """Raises OSError when either directory or a report in it cannot be read: that is not "no new report"."""
     files = {}
     for d in dirs:
-        try:
-            names = os.listdir(d)
-        except OSError:
-            continue
-        for name in names:
+        for name in os.listdir(d):
             path = os.path.join(d, name)
             try:
                 st = os.stat(path)
-            except OSError:
+            except FileNotFoundError:       # retired while we looked
                 continue
             if not os.path.isdir(path):
                 files[path] = [st.st_mtime, st.st_ctime]
@@ -71,7 +68,10 @@ def summary(state):
     if log.returncode:
         return ['crashwatch: log show FAILED, signal exits unknown: %s' % log.stderr.strip()], None
     exits = parse_exits(log.stdout)
-    reports = changed(state['files'], snapshot())
+    try:
+        reports = changed(state['files'], snapshot())
+    except OSError as e:
+        return ['crashwatch: report directories FAILED, new reports unknown: %s' % e], None
     by_pid = {report_pid(p): os.path.basename(p) for _, p in reports if p.endswith('.ips')}
     lines = ['report %s: %s' % r for r in reports]
     for e in exits:
@@ -89,8 +89,13 @@ def main(argv):
         print(__doc__)
         return 64
     if argv[1] == 'begin':
+        try:
+            files = snapshot()
+        except OSError as e:
+            print('crashwatch: report directories FAILED: %s' % e)
+            return 1
         with open(argv[2], 'w') as f:
-            json.dump({'time': time.time(), 'files': snapshot()}, f)
+            json.dump({'time': time.time(), 'files': files}, f)
         return 0
     with open(argv[2]) as f:
         lines, other = summary(json.load(f))

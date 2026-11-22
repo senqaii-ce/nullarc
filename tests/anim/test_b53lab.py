@@ -250,6 +250,18 @@ class CrashWatchTest(unittest.TestCase):
             os.utime(p, (1, 1))
             self.assertEqual(crashwatch.changed(before, crashwatch.snapshot((d,))), [('updated', p)])
 
+    def test_unreadable_directory_is_not_no_new_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(OSError):
+                crashwatch.snapshot((d, os.path.join(d, 'missing')))
+            locked = os.path.join(d, 'locked')
+            os.mkdir(locked, 0)
+            try:
+                with self.assertRaises(OSError):
+                    crashwatch.snapshot((d, locked))
+            finally:
+                os.chmod(locked, 0o700)
+
 
 if __name__ == '__main__':
     unittest.main()
