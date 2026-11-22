@@ -2045,3 +2045,11 @@ The writer is not identified. Two families fit "byte 3 of each word in one 64-by
 the obvious example; no such pipeline was seen in the rate-limited log), (2) a DDR5 byte lane failing under this load
 (a 32-bit subchannel with burst 16 gives the same shape; ECC disabled, DDR5-4800). The older kernel #UD panics are not
 all explained by a byte-3 change of the faulting instruction alone. Runs recorded as clean only mean "nothing crashed". E19–E22 and E24 completed without measuring memory integrity; E23 panicked.
+
+### After B-54's measurement: APFS verified, RAM check prepared (Claude, orchestrator Codex, 2026-11-22)
+
+`diskutil verifyVolume` at 06:44 on the firmware framebuffer: System (disk1s8, with its snapshot) and Data (disk1s7)
+"appear to be OK", exit 0 (`~/rx16-build/out/apfs-verify-20261122`; this covers APFS structures, not file contents).
+Next, with the user's agreement: `tools/diag/ramcheck.c` for 60 min on the firmware framebuffer
+(`~/rx16-build/out/ramcheck-fwfb-20261122/run.sh`), address-dependent patterns and inverses, stops at the first
+difference with the expected and read cache line. In parallel a read-only audit of the import and BO release paths.
