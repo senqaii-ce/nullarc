@@ -2203,3 +2203,14 @@ Open, found while checking the callers: RADV creates command buffers with 0xd2 (
 NO_INTERPROCESS_SHARING | READ_ONLY; installed binary, radv_amdgpu_cs_create / _grow), which its va_op turns into 0x8a:
 READABLE | EXECUTABLE | MTYPE_UC. Linux maps them UC (3); we map them MTYPE 4. The submission fence writes GL2 back but
 does not invalidate it, and the CPU reuses these buffers. That the CP can fetch stale commands this way is a hypothesis.
+
+### B-61 UC request (2026-11-22, orch-26): source and tests only, not installed
+
+orch-26 approved 505c9bc. vmMap now takes the GEMVA flags: `(flags & 0x1e0) == 0x80` writes MTYPE 3, every other request
+keeps 4. 0x8a -> 0x0003000000000037, 0x8e -> 0x0003000000000077, 0x0a / 0x0e unchanged from 505c9bc, 0xaa -> 4.
+- DMA lifetime 183 -> 406 scenarios, all 16 test files pass; 13 broken variants and two earlier sources each fail by an
+  assertion. Built without installing: `~/rx16-build/out/fence-validation-20261122/uc-request-tree`
+  (UUID 473B995E-1935-3E1F-B952-2BB2736815FC), warnings and imports as the unpatched build.
+- the unpatched tree rebuilds to the loaded kext's UUID (6C550A97-6A1B-3052-891C-D74371141BDF, 00cc3cc), so a candidate
+  from this tree differs from what runs now by b49d6e8, 0001984, 505c9bc and this commit only. A copy of the installed
+  kext is in `~/rx16-build/out/claude-b63walk-20261121-171324/PhxBringup-b63.kext`.

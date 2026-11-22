@@ -448,7 +448,7 @@ public:
                       PhxBo *&bos, PhxZombie *&zombies, uint32_t &nZombies);
     bool dmaSafe() const { return __atomic_load_n(&gDmaUnsafe, __ATOMIC_ACQUIRE) == 0; }
     void failDma(uint32_t handle, const char *reason);
-    IOReturn vmMap(uint32_t vmid, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size, bool writable);
+    IOReturn vmMap(uint32_t vmid, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size, uint32_t pageFlags);
     IOReturn vmUnmap(uint32_t vmid, uint64_t va, uint64_t size);
     IOReturn gpuSubmit(uint32_t vmid, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seq);
     uint64_t gpuRetired() const;
@@ -1967,6 +1967,8 @@ IOReturn PhxBringup::sysMem(uint64_t op, uint64_t a, uint64_t b, uint64_t *out0,
 static constexpr uint32_t kFirstUserVmid = 8, kNumUserVmids = 8;   // VMIDs 8..15, lent to client contexts (vmBind)
 static constexpr uint64_t kPteSysFlags = 0x77ull | (4ull << 48);  // VALID SYSTEM SNOOPED EXEC READ WRITE, MTYPE 4
 static constexpr uint64_t kPteWrite = 1ull << 6;                  // left out of a mapping that did not ask for WRITEABLE
+static constexpr uint64_t kPteMtypeMask = 7ull << 48;             // gfx10+ leaf MTYPE
+static constexpr uint64_t kPteMtypeUc = 3ull << 48;               // a mapping that asked for MTYPE_UC (RADV: command buffers)
 static constexpr uint64_t kPtAddrMask = 0x0000FFFFFFFFF000ull;
 // GC registers (absolute dword index, GC base 0x1260): context n = context 0 + n (CNTL) / + 2n (address pairs),
 // invalidation engine 17
@@ -2426,7 +2428,7 @@ IOReturn PhxBringup::claimAccel() {
     return kIOReturnSuccess;
 }
 
-IOReturn PhxBringup::vmMap(uint32_t handle, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size, bool writable) {
+IOReturn PhxBringup::vmMap(uint32_t handle, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size, uint32_t pageFlags) {
     if (!vmCtx(handle))
         return kIOReturnNotReady;
     VmCtx &c = vm[handle - 1];
@@ -2436,7 +2438,11 @@ IOReturn PhxBringup::vmMap(uint32_t handle, uint64_t va, IOMemoryDescriptor *md,
         IOLockUnlock(gpuLock);
         return kIOReturnNotReady;
     }
-    const uint64_t flags = writable ? kPteSysFlags : kPteSysFlags & ~kPteWrite;
+    uint64_t flags = kPteSysFlags;
+    if (!(pageFlags & PHX_AMDGPU_VM_PAGE_WRITEABLE))
+        flags &= ~kPteWrite;
+    if ((pageFlags & PHX_AMDGPU_VM_MTYPE_MASK) == PHX_AMDGPU_VM_MTYPE_UC)
+        flags = (flags & ~kPteMtypeMask) | kPteMtypeUc;
     uint64_t mapped = 0;
     for (uint64_t p = 0; p < size; p += 4096) {
         IOByteCount segLen = 0;
@@ -4078,9 +4084,8 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
         }
         maps[freei] = Map{true, v->handle, va, v->map_size, v->offset_in_bo, v->flags};
         if (owner->gpuReady()) {
-            // the permission belongs to this mapping, not to the BO (RADV also maps a writable BO's page read-only)
-            const bool writable = v->flags & PHX_AMDGPU_VM_PAGE_WRITEABLE;
-            const IOReturn r = ensureVmid() ? owner->vmMap(vmid, va, b->md, v->offset_in_bo, v->map_size, writable)
+            // permission and MTYPE belong to this mapping, not to the BO (RADV also maps a writable BO's page read-only)
+            const IOReturn r = ensureVmid() ? owner->vmMap(vmid, va, b->md, v->offset_in_bo, v->map_size, v->flags)
                                             : kIOReturnNoResources;
             if (r != kIOReturnSuccess) {
                 maps[freei].used = false;

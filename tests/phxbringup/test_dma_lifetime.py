@@ -53,9 +53,11 @@ else:
 
 # Leaf PTE bits, page flags and vmMap's shape as the driver has them; older sources take no permission.
 ABI = (ROOT / 'src/phxbringup/PhxNativeABI.h').read_text()
-page_flags = '\n'.join(l for l in ABI.splitlines() if l.startswith('#define PHX_AMDGPU_VM_PAGE_'))
-pte_consts = '\n'.join(l for l in SOURCE.splitlines() if l.startswith(('static constexpr uint64_t kPteSysFlags', 'static constexpr uint64_t kPteWrite')))
-vm_map_decl = ('IOReturn vmMap(uint32_t,uint64_t,IOMemoryDescriptor*,uint64_t,uint64_t,bool writable=true);'
+page_flags = '\n'.join(l for l in ABI.splitlines() if l.startswith('#define PHX_AMDGPU_VM_'))
+pte_consts = '\n'.join(l for l in SOURCE.splitlines() if l.startswith('static constexpr uint64_t kPte'))
+vm_map_decl = ('IOReturn vmMap(uint32_t,uint64_t,IOMemoryDescriptor*,uint64_t,uint64_t,uint32_t pageFlags=0xe);'
+               if 'uint64_t size, uint32_t pageFlags) {' in SOURCE else
+               'IOReturn vmMap(uint32_t,uint64_t,IOMemoryDescriptor*,uint64_t,uint64_t,bool writable=true);'
                if 'uint64_t size, bool writable) {' in SOURCE else
                'IOReturn vmMap(uint32_t,uint64_t,IOMemoryDescriptor*,uint64_t,uint64_t);')
 
@@ -808,13 +810,52 @@ int main() {
   assert(gemVa(c,MAP,f2,0x11000)==0);
   assert(p.ptes[1]==e2&&p.ptes[2]==e2&&"B-54 write_permission: a remap kept the old permission");++cases;
  }
- // only the WRITEABLE bit decides; the requested MTYPE (bits 5..8) does not reach the entry
- for(uint32_t mtype=0;mtype<6;mtype++)for(uint32_t bits=0;bits<16;bits+=2){
+ // only the WRITEABLE bit decides the permission, and the MTYPE field only when it is exactly UC
+ constexpr uint64_t kUcRw=0x0003000000000077ull,kUcRo=0x0003000000000037ull;
+ for(uint32_t high:{0u,1u<<9})for(uint32_t mtype=0;mtype<16;mtype++)for(uint32_t bits=0;bits<16;bits+=2){
   reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);c.lastSeq=0;
   c.bos[1]={&md,4096,2,0,nullptr,false};
-  assert(gemVa(c,MAP,bits|mtype<<5,0x11000)==0);
-  assert(p.ptes[1]==(0x100000|(bits&4?kRw:kRo))&&"B-54 write_permission: another flag changed the entry");++cases;
+  assert(gemVa(c,MAP,high|bits|mtype<<5,0x11000)==0);
+  const uint64_t w=p.ptes[1]&0x40,m=(p.ptes[1]>>48)&0xffff;
+  assert(w==(bits&4?0x40u:0u)&&"B-54 write_permission: another flag changed the permission");
+  assert(m==(mtype==4?3u:4u)&&"B-61 uc_request: MTYPE is not exactly the UC request");
+  assert((p.ptes[1]&0x0000ffffffffffbfull)==(0x100000|0x37)&&"B-61 uc_request: another bit changed");++cases;
  }
+ // the requests RADV makes, and 0xaa (MTYPE RW = 5) which shares bit 7 with UC: whole entries, every page
+ {
+  const struct {uint32_t req;uint64_t pte;} want[]={{0x8a,kUcRo},{0x8e,kUcRw},{0x0a,kRo},{0x0e,kRw},{0xaa,kRo},{0xae,kRw}};
+  for(int host=0;host<2;host++)for(const auto &t:want){
+   reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);c.lastSeq=0;
+   c.bos[1]={&md,8192,2,0,nullptr,host==1};
+   assert(gemVa(c,MAP,t.req,0x11000,8192)==0);
+   for(int i=0;i<2;i++){
+    const uint64_t e=p.ptes[1+i];
+    assert(((e>>48)&7)==(t.pte>>48)&&"B-61 uc_request: MTYPE");
+    assert((e&0x0000fffffffff000ull)==uint64_t(0x100000+i*4096)&&"B-61 uc_request: physical address");
+    assert((e&4)&&"B-61 uc_request: SNOOPED lost");
+    assert((e&0x40)==(t.pte&0x40)&&"B-61 uc_request: write permission");
+    assert(e==(uint64_t(0x100000+i*4096)|t.pte)&&"B-61 uc_request: another bit changed");
+   }
+   ++cases;
+  }
+ }
+ // two VAs of one BO, either order: UC stays with its mapping; a remap takes only its own request
+ for(int first=0;first<2;first++){
+  reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);c.lastSeq=0;
+  c.bos[1]={&md,4096,2,0,nullptr,false};
+  const uint32_t f1=first?0x8a:0x0e,f2=first?0x0e:0x8a;
+  const uint64_t e1=0x100000|(first?kUcRo:kRw),e2=0x100000|(first?kRw:kUcRo);
+  assert(gemVa(c,MAP,f1,0x11000)==0&&gemVa(c,MAP,f2,0x12000)==0);
+  assert(p.ptes[1]==e1&&p.ptes[2]==e2&&"B-61 uc_request: mappings of one BO share an MTYPE");
+  assert(gemVa(c,UNMAP,0,0x11000)==0&&gemVa(c,MAP,f2,0x11000)==0);
+  assert(p.ptes[1]==e2&&p.ptes[2]==e2&&"B-61 uc_request: a remap kept the old MTYPE");++cases;
+ }
+ // parked: a UC mapping is written in RAM and survives re-adoption and the first bind
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);c.lastSeq=0;p.done=10;
+  p.gq[0].ready=p.gq[1].ready=true;c.bos[1]={&md,4096,2,0,nullptr,false};p.setPowerState(0,nullptr);
+  assert(gemVa(c,MAP,0x8a,0x11000)==0&&p.ptes[1]==(0x100000|kUcRo)&&regWrites==0);
+  p.setPowerState(1,nullptr);assert(adopt(p,0)==0&&adopt(p,1)==0&&bind(p)==8);
+  assert(p.ptes[1]==(0x100000|kUcRo)&&"B-61 uc_request: parked mapping");++cases;}
  // in flight: a dropped mapping keeps its permission, the next one over its VA gets only its own
  {reset();PhxBringup p;IOMemoryDescriptor m1,m2;m2.base=0x200000;IOAccelPhxNativeClient c(&p);
   c.bos[1]={&m1,4096,2,0,nullptr,false};c.bos[2]={&m2,4096,2,0,nullptr,false};

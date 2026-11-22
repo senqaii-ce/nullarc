@@ -209,6 +209,8 @@ static_assert(__builtin_offsetof(phx_smu13_0_4_metrics, MetricsCounter) == 156, 
 #define PHX_AMDGPU_VM_PAGE_WRITEABLE  (1u << 2)
 #define PHX_AMDGPU_VM_PAGE_EXECUTABLE (1u << 3)
 #define PHX_AMDGPU_VM_PAGE_PRT        (1u << 4)
+#define PHX_AMDGPU_VM_MTYPE_MASK      (0xfu << 5)
+#define PHX_AMDGPU_VM_MTYPE_UC        (4u << 5)   /* a value of the four-bit field, not a flag */
 #define PHX_AMDGPU_CTX_OP_ALLOC_CTX    1u
 #define PHX_AMDGPU_CTX_OP_FREE_CTX     2u
 #define PHX_AMDGPU_CTX_OP_QUERY_STATE2 4u
