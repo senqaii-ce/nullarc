@@ -1,8 +1,9 @@
 // RAM check for B-54 (orchestrator orch-18): address-dependent patterns and their inverses in private memory, written
 // by one thread and verified by another. Stops at the first difference and records seed, offset and the 64 bytes
 // expected, read, and read again after a cache flush. Never forces swap. No GPU, no installs.
-//   ramcheck SECONDS MIB THREADS [SEED] [--inject OFFSET [LINE]]
+//   ramcheck SECONDS MIB THREADS [SEED] [--inject OFFSET [LINE | TRANSIENT]]
 //   --inject corrupts byte 3 at OFFSET (with LINE: of all 16 words of that cache line) in pass 1, for the self-test.
+//   TRANSIENT damages only the compared value, as an error that is gone at the next read.
 // exit 0 clean, 1 setup, 2 difference found, 3 incomplete (swap, memory pressure, signal)
 // build: clang -O2 -Wall ramcheck.c -o ramcheck
 #include <immintrin.h>
@@ -21,7 +22,7 @@ enum { kLine = 64, kChunk = 1 << 20 };
 static uint8_t *gMem;
 static size_t gBytes;
 static unsigned gThreads;
-static uint64_t gSeed, gPass, gBadOff;
+static uint64_t gSeed, gPass, gBadOff, gFirstOff, gFirst, gTransient = UINT64_MAX;
 static atomic_int gBad, gStop;
 static atomic_ullong gChecked;
 static volatile sig_atomic_t gSignal;
@@ -64,9 +65,13 @@ static void *reader(void *arg) {
     for (size_t c = a; c < b && !atomic_load(&gStop); c += kChunk) {
         size_t o = c;
         for (; o < c + kChunk && o < b; o += 8) {
-            if (*(volatile uint64_t *)(gMem + o) == pattern(o)) continue;
+            uint64_t got = *(volatile uint64_t *)(gMem + o);
+            if (__builtin_expect(o == gTransient, 0) && gPass == 1) got ^= 0x5aull << 24;
+            if (got == pattern(o)) continue;
             int none = 0;
             if (atomic_compare_exchange_strong(&gBad, &none, 1)) {
+                gFirstOff = o;
+                gFirst = got;       // the value that was compared: a transient error is gone at the next read
                 gBadOff = o & ~(uint64_t)(kLine - 1);
                 memcpy(gSeen, gMem + gBadOff, kLine);
                 _mm_mfence();
@@ -92,16 +97,26 @@ static int both(void *(*fn)(void *)) {
     return n == gThreads ? 0 : -1;
 }
 
-static uint64_t swapUsed(void) {
+static int readSwap(uint64_t *v) {
     struct xsw_usage u;
     size_t n = sizeof u;
-    return sysctlbyname("vm.swapusage", &u, &n, NULL, 0) ? 0 : u.xsu_used;
+    if (sysctlbyname("vm.swapusage", &u, &n, NULL, 0)) return -1;
+    *v = u.xsu_used;
+    return 0;
 }
 
-static int pressure(void) {
-    int v = 0;
-    size_t n = sizeof v;
-    return sysctlbyname("kern.memorystatus_vm_pressure_level", &v, &n, NULL, 0) ? 0 : v;
+static int readPressure(int *v) {
+    size_t n = sizeof *v;
+    return sysctlbyname("kern.memorystatus_vm_pressure_level", v, &n, NULL, 0) ? -1 : 0;
+}
+
+// Why the pass does not count as a check of RAM; NULL if it does.
+static const char *condition(uint64_t swap0, uint64_t *swap, int *level) {
+    if (readSwap(swap)) return "cannot read swap usage";
+    if (readPressure(level)) return "cannot read memory pressure";
+    if (*swap > swap0) return "swap grew";          // swapped pages no longer test RAM
+    if (*level >= 4) return "critical memory pressure";
+    return NULL;
 }
 
 static void hex(const char *name, const uint8_t *p) {
@@ -117,39 +132,43 @@ int main(int argc, char **argv) {
     gThreads = (unsigned)atoi(argv[3]);
     gSeed = clock_gettime_nsec_np(CLOCK_REALTIME);
     uint64_t inject = UINT64_MAX;
-    int line = 0;
+    int line = 0, transient = 0;
     for (int i = 4; i < argc; i++) {
         if (!strcmp(argv[i], "--inject") && i + 1 < argc) {
             inject = strtoull(argv[++i], NULL, 0);
             if (i + 1 < argc && !strcmp(argv[i + 1], "LINE")) { line = 1; i++; }
+            else if (i + 1 < argc && !strcmp(argv[i + 1], "TRANSIENT")) { transient = 1; i++; }
         } else gSeed = strtoull(argv[i], NULL, 0);
     }
     if (seconds <= 0 || gThreads < 2 || gThreads > 64 || gBytes < (size_t)gThreads * kChunk
         || (inject != UINT64_MAX && inject >= gBytes - kLine)) { fprintf(stderr, "bad arguments\n"); return 1; }
     gMem = mmap(NULL, gBytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (gMem == MAP_FAILED) { perror("mmap"); return 1; }
-    const uint64_t swap0 = swapUsed();
+    if (transient) { gTransient = inject & ~7ull; inject = UINT64_MAX; }
+    uint64_t swap0 = 0, swap = 0;
+    int level = 0;
+    if (readSwap(&swap0) || readPressure(&level)) { printf("INCOMPLETE: cannot read swap usage or memory pressure at start\n"); return 3; }
     signal(SIGINT, onSignal);
     signal(SIGTERM, onSignal);
     setvbuf(stdout, NULL, _IOLBF, 0);
     const double start = now();
     gEnd = start + seconds;
-    printf("start seed=%llu bytes=%zu threads=%u seconds=%.0f swap_used=%llu pressure=%d\n", gSeed, gBytes, gThreads, seconds, swap0, pressure());
+    printf("start seed=%llu bytes=%zu threads=%u seconds=%.0f swap_used=%llu pressure=%d\n", gSeed, gBytes, gThreads, seconds, swap0, level);
     const char *why = NULL;
     uint64_t full = 0;
     for (gPass = 0; !atomic_load(&gStop); gPass++) {
         if (both(writer)) { why = "thread"; break; }
         if (atomic_load(&gStop)) break;
-        if (swapUsed() > swap0) { why = "swap grew"; break; }       // swapped pages no longer test RAM
-        if (pressure() >= 4) { why = "critical memory pressure"; break; }
+        if ((why = condition(swap0, &swap, &level))) break;
         if (gPass == 1 && inject != UINT64_MAX) {
             if (line) for (int w = 0; w < 16; w++) gMem[(inject & ~(uint64_t)(kLine - 1)) + w * 4 + 3] ^= 0x5a;
             else gMem[inject | 3] ^= 0x5a;
         }
         if (both(reader)) { why = "thread"; break; }
         if (!atomic_load(&gStop)) {
+            if ((why = condition(swap0, &swap, &level))) break;
             full++;
-            printf("pass %llu ok t=%.1f s verified=%llu swap_used=%llu pressure=%d\n", gPass, now() - start, atomic_load(&gChecked), swapUsed(), pressure());
+            printf("pass %llu ok t=%.1f s verified=%llu swap_used=%llu pressure=%d\n", gPass, now() - start, atomic_load(&gChecked), swap, level);
         }
         if (atomic_load(&gStop)) break;                             // keep gPass for the report
     }
@@ -160,14 +179,16 @@ int main(int argc, char **argv) {
         for (int i = 0; i < kLine; i++) if (want[i] != gSeen[i]) { lanes |= 1u << (i & 3); n++; }
         printf("DIFFERENCE seed=%llu pass=%llu offset=%#llx va=%p bytes=%u lanes=%#x t=%.1f s wall=%ld\n", gSeed, gPass, gBadOff,
                (void *)(gMem + gBadOff), n, lanes, now() - start, (long)time(NULL));
+        printf("first offset=%#llx expected=%016llx compared=%016llx\n", gFirstOff, pattern(gFirstOff), gFirst);
         hex("expected", want);
         hex("read    ", gSeen);
         hex("reread  ", gAgain);
         return 2;
     }
     if (!why && gSignal) why = "signal";
+    if (!why) why = condition(swap0, &swap, &level);
     if (!why && !full) why = "no pass finished";
     if (why) { printf("INCOMPLETE: %s after %.1f s\n", why, now() - start); return 3; }
-    printf("CLEAN passes=%llu verified=%llu t=%.1f s\n", full, atomic_load(&gChecked), now() - start);
+    printf("CLEAN passes=%llu verified=%llu t=%.1f s swap_used=%llu pressure=%d\n", full, atomic_load(&gChecked), now() - start, swap, level);
     return 0;
 }
