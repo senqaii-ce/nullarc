@@ -1979,3 +1979,26 @@ the pipe's lock is freed, and 8 threads × 400 copies with an overlap detector o
 reports. **E24** = E21 exactly (SSE=0), same mixed load; it starts only with the new UUID loaded and
 `nvaccel_iop_src_maps > 0`, and records `src_maps` / `src_busy_evict` at the start and every 5 s. A rising
 `busy_evict` confirms that a source with a live reader was evicted, i.e. the old code could unmap under a copy.
+
+### E24: E21's input sequence completed at SSE=0 with the source-lifetime fix; B-53 observed, Notes crashing (Claude, orchestrator Codex, 2026-11-22)
+
+Boot `BC463B8C-BD17-4BCA-8B1C-C4B64611EF93`, PhxAccel 5C2F6F29, E21 configuration. E12's mixed input sequence 05:27:17
+→ **completed 06:00:23**, runner exit 0, same WindowServer (203) throughout. No VM fault, hang kill, DMA stop, TLB
+timeout, quarantine or new system report; GPU state 67 in all 385 samples. BO median 273 MB (launch spikes to 1.2–1.3
+GB fall back), swap 0. IOSurface count 5-min medians 361 (min 5) → 451 (min 30), creep still open. Copies 30.6/s
+median, 30.0 per 60 VBL in all five window bursts (the expected SSE=0 rate).
+
+- **What it says about B-47:** the E21 input sequence completed at SSE=0; **B-47 stays open**. `src_maps` stayed 5 and
+  `src_busy_evict` 0 from start to end, so an eviction under a reader was not observed and the fix's central path was
+  not exercised.
+- **B-53 observed:** the page stopped rendering around 05:27:58 (estimated from WebKit's CPU log) and resumed by
+  itself at 05:40:37.38, 1.4 s before a window burst exited (panel photo in `b53/`). It rendered for the rest of the
+  run. WebKit's stuck-mouse-event warnings show stalls in E21 (recovered ~23:57:40) and E22 (to the end), so those
+  runs' page load, and E22's 49.8/s whole-run median, were measured partly or mostly with a frozen page.
+- **Correction to E19–E24's "no diagnostic report":** watch.sh only lists `/Library/Logs/DiagnosticReports`. App
+  crashes go to `~/Library/Logs/DiagnosticReports` and repeats of one signature may only update an older file
+  (`Multiple: y`). runningboardd's log has Notes ending with SIGILL at 5 of 5 launches in each of E21, E22 and E24, and
+  18 times in the no-GPU control C1 (B-57). It also has contactsd dying of `os_unfair_lock` corruption at 17:05:32 in
+  E15, before that run's panic (added to B-54). Evidence: `postrun/app-crash-exits.log` in the E24 run directory.
+- Perturbation during the run: three 2 s `sample`s of Safari's processes at 05:32:41 and read-only log queries
+  05:32–05:43.
