@@ -2087,19 +2087,21 @@ CLEAN: 8965 passes, 29 800 721 809 408 bytes verified, no difference, swap 0 and
 no new crash report or signal exit (crashwatch), no matching kernel corruption / machine-check line. The same kernel
 query does find the 06:32:34.454 "Text page corruption" lines.
 
-What it does not show: the other ~81% of RAM, the memory controller under GPU load, or that H2 is false. It covers only
+What it does not show: the rest of RAM (~81%; which physical pages is unknown), the memory controller under GPU load, or that H2 is false. It covers only
 the pages this process held and a CPU-only load.
 
 ### B-54 audit, second pass: saved fences, VMID reuse, submit packets (Claude, 2026-11-22; read-only, no fix applied)
 
 Saved flight records of E17, E23 and the 06:32 step run (11 884 submit events, all on gfx):
-- `fence_done` is never ahead of its submission, never goes back and is always a submitted sequence. Only the read
+- `fence_done` is never ahead of its submission and never goes back; after the first value of each window, which
+  predates the saved events, it is always a sequence recorded in that window. Only the read
   made at submission is recorded, not the reads that authorize a release, so this does not clear the fence path;
 - the saved windows are short (24.7 / 13.4 / 33.2 s). In them one context submits (ctx 1), apart from three submissions
-  of ctx 2 after the 06:32 hang, so no submission there could have taken another context's VMID before the hang.
+  of ctx 2 from 06:32:36.312 (after the first crash, before the hang was logged at 36.959), so until then no
+  submission there could have taken another context's VMID.
   VMID binds are not recorded and earlier time is not covered;
 - 06:32: 360723 (ctx 1, VMID 8) submitted 33.502, when 360722 had finished; it never completed.
-  The first crash on the damaged text is 34.454, 0.95 s later; CTX_HOLD 35.720; kill 36.959. The order does not say
+  The first crash on the damaged text is Wallpaper's at 34.451, 0.95 s later; CTX_HOLD 35.720; kill 36.959. The order does not say
   which is the cause.
 
 Code read: submit, free, GEMVA and host import of one client are serialized by the client lock, so free cannot miss
