@@ -2060,7 +2060,8 @@ Compared with amdgpu of Linux v6.12 (`gfx_v11_0.c`, `gmc_v11_0.c`, `gfxhub_v3_0.
 
 Checked, no defect seen:
 - the submission fence is dword for dword `gfx_v11_0_ring_emit_fence` (GL2 write-back, GLM, CACHE_FLUSH_AND_INV_TS);
-- the invalidation request (0x00F80000 | 1 << vmid) has the fields of `gfxhub_v3_0_get_invalidate_req`;
+- the invalidation request has the fields of `gfxhub_v3_0_get_invalidate_req` (corrected in the orch-27 audit: it also
+  sets bit 0, so it invalidates VMID 0 as well: 0x00F80000 | 1 << vmid | 1; Linux sets only the one VMID);
 - BO free / unmap defer mappings and wired pages to the client's last sequence (B-49) and remove PTEs + flush before
   the pages go; page-table chunks are zeroed and flushed and never returned to the OS;
 - the carve-out does not look shared with macOS: at boot 1 157 477 pages (4.42 GiB) stay wired and are never given to
@@ -2111,9 +2112,11 @@ Against v6.12 sources (`~/rx16-build/out/amdgpu-v6.12-ref-20261122`, SHA256 ther
 5. no FRAME_CONTROL start/end around a gfx job's IBs (Linux `emit_frame_cntl`, every job);
 6. the ring is not padded to the 256-dword fetch size before the wptr update (`amdgpu_ring_commit`, align_mask 0xff:
    "We pad to match fetch size");
-7. no HDP flush before a direct TLB invalidation and no HDP flush packet before the IBs (gpuSubmit flushes HDP by MMIO);
+7. no HDP flush before a direct TLB invalidation (corrected in the orch-27 audit: the second half of this item, a missing
+   HDP flush packet before the IBs, was wrong: amdgpu emits none on a bare-metal x86-64 APU, amdgpu_device.c:6389-6391);
 8. the root page-table address has no SNOOPED bit (`c.phys | 3`), the lower PDEs have it (`| 7`). Linux sets it for
-   cached page-table memory. The tables are clflushed after CPU writes.
+   cached page-table memory. The tables are clflushed after CPU writes. (Corrected in the orch-27 audit: Linux creates
+   page tables in VRAM or write-combined GTT, amdgpu_vm_pt.c:450-457, so normally not SNOOPED: no difference of concern.)
 MTYPE confirmed from the headers: gfx11 `map_mtype` can return only 0, 1, 2 or 3; 4 is a defined encoding (C_RW_S).
 None of these is shown to cause B-54.
 
@@ -2214,3 +2217,56 @@ keeps 4. 0x8a -> 0x0003000000000037, 0x8e -> 0x0003000000000077, 0x0a / 0x0e unc
 - the unpatched tree rebuilds to the loaded kext's UUID (6C550A97-6A1B-3052-891C-D74371141BDF, 00cc3cc), so a candidate
   from this tree differs from what runs now by b49d6e8, 0001984, 505c9bc and this commit only. A copy of the installed
   kext is in `~/rx16-build/out/claude-b63walk-20261121-171324/PhxBringup-b63.kext`.
+
+### B-54 VM flush / HDP ordering audit (2026-11-22, orch-27; static, nothing changed)
+
+PhxBringup at 30a58ac (line numbers below are its), Linux v6.12 in `~/rx16-build/out/amdgpu-v6.12-ref-20261122`,
+bare-metal x86-64 APU, gfx context.
+
+**Case A: a PTE changes under a VMID the context already has**
+
+| # | Step | PhxBringup | Linux v6.12 |
+|---|---|---|---|
+| 1 | Write the entries | CPU into system RAM, clflush each (:2056, :2455-2456); UNMAP only after the client's work retired | SDMA job for gfx contexts (amdgpu_vm.c:2449, :2702-2705); a clear waits for the VM's submissions (:1168) |
+| 2 | Order the write | mfence (:2078) | the CS depends on the update fence (amdgpu_cs.c:1127, :1138, :1170) |
+| 3 | HDP for the page tables | none; system RAM, not written through BAR0 | none: skipped on this APU (amdgpu_device.c:6389-6391) |
+| 4 | Invalidate | at once, by MMIO on engine 17, also while the VMID has work running (:2471, :2498; deferred while parked :2149) | on the ring of the next job, only if needed: clear / moved / freed table (amdgpu_vm.c:1452, :1225, amdgpu_vm_pt.c:949; amdgpu_ids.c:380). A fresh MAP needs none |
+| 5 | Before the invalidation takes effect | no wait for the queue | pipeline sync on the previous fence, waited by PFP on gfx (amdgpu_vm.c:618, :690) |
+| 6 | Wait for the ACK | CPU polls bit vmid (:2086-2092) | the CP waits, PFP engine on gfx (gmc_v11_0.c:369-372, gfx_v11_0.c:6078-6081) |
+| 7 | PFP_SYNC_ME | none on either queue | gfx ring only, after every vm_flush (gfx_v11_0.c:5750-5753); compute has no PFP |
+| 8 | HDP for the ring | WC drain + read back, HDP flush, wptr, HDP flush, mfence (:2662-2677) | none: the CPU reaches the carve-out by its physical address (gmc_v11_0.c:690-692) |
+| 9 | First IB fetch possible | after the doorbell (:2679), so after the ACK | after vm_flush in ring order (amdgpu_ib.c:217, :264, :310) |
+
+**Case B: the VMID goes to another context**
+
+| # | Step | PhxBringup | Linux v6.12 |
+|---|---|---|---|
+| 1 | Old user finished | lastSeq <= retired over both queues, decided by the CPU (:2158, :2167) | an idle VMID (amdgpu_ids.c:423), then pipeline sync on the ring (amdgpu_vm.c:690) |
+| 2 | New tables ready | already clflushed at MAP | update fences, as in A.2 |
+| 3 | Table base | MMIO lo, hi, CNTL, range (:2183-2189) | WRITE_DATA on the ring, engine 1 on gfx (gmc_v11_0.c:361-367, gfx_v11_0.c:6052) |
+| 4 | Invalidate + ACK | mfence, MMIO, CPU poll (:2190) | write + wait on the ring (gmc_v11_0.c:369-372) |
+| 5 | PFP_SYNC_ME | none | gfx ring only |
+| 6 | Flush fence | none | a fence after the flush becomes id->last_flush (amdgpu_vm.c:713, :721) |
+| 7 | IB | packets written after vmBind returns (:2608, :2633), HDP flush, doorbell | IB packets after the flush fence, same commit |
+
+**HDP.** Two separate rules: the ring lives in VRAM and is written through BAR0 here, so its MMIO flush is needed and
+present (remap dword 3607 live). Linux skips job HDP flushes on this APU, but its *direct* invalidation path still
+flushes HDP first (gmc_v11_0.c:229 calls the HDP function without the APU check); vmFlushTlb does not.
+
+**What the ACK proves, from the sources:** PER_VMID_INVALIDATE_ACK was read as 1 after a request naming L1 PTE, L2 PTE
+and PDE0..2 (gcvm_invalidate_fields.h), over the whole address range: bring-up programs the engines' ranges
+(mesboot.c:175, as gfxhub_v3_0.c:344-349) and the crash boot logged `ack17=0x1`. Nothing more.
+
+**Guarantees the sources do not give (OPEN)**
+1. that the ACK also covers translations or command data the PFP already fetched. Linux's only statement is the comment
+   at gfx_v11_0.c:5751, "otherwise we might get invalid PFP reads";
+2. that the ACK waits for accesses already issued with the old translation, or touches GL2 data. Memory release relies
+   on the fence before it, not on the ACK;
+3. that an MMIO invalidation is reliable with GFXOFF. Linux sends direct flushes through MES/KIQ "for GFXOFF to function
+   properly" (gmc_v11_0.c:231-239). gfxAwake goes on after a refused DisallowGfxOff or a 50 ms wake timeout (:3235-3243);
+4. that the range registers keep their values across GFXOFF: never read back;
+5. that adding VMID 0 to every request is harmless (:2079). Its ACK is never awaited, so the next request on engine 17
+   may be written while it is pending. Linux sets one bit (gfxhub_v3_0.c, get_invalidate_req).
+
+**Defect visible in the source (B-62):** :2087 accepts an all-ones read of the ACK register (a failed MMIO read) as an
+acknowledgement; bits 17..31 are not defined in that register. Pages are then released. Not seen in any record.
