@@ -2334,3 +2334,23 @@ tool / plugin hashes.
 - 48 tests with a fake machine, 20 of 20 rounds on two pythons, 12 broken variants caught; the probe judge accepts eight
   saved real outputs; the flight judge passes the clean 11-21 headless record and fails the 06:32 one.
 - A PASS would show one compute job with the desktop off, not that B-54 is gone.
+
+### Headless compute test of 0b1ea2a: PASS (2026-11-22 12:33:25 - 12:36:36, boot 3A7AB012; orch-32..35, user consent)
+
+`~/rx16-build/out/headless-compute-0b1ea2a-20261122/run` (package manifest b08fb031..., flight_prev.bin SHA-256
+af93a075129b05c40b6a07b643b8d7ac1c2f485aabec5edacee5431a7019a754). One bring-up, one mtlprobe, then the guard's reboot.
+- 12:34:33 probe, 0.715 s: 780M / NVMTL, status 4, 4096/4096. Watched 121.8 s after it; 190.3 s in all.
+- 190 verified samples, largest gap 1.008 s: fence rejects, VM faults, hang kills, DMA stop, TLB timeouts, quarantine and
+  kernel text hits 0 in every one; gpu_state 64, then 67; headless 1, display gates 0 once published.
+- flight record: census 0 clients before the probe; its one client made submissions 1 and 2, **both on the gfx queue**;
+  gfx_fence_done 2, recorded after them; no bad event, no drop of events.
+- next boot 51F6C2C3: `verify.sh after` passed, shutdown cause 5, no valid machine-check bank, no kernel corruption line,
+  no crash, allow list identical. The shutdown-stall report (B-31) has 0 of its 686 kernel frames in our three kexts,
+  this time with the new kext and the GPU up at shutdown.
+
+What ran: the fence check accepted real values on gfx; at least one TLB ACK passed the new rule (no submission is
+published without it); the job completed with command buffers that RADV requests read-only + UC, with no fault (from the
+installed RADV's flags, PTEs not read back).
+What did not run: any submission on the compute queue, every reject path, VMID reuse, host / IOSurface imports,
+concurrent clients, render, sustained load, the accelerated desktop. A PASS of one job does not say that B-54 is gone:
+the earlier long headless loads (E1, E6, E7) were clean on the old driver too.
