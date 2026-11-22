@@ -2377,3 +2377,19 @@ verify.sh unchanged. One bring-up, one compute job whose 16384-byte output is th
 - 82 tests on Python 3.9.6 and 3.15.2 (fake inputs, the packaged probe source on a fake Metal device, the real watcher
   with injected damage); 46 of 46 broken variants fail by assertion; 140 s watcher rehearsal max gap 1.014 s, no swap;
   `runner.py check` PASS. None of this touched the GPU.
+
+### Host-import test of 0b1ea2a: PASS (2026-11-22 16:02:00 - 16:05:13, boot 51F6C2C3; orch-36b / orch-37, user consent)
+
+`~/rx16-build/out/headless-import-0b1ea2a-20261122/run` (package manifest 07d63bd2..., flight_prev.bin SHA-256
+4881de423744cf4ea98b359cad6961ef16aac56ff6052babcb6b5171c128ce9c). One bring-up, one job, then the guard's reboot.
+- probe 0.623 s: status 4, 4096/4096, again 4096/4096 after the buffer's release. The plugin logged a direct import of
+  exactly the probe's 16384 bytes before submission, no copy or refusal.
+- watcher: 192 passes over 191.6 s of its 512 MiB, no difference, largest gap 1.030 s; 3 passes before the bring-up.
+- 193 samples, every safety counter 0, largest gap 1.006 s; watched 120.1 s after the probe.
+- flight record: census 0, two submissions, **both on the gfx queue**, gfx_fence_done 2; no bad event, no event drop.
+- next boot 6EAF6A62: `verify.sh after` passed, shutdown cause 5, no valid machine-check bank, no kernel corruption line,
+  no crash, allow list identical. Shutdown-stall report (B-31): 0 of its 658 kernel frames in our kexts.
+
+It shows one host-import job without a fault and no change in the watched region (~3 % of RAM) for that time. It does
+not show that B-54 is gone: the corruption was only ever seen under the accelerated desktop, which has not been run on
+0b1ea2a. The owner asked on 2026-11-22 to stop adding headless tests and get to an on-screen test.
