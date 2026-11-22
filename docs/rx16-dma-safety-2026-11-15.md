@@ -2028,15 +2028,20 @@ Timeline (local time; flight-record times are estimated from the boot's epoch):
 - WindowServer sent `objectAtIndexedSubscript:` to an object whose class pointer was 0x7ff83bacb438. `__NSArrayI` is
   0x7ff84cacb438 in that process: **again only byte 3 differs** (4c → 3b), this time in heap data. objc_msgSend's own
   bytes were intact.
-- The log store (since 9 November) has one more `Text page corruption detected`: pid 162 (bluetoothd, SIGBUS)
-  2026-11-21 22:06:04, on E18's boot, where surface host imports were off (`newBufferWithBytesNoCopy` still imported
-  9 216 000 bytes of caller pages). No report of it exists. It was wrongly set aside as "outside the runs" on
-  2026-11-22. So E18's boot, stopped by hand without a freeze, was corrupting memory too.
+- A separate event, not shown to be the same fault: the log store's only other `Text page corruption detected` is pid
+  162 (bluetoothd, SIGBUS) at 2026-11-21 22:06:04.621, during the shutdown of E18's boot (surface host imports off,
+  `newBufferWithBytesNoCopy` still imported 9 216 000 bytes). 4 ms before it APFS reported `Data hash mismatch for 16384
+  bytes` in the sealed system volume's copy of /usr/sbin/bluetoothd (two reads, same wrong hash; `decmpfs` error 94),
+  which is what failed the page-in. The same file reads back with no mismatch on 2026-11-22, so nothing points at lasting
+  damage on disk. The byte pattern is unknown (no report). It was wrongly set aside as "outside the runs" earlier.
 
 **What this does and does not show:** memory is being corrupted; this is no longer an inference from reset causes. It
-is not specific to the display-pipe source (only read; `busy_evict` 0) and needs neither SSE nor surface host imports.
+needs no SSE, and the display-pipe source fix does not prevent it (`busy_evict` 0). Whether it needs surface host
+imports is not known: E18's event cannot be tied to this pattern (correction by the orchestrator). The two app reports
+are two observations of one damaged line, and that WindowServer's object was an `__NSArrayI` is inferred from the
+selector and the one-byte distance.
 The writer is not identified. Two families fit "byte 3 of each word in one 64-byte line" and are not yet separated:
 (1) a DMA/GPU write with byte enables to a wrong or stale physical page (alpha-only colour write of a 32-bit surface is
 the obvious example; no such pipeline was seen in the rate-limited log), (2) a DDR5 byte lane failing under this load
 (a 32-bit subchannel with burst 16 gives the same shape; ECC disabled, DDR5-4800). The older kernel #UD panics are not
-all explained by a byte-3 change of the faulting instruction alone. Runs recorded as clean only mean "nothing crashed".
+all explained by a byte-3 change of the faulting instruction alone. Runs recorded as clean only mean "nothing crashed". E19–E22 and E24 completed without measuring memory integrity; E23 panicked.
