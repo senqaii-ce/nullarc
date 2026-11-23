@@ -2548,3 +2548,16 @@ anonymous pages, each filled with a pattern unique to the chunk, checked at the 
 words, the whole page in hex) and writes `STOP` with `"event":"difference"`, which the sealed E25 runner already halts
 on (CORRUPTION). Self-test `tools/b54trap/test_recycler.sh`: clean run finds nothing; an injected byte-3 change in a
 live chunk is found with the right page, offset, word count and lane.
+
+E25 with the recycler trap (2026-11-23, package r2 as fixed by orch-58, IOMMU off, owner's consent each time):
+- 15:00 boot: watcher + recycler ran, but no "Hazır" within 470 s: LOST, the timer rebooted GPU-off. Idle accelerated
+  desktop: 16 recycler passes, about 17.2 GB of fresh pages checked, no difference; no kernel corruption sign. post
+  said BELIRSIZ with a TypeError in coverage() (no use window, `using_up` None): cosmetic, the package was not changed.
+- 15:26 boot, GO 15:32:37: **"30 dakikada bozulma gözlenmedi"**: 1800 s of the owner's use, no stop; the watcher's
+  512 MiB and the recycler's 1 GiB of fresh pages (93184 chunks, about 97.7 GB checked) unchanged; post: boot ok, APFS
+  verify of / and Data clean, no signal exit, no machine-check bank, no WindowServer report; no hash mismatch, error 94,
+  text-page corruption or DMA stop in the kernel log. Copies 29.2 per second over the use window; GPU memory 240 -> 461
+  MB; no safety counter moved.
+Reading: one clean 30-minute run against one HATA at 304 s (13:11 boot). The corruption is intermittent and is not
+fixed; the recycler changes memory use (1 GiB more, fresh-page churn), which may itself change which pages get hit. No
+freeze in any of today's three accelerated sessions (B-47).
