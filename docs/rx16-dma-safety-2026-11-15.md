@@ -2538,3 +2538,13 @@ Review without Codex (the orch-59 consult was blocked; see the session notes), r
 - run/samples.jsonl: of 19 sampled counters only `nvaccel_iop_ok` (304 -> 8940) and `phx_mem_bytes` (148 -> 582 MB)
   moved; no GPUVM fault, TLB timeout, fence reject or deferred release. The copies average about 19 per second over
   460 s, which matches the owner's "feels like 30 Hz".
+
+Static against fresh pages (2026-11-23): in E25 the runner's watcher held 512 MiB wired with a pattern and found no
+change, while a 16 KB page-in buffer was changed. Writes spread over all RAM would have hit 512 MiB long before a 16 KB
+buffer, so the writer lands on pages that were just taken from the free list (or a small set of addresses), not on
+memory held all along. Next trap, `tools/b54trap/recycler.c` (no Metal, no IOKit): keeps 1 GiB as 1 MiB chunks of fresh
+anonymous pages, each filled with a pattern unique to the chunk, checked at the end of a ~20 s life and given back;
+50 chunks per second. On the first difference it records the page (offset, changed words, byte lanes, old and new
+words, the whole page in hex) and writes `STOP` with `"event":"difference"`, which the sealed E25 runner already halts
+on (CORRUPTION). Self-test `tools/b54trap/test_recycler.sh`: clean run finds nothing; an injected byte-3 change in a
+live chunk is found with the right page, offset, word count and lane.
