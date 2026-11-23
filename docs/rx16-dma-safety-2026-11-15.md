@@ -2479,3 +2479,11 @@ missing files, no kernel USB error since 01:35. orch-55: this is the verified US
 B-64 is not shown fixed. Next (orch-55, separate consent): the owner records the BIOS value and turns only IOMMU off; GPU
 off, on a separate stick with no important data (not Ventoy, not the rescue stick), a cached read and write twice, each
 read back after a replug; revert the setting on failure.
+
+IOMMU off (2026-11-23 12:11 boot): the owner turned IOMMU off in BIOS setup. Evidence from IOPCIFamily's boot scan: on
+2026-11-22 21:56 it found `0:0:2 (0x1022:0x14e9) class-code 0x080600 cmd 0x0004` (the AMD IOMMU, bus mastering on);
+in the 12:11 boot bus 0 goes from 0:0:0 to 0:1:0 and no 0:0:2 exists. GPU off (kill switch), no one-shot armed, no
+USB controller error in this boot. This macOS build does not publish the ACPI tables in the registry, so the IVRS table
+could not be checked here. The orch-56 test (cached read of the GParted ISO against the hash of the clean uncached read
+of 22 Nov, cached 1 GB write to a new folder, uncached read-back after a replug, twice, then the 14 backup files
+again) waits for the owner to plug Ventoy in and say start.
