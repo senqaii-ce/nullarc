@@ -2443,3 +2443,25 @@ Owner's addition to the Linux check (orch-46): there were two runs. The stick wa
 it stayed in for the second, whose hash was correct. The pull can explain the eight errors, but the photos do not show
 which run they belong to. The journal is optional and the backup does not wait for it: next is a verified backup to a
 non-USB target the owner picks. An uncached-write trial on an empty stick would need its own consent.
+
+IOMMU hypothesis (orch-51, 2026-11-22, unproven): the IVRS table's IVinfo is 0x203043. Bit 1 is set, which as we read
+the AMD IOMMU spec means the firmware signals preboot DMA protection and may leave the IOMMU enabled at handoff with its
+own device-table entries. Linux takes the IOMMU over (default domain Translated); macOS has no AMD IOMMU driver and never
+touches it. NVMe works, so a restriction would have to be per device (xHCI counted as external-facing). The GPU sits
+behind the same IOMMU, so a link to B-54 is possible but not shown. The control register (0xfd200018) cannot be read
+from user space. orch-51 chose, in order: an uncached-write trial on an empty stick (owner consent given), then a
+read-only measurement of the IOMMU state if the error persists; a BIOS toggle of DMA protection / IOMMU only with
+separate consent. E25 needs a fix applied in macOS under which the cached read and write that failed before pass at
+least twice on a separate test stick with matching read-back, plus a verified backup and new consent.
+
+OpenCore logs (81 files, 2026-11-09 - 13, kept outside the repo): DevirtualiseMmio frees 0xE0000000 (0x10000 pages) and
+0x440000000 (0x20200 pages) and skips 0xFD000000, 0xFEE00000 and 0xFEE01000, matching Linux's MMIO removals.
+
+Backup (2026-11-22 23:28): an unencrypted staging copy on the internal disk's Desktop, 3.0 GB, `SHA256SUMS.txt` beside
+it; the 110 files that may hold the serial or network secrets stay out. The tool flagged one difference: Finder's
+`.DS_Store` on the Desktop changed one second after the folder was made there; the 33 Desktop members match, the git
+bundle verifies. The owner copies it to the stick in Finder (a cached write, so also a B-64 test); we then compare the
+stick copy against the sums with uncached reads, nothing written by us. orch-52 (for the empty-the-stick route, not
+used yet): list the contents first and stop on any file not agreed; verify the device and partition before touching it;
+after the 3 GB trial and after the backup, eject, replug and check every expected file; the backup alone does not
+unlock E25.
