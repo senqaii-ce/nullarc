@@ -2487,3 +2487,11 @@ USB controller error in this boot. This macOS build does not publish the ACPI ta
 could not be checked here. The orch-56 test (cached read of the GParted ISO against the hash of the clean uncached read
 of 22 Nov, cached 1 GB write to a new folder, uncached read-back after a replug, twice, then the 14 backup files
 again) waits for the owner to plug Ventoy in and say start.
+
+B-64 test with IOMMU off (orch-56, 2026-11-23, GPU off, Ventoy on XHC3 through the dock hub): two rounds, each a cached
+read of the GParted ISO (649068544 bytes, hash equal to the clean uncached read of 22 Nov, 17 s) and a cached 1 GB write
+to a new folder (141 s, 183 s), and after the owner's replug an uncached read-back that matched (12:28, 12:32). Then all
+14 backup files matched again. No `hardwareExceptionThreadCallGated` in the whole boot; one READ error at 12:19:34 came
+from the stick bouncing in the socket while it was plugged in (connection lost and re-enumerated three times in 5 s).
+Under the same load the controllers failed six times out of six with IOMMU on. orch-56: this supports the setting as a
+workaround. B-64 is not explained (what the firmware's IOMMU blocked), and the BIOS value must stay off.
