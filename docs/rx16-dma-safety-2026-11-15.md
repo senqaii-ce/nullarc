@@ -2568,3 +2568,12 @@ the experiment file written to match, the old one kept and restored afterwards);
 E25; backup refreshed and verified, stick ejected; separate consent naming E23's panic and the data-loss risk. Report:
 continuous-motion intervals (target 55-60 copies/s there), gap1 share and mean copy time from counter differences, and
 the 30 minutes without error on their own. A panic alone does not show its cause.
+
+E26 (2026-11-23 17:00 boot, GO 17:02:39, owner's consent; E25 with `nvaccel_iop_sse=1`, IOMMU off): **"30 dakikada
+bozulma gözlenmedi"**: 1800 s of use, no stop, no panic (no PHYSMAP message), watcher clean, recycler clean (78848
+chunks, about 82.7 GB of fresh pages), APFS verify of / and Data clean, no signal exit, no machine-check bank, no
+WindowServer report. Copy rate from counter differences: one continuous-motion interval of 787 s (>= 20 copies/s every
+second): **59.6 copies/s, mean copy 11.13 ms, gap1 100 %** (every copy one refresh after the previous); the whole
+window 26.2/s with idle stretches (median 0, p90 60 copies/s), largest single copy 56.6 ms. The source-lifetime fix
+(PhxAccel 5C2F6F29) ran with SSE for 30 minutes without E23's panic; one run, not proof. Old phxboot and the old
+experiment file to be restored with the owner's sudo.
