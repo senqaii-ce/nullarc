@@ -2495,3 +2495,11 @@ to a new folder (141 s, 183 s), and after the owner's replug an uncached read-ba
 from the stick bouncing in the socket while it was plugged in (connection lost and re-enumerated three times in 5 s).
 Under the same load the controllers failed six times out of six with IOMMU on. orch-56: this supports the setting as a
 workaround. B-64 is not explained (what the firmware's IOMMU blocked), and the BIOS value must stay off.
+
+E25 backup record (orch-57): the package's `backup.py make` does not apply the 110 exclusions to the owner's folders,
+so it is not used. The verified stick backup is kept as it is; an `guncelleme-*` subfolder gets a fresh git bundle and
+the new or changed files under the same filter (dry run: 96 files, about 324 MB; left out 110, none beyond the approved
+list). The tool writes backup.py's own `written` record from the real member lists and hashes; then eject by script,
+replug, `backup.py verify`, eject again, E25's check, and only then the consent question (it must name IOMMU off, the
+temporary phxboot install, the one accelerated boot and the data-loss risk). The staging copy moved from the Desktop to
+`~/RX16-yedek-staging`. No commit between the update and E25 (the record pins the repository state).
