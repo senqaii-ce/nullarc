@@ -2577,3 +2577,10 @@ second): **59.6 copies/s, mean copy 11.13 ms, gap1 100 %** (every copy one refre
 window 26.2/s with idle stretches (median 0, p90 60 copies/s), largest single copy 56.6 ms. The source-lifetime fix
 (PhxAccel 5C2F6F29) ran with SSE for 30 minutes without E23's panic; one run, not proof. Old phxboot and the old
 experiment file to be restored with the owner's sudo.
+
+B-64 with IOMMU off (2026-11-23 18:30:53, GPU-off boot of 17:33): the fourth backup update (cached write to Ventoy on
+XHC3 through the dock hub) ended in the same `hardwareExceptionThreadCallGated: 0x00000020 (system error)`, WRITE(10)
+I/O error, recovery re-enumerated the stick. The AMD IOMMU function 0:0:2 is absent in this boot, so the setting was
+still off. Clean with IOMMU off before it: two cached read+write test rounds, three backup updates (~0.4 GB each) and
+three full verifies (~3.6 GB each). IOMMU off is not the cure; the earlier backups are untouched, the partial folder
+`guncelleme-20261123-183023` stays on the stick.
