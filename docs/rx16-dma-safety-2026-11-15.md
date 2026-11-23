@@ -2503,3 +2503,25 @@ list). The tool writes backup.py's own `written` record from the real member lis
 replug, `backup.py verify`, eject again, E25's check, and only then the consent question (it must name IOMMU off, the
 temporary phxboot install, the one accelerated boot and the data-loss risk). The staging copy moved from the Desktop to
 `~/RX16-yedek-staging`. No commit between the update and E25 (the record pins the repository state).
+
+## E25 (2026-11-23, package r2 fixed by orch-58, IOMMU off in BIOS)
+
+Attempt 1 (12:56 accelerated boot): the E25 load did not start. `e25.py run` refused ("phxboot did not start an E25
+boot") because `System.boot_log()` split the log on `\n== ` and the bring-up writes its own `== ... ==` section lines;
+the tests had stubbed the parser. phxboot's 480 s timer rebooted GPU-off. The owner used the desktop about 5 minutes:
+no freeze, no visible corruption; it feels like 30 Hz (scan-out is the BAR copy). Fixed: the boot's part starts at the
+last dated `== YYYY-MM-DD HH:MM:SS phxboot` header with `boot_sec() <= at <= now`; tests for bring-up sections, a header
+60 s older than the boot and a future header (22/22); resealed (SHA256SUMS sha cc676715...). `attempt-1.json` and
+`armed-1.json` kept.
+
+Attempt 2 (13:11 accelerated boot, GO at the owner's "Hazır" 13:14:49): **verdict HATA after 304 s of use**. At
+13:19:52.748 the kernel logged `apfs_announce_hash_mismatch: disk1s8 Data hash mismatch for 16384 bytes at offset 1982464
+in compressed data stream ... of inode 1152921500312575936` (= /usr/sbin/bluetoothd on the sealed system snapshot),
+`decmpfs_pagein_compressed: Verification failed with error 94` (valid_pages 2/3, invalid 2/1), then `apfs_pagein ... error
+94 (bluetoothd)`; one process exited by a signal. The runner stopped on it and the machine rebooted GPU-off (13:20:25).
+Post: boot ok, APFS verify of `/` and Data clean, no machine-check bank. The file reads back whole at 13:2x with the GPU
+off (sha256 579bb5f5...), so the bytes on disk are fine: the page-in buffer was changed in RAM after the NVMe read.
+Counts of APFS page-in errors per boot today: GPU-off 12:11, 13:05, 13:20: 0; GPU-on 12:56: 0; GPU-on 13:11: 1. The
+earlier event of the same kind (2026-11-21 22:06:04, E18's boot) was the same file at another offset (3653632), with
+another wrong hash: no fixed bad spot. With IOMMU off, B-54's corruption still happens on the accelerated desktop, and
+no freeze occurred in either session (5 + 5 min).
