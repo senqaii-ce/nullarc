@@ -2561,3 +2561,10 @@ E25 with the recycler trap (2026-11-23, package r2 as fixed by orch-58, IOMMU of
 Reading: one clean 30-minute run against one HATA at 304 s (13:11 boot). The corruption is intermittent and is not
 fixed; the recycler changes memory use (1 GiB more, fresh-page churn), which may itself change which pages get hit. No
 freeze in any of today's three accelerated sessions (B-47).
+
+E26 plan (orch-60, approved): one accelerated boot, E25 with only `nvaccel_iop_sse=1` changed (B-56, 60 Hz), package r3
+(`screen-e26-r3-0b1ea2a-20261123`: CONFIG sse=1; INFO adds copy_us, copy_us_max, copy_us_sum, gap1..gap4; 22/22 tests;
+the experiment file written to match, the old one kept and restored afterwards); watcher, recycler and stop rules as in
+E25; backup refreshed and verified, stick ejected; separate consent naming E23's panic and the data-loss risk. Report:
+continuous-motion intervals (target 55-60 copies/s there), gap1 share and mean copy time from counter differences, and
+the 30 minutes without error on their own. A panic alone does not show its cause.
