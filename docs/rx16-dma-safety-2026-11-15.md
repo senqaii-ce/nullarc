@@ -2465,3 +2465,17 @@ stick copy against the sums with uncached reads, nothing written by us. orch-52 
 used yet): list the contents first and stop on any file not agreed; verify the device and partition before touching it;
 after the 3 GB trial and after the backup, eject, replug and check every expected file; the backup alone does not
 unlock E25.
+
+Fourth and fifth B-64 (2026-11-23 01:19:12 and 01:26:40, XHC3 through the dock's USB 2 hub): the owner's Finder copies
+of the staging backup (cached writes) ended in the same 0x20 system error, 23 s after mount the first time; every device
+on the hub (keyboard, LAN adapter) was torn down and recovery re-enumerated the stick. Count: six failures, all through
+the page cache.
+
+Uncached route (orch-53 / orch-54): the stick's identity checked (Volume UUID of 22 Nov), only the trashed CachyOS ISO
+deleted to make room, then a 1 GB F_NOCACHE write (495 s) with no controller error; after the owner's replug at 11:59
+the uncached read-back matched (998244352 bytes). The owner's retried Finder copy turned out complete: after the same
+replug, uncached reads of all 14 files (13 sums + the sums file, 3175840360 bytes) matched the Desktop source, no extra or
+missing files, no kernel USB error since 01:35. orch-55: this is the verified USB backup; the uncached trial passed, but
+B-64 is not shown fixed. Next (orch-55, separate consent): the owner records the BIOS value and turns only IOMMU off; GPU
+off, on a separate stick with no important data (not Ventoy, not the rescue stick), a cached read and write twice, each
+read back after a replug; revert the setting on failure.
