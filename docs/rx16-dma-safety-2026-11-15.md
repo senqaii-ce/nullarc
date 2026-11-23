@@ -2525,3 +2525,16 @@ Counts of APFS page-in errors per boot today: GPU-off 12:11, 13:05, 13:20: 0; GP
 earlier event of the same kind (2026-11-21 22:06:04, E18's boot) was the same file at another offset (3653632), with
 another wrong hash: no fixed bad spot. With IOMMU off, B-54's corruption still happens on the accelerated desktop, and
 no freeze occurred in either session (5 + 5 min).
+
+After E25 (2026-11-23 13:2x): old phxboot restored (digest b816cce5 checked), kill switch present, nothing armed.
+Review without Codex (the orch-59 consult was blocked; see the session notes), read-only so far:
+- Buffer lifetime in PhxBringup: freed BOs that the GPU may still use become zombies and are released only after their
+  seq has retired and their dead mappings are unmapped (TLB invalidated); a context's memory is held until retirement +
+  invalidation. No early release found on these paths.
+- VM context: CNTL 0x01fffe07 = 4 levels (depth 3), block size 9, as gfxhub_v3_0; PDEs child|7; leaf PTE 0x77 | MTYPE.
+- The scan-out copy writes whole pixels (l10r forces alpha with the colour), so it does not make a byte-3-only change.
+- The 13:19:52 page-in failed twice within a millisecond on the same 16 KB (invalid pages 2 of 4, then 1 of 4): the
+  writer was active at that moment, not one late write.
+- run/samples.jsonl: of 19 sampled counters only `nvaccel_iop_ok` (304 -> 8940) and `phx_mem_bytes` (148 -> 582 MB)
+  moved; no GPUVM fault, TLB timeout, fence reject or deferred release. The copies average about 19 per second over
+  460 s, which matches the owner's "feels like 30 Hz".
