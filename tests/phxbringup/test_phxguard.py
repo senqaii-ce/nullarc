@@ -14,6 +14,16 @@ GOOD = dict({'debug.' + n: '0' for n in P.ZERO}, **{'debug.' + n: str(v) for n, 
 BT = ('2026-11-24 02:53:39.124 Df kernel[0:6d63] (apfs) apfs_pagein:15350: disk1s8 ino 1 pl_offset 0 f_offset 3661824 '
       'size 4096 file size 0 error 94 (bluetoothd)')
 TEXT = '2026-11-24 12:10:00.000 Df kernel[0:1] Text page corruption detected for pid 99'
+STAMP = '2026-11-24 12:10:00.000000+0100'
+B = P.stamp(STAMP) - 1150.0                # the previous boot's SIGTERM at STAMP (PreviousBootTests)
+
+
+def join_helpers():
+    """The guard's own threads (scan, tail, Ventoy) end before a test's directory goes."""
+    import threading
+    for t in threading.enumerate():
+        if t is not threading.current_thread() and t.daemon:
+            t.join(5)
 
 
 class Fake:
@@ -24,6 +34,20 @@ class Fake:
         self.arm_ok = self.clear_ok = self.absent = True
         self.mounted = False
         self.uid = os.getuid()
+        self.scans = []                     # (start, end) asked of the persisted log
+        self.scan_result = ([], None)
+        self.boot_time = 2000.0
+        self.last_line = None
+
+    def scan(self, start, end):
+        self.scans.append((start, end))
+        return self.scan_result
+
+    def boottime(self):
+        return self.boot_time
+
+    def last_kernel_line(self, boot, start, end):
+        return self.last_line
 
     def sysctl(self, name):
         return self.values.get(name)
@@ -72,6 +96,7 @@ class GuardTests(unittest.TestCase):
         self.clock = [0.0]
 
     def tearDown(self):
+        join_helpers()
         self.tmp.cleanup()
 
     def phxboot_log(self, boot=BOOT, tail='done 12:01:00\n'):
@@ -93,6 +118,8 @@ class GuardTests(unittest.TestCase):
             self.phxboot_log(boot, tail='')                  # phxboot's section of this boot, not done yet
         g = P.Guard(sys or Fake(boot=boot), self.p, now=lambda: self.clock[0])
         self.assertTrue(g.start())
+        if mode == 'daily':
+            g.prev_ok = True                                 # the previous boot's check: PreviousBootTests
         if ready and not restart:
             g.line('Filtering the log data using "process == kernel"')
             self.assertTrue(g.ready())
@@ -155,6 +182,8 @@ class GuardTests(unittest.TestCase):
         g.reader_alive = lambda: False
         self.assertFalse(g.ready())                          # the reader died
         g.reader_alive = lambda: True
+        self.assertFalse(g.ready())                          # the previous boot's persisted log not checked
+        g.prev_ok = True
         self.assertTrue(g.ready())
         self.assertTrue(g.is_ready)
 
@@ -724,6 +753,391 @@ class GuardTests(unittest.TestCase):
         g2.tick()
         self.assertEqual(g2.sys.ejects, 0)
 
+    # ---- orch-83: the shutdown closes the live stream (launchd stops diagnosticd with the guard)
+    def term(self, g):
+        g.term_mono, g.term_at = time.monotonic(), time.time()
+
+    def test_stream_closed_after_sigterm_by_a_verified_shutdown_arms(self):
+        for mode in ('off', 'daily'):
+            with self.subTest(mode=mode):
+                self.reset()
+                g = self.guard(mode=mode)
+                g.tick()
+                self.term(g)
+                g.stream_eof()                               # diagnosticd gone: clean EOF after SIGTERM
+                g.stream_exit(0)
+                g.reader_alive = lambda: False
+                self.down(g)
+                self.assertTrue(g.finish())
+                self.assertFalse(g.gaps)
+                j = self.journal()[-1]
+                self.assertTrue(j['stream_end']['after_term'])
+                self.assertEqual(j['term'], g.term_at)
+
+    def test_stream_closed_after_sigterm_without_the_proof_is_a_gap(self):
+        g = self.guard(mode='off')
+        self.term(g)
+        g.stream_eof()
+        g.stream_exit(0)
+        g.reader_alive = lambda: False
+        self.ask()
+        self.assertFalse(g.finish())                         # launchctl bootout: no kern.willshutdown
+        self.assertTrue(any('without a clean EOF after SIGTERM' in x for x in g.gaps))
+        self.assertFalse(self.armed())
+
+    def test_stream_ended_before_sigterm_is_a_gap(self):
+        g = self.guard(mode='off')
+        g.stream_eof()                                       # before the signal (finish() times SIGTERM later)
+        g.stream_exit(0)
+        g.reader_alive = lambda: False
+        time.sleep(0.01)
+        self.down(g)
+        self.ask()
+        self.assertFalse(g.finish())
+        self.assertTrue(any(x.startswith('kernel log reader ended') for x in g.gaps))
+        self.assertFalse(self.journal()[-1]['stream_end']['after_term'])
+
+    def test_reader_lost_without_eof_after_sigterm_is_a_gap(self):
+        g = self.guard()
+        g.tick()
+        self.term(g)
+        g.reader_alive = lambda: False                       # the reader failed: no clean EOF
+        self.down(g)
+        self.assertFalse(g.finish())
+        self.assertTrue(any(x.startswith('kernel log reader ended') for x in g.gaps))
+
+    def test_lines_the_reader_still_held_at_eof_are_judged_before_the_arming(self):
+        for last in (None, TEXT):
+            with self.subTest(last=last):
+                self.reset()
+                g = self.guard(mode='off')
+                self.term(g)
+                g.reader_alive = lambda: False               # the stream process ended, its pipe not yet read out
+
+                def join(seconds, g=g, last=last):
+                    if g.eof_mono is None:
+                        if last:
+                            g.line(last)
+                        g.stream_eof()
+                        g.stream_exit(0)
+                    return True
+                g.reader_join = join
+                self.down(g)
+                self.assertEqual(g.finish(), last is None)
+                self.assertFalse(g.gaps)
+                self.assertEqual(self.armed(), last is None)
+
+    def test_stream_end_needs_the_expected_exit_and_eof_after_sigterm(self):
+        for case in ('exit 3', 'no exit', 'eof before, exit after'):
+            with self.subTest(case=case):
+                self.reset()
+                g = self.guard(mode='off')
+                if case == 'eof before, exit after':
+                    g.stream_eof()                           # EOF, then SIGTERM during the 2 s wait
+                    time.sleep(0.01)
+                    self.term(g)
+                    g.stream_exit(0)
+                else:
+                    self.term(g)
+                    g.stream_eof()
+                    g.stream_exit(3 if case == 'exit 3' else 'timeout')
+                g.reader_alive = lambda: False
+                self.down(g)
+                self.assertFalse(g.finish())
+                self.assertTrue(any(x.startswith('kernel log reader ended') for x in g.gaps))
+                self.assertFalse(self.armed())
+
+    def test_counters_watched_up_to_the_armed_record_after_the_stream_closed(self):
+        g = self.guard()
+        g.tick()
+        self.term(g)
+        g.stream_eof()
+        g.stream_exit(0)
+        g.reader_alive = lambda: False
+        self.down(g)
+        real_save = g.save
+
+        def save(**e):
+            if e.get('ended', {}).get('prepared') and not e['ended'].get('armed'):
+                g.sys.values['debug.phx_dma_unsafe'] = '1'
+            return real_save(**e)
+        g.save = save
+        self.assertFalse(g.finish())
+        self.assertFalse(Path(self.p.armed).exists())
+
+    def test_persisted_log_scan_moves_the_verified_point(self):
+        g = self.guard(mode='off')
+        g.started_at -= 100
+        g.tick()                                             # the first tick only starts the clock
+        self.assertEqual(g.sys.scans, [])
+        self.clock[0] += P.SCAN_EVERY
+        g.tick()
+        g.scan_thread.join(5)
+        start, end = g.sys.scans[0]
+        self.assertEqual(start, g.started_at - P.SCAN_OVERLAP)
+        self.assertAlmostEqual(end, time.time() - P.SCAN_LAG, delta=2)
+        self.assertEqual(self.journal()[-1]['verified_to'], end)
+        # a failure leaves the point where it was and is no gap
+        g.sys.scan_result = (None, 'log show exit 1')
+        self.clock[0] += P.SCAN_EVERY
+        g.tick()
+        g.scan_thread.join(5)
+        self.assertEqual(g.sys.scans[1][0], end - P.SCAN_OVERLAP)
+        self.assertEqual(self.journal()[-1]['verified_to'], end)
+        self.assertFalse(g.gaps)
+        # an integrity line of this boot found there, but not one of another boot
+        g.sys.scan_result = ([{'bootUUID': NEXT, 'processImagePath': '/kernel', 'timestamp': STAMP,
+                               'eventMessage': 'Text page corruption detected for pid 7'}], None)
+        self.clock[0] += P.SCAN_EVERY
+        g.tick()
+        g.scan_thread.join(5)
+        self.assertFalse(g.evidence)
+        g.sys.scan_result = ([{'bootUUID': BOOT.lower(), 'processImagePath': '/kernel',
+                               'timestamp': STAMP,
+                               'eventMessage': 'Text page corruption detected for pid 7'}], None)
+        self.clock[0] += P.SCAN_EVERY
+        g.tick()
+        g.scan_thread.join(5)
+        self.assertTrue(g.evidence and 'persisted' in g.evidence[0])
+
+    def test_parse_scan_needs_the_full_count(self):
+        e = ('{"bootUUID": "%s", "eventMessage": "m", "processImagePath": "/kernel", '
+             '"timestamp": "2026-11-24 15:24:11.568887+0100"}' % BOOT)
+        self.assertEqual(P.parse_scan(0, e + '\n{"count":1,"finished":1}\n')[1], None)
+        self.assertEqual(P.parse_scan(0, '{"count":0,"finished":1}\n'), ([], None))
+        bad = [e.replace(BOOT, 'not-a-uuid'), e.replace('"timestamp": "2026-11-24 15:24:11.568887+0100"', '"x": 1'),
+               e.replace('2026-11-24 15:24:11.568887+0100', '2026-11-24 15:24'), e.replace('"/kernel"', '""'),
+               e.replace('"m"', '7')]
+        for b in bad:
+            with self.subTest(event=b):
+                self.assertIsNone(P.parse_scan(0, b + '\n{"count":1,"finished":1}\n')[0])
+        for code, out in ((64, '{"count":0,"finished":1}'), (0, e), (0, e + '\n{"count":2,"finished":1}'),
+                          (0, 'log: error\n{"count":0,"finished":1}'), (0, '{"count":0,"finished":0}'),
+                          (0, '{"count":0,"finished":1}\n' + e)):
+            with self.subTest(out=out):
+                self.assertIsNone(P.parse_scan(code, out)[0])
+
+    def test_last_kernel_line_ends_a_stuck_query(self):
+        real_popen, real_limit = P.subprocess.Popen, P.TAIL_TIMEOUT
+        line = '{"bootUUID":"%s","timestamp":"2026-11-24 15:24:11.500000+0100"}' % NEXT
+        P.TAIL_TIMEOUT = 0.5
+        P.subprocess.Popen = lambda args, **kw: real_popen(['/bin/sh', '-c', "echo '%s'; sleep 30" % line], **kw)
+        try:
+            t0 = time.monotonic()
+            self.assertEqual(P.System().last_kernel_line(NEXT, 0, 2e9), P.UNKNOWN)
+            self.assertLess(time.monotonic() - t0, 5)
+        finally:
+            P.subprocess.Popen, P.TAIL_TIMEOUT = real_popen, real_limit
+
+    def test_last_kernel_line_leaves_no_query_running_after_its_output_closed(self):
+        real_popen, real_wait = P.subprocess.Popen, P.TAIL_EXIT_WAIT
+        line = '{"bootUUID":"%s","timestamp":"2026-11-24 15:24:11.500000+0100"}' % NEXT
+        started = []
+
+        def popen(args, **kw):
+            proc = real_popen(['/bin/sh', '-c', "echo '%s'; echo '{\"count\":1,\"finished\":1}'; exec 1>&-; "
+                               "sleep 30" % line], **kw)
+            started.append(proc)
+            return proc
+        P.TAIL_EXIT_WAIT = 0.5
+        P.subprocess.Popen = popen
+        try:
+            t0 = time.monotonic()
+            self.assertEqual(P.System().last_kernel_line(NEXT, 0, 2e9), P.UNKNOWN)   # complete output, no exit
+            self.assertLess(time.monotonic() - t0, 5)
+            self.assertIsNotNone(started[0].poll())                                 # reaped
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(started[0].pid, 0)                                          # nothing of its group left
+        finally:
+            P.subprocess.Popen, P.TAIL_EXIT_WAIT = real_popen, real_wait
+
+    def test_last_line_bounded_while_read_and_unknown_when_incomplete(self):
+        line = lambda boot, ts: '{"bootUUID":"%s","timestamp":"%s","eventMessage":"m"}' % (boot, ts)
+        t0 = P.stamp('2026-11-24 15:24:11.000000+0100')
+        lines = [line(NEXT, '2026-11-24 15:24:10.500000+0100'), line(NEXT, '2026-11-24 15:24:11.500000+0100'),
+                 line(BOOT, '2026-11-24 15:24:12.000000+0100'), line(NEXT, '2026-11-24 15:26:35.000000+0100')]
+        full = lines + ['{"count":4,"finished":1}']
+        # the line at 15:26:35 lies outside the window although log show printed it: not taken
+        self.assertEqual(P.last_line_of(NEXT, t0, t0 + 30, full), '2026-11-24 15:24:11.500000+0100')
+        self.assertIsNone(P.last_line_of(NEXT, t0 + 1, t0 + 30, full))
+        for broken in (lines, lines + ['{"count":3,"finished":1}'], lines + ['{"count":4,"finished":0}'],
+                       full + [line(NEXT, '2026-11-24 15:24:11.600000+0100')],
+                       [line(NEXT, 'yesterday')] + full[1:]):
+            with self.subTest(broken=broken[-1][:40]):
+                self.assertEqual(P.last_line_of(NEXT, t0, t0 + 30, broken), P.UNKNOWN)
+
+
+class PreviousBootTests(unittest.TestCase):
+    """An accelerated boot checks the previous boot's persisted kernel log before ready (orch-83)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        for sub in ('gpu', 'run', 'db', 'log', 'shared'):
+            (d / sub).mkdir()
+        self.p = P.Paths(*(str(d / s) for s in ('gpu', 'run', 'db', 'log', 'shared')))
+        Path(self.p.daily_on).touch()
+        self.prev = {'boot': NEXT, 'mode': 'off', 'started': B + 1000.0, 'verified_to': B + 1100.0,
+                     'term': B + 1150.0,
+                     'ended': {'how': 'sigterm', 'shutdown': True, 'asked': False, 'armed': True, 'prepared': 'x',
+                               'unhealthy': False, 'blocked': False, 'why': []}}
+        self.anchor = {'bootUUID': NEXT, 'processImagePath': '/sbin/launchd', 'timestamp': STAMP,
+                       'eventMessage': 'System shutdown initiated by: shutdown[1183]<-sessionlogoutd[1181]'}
+
+    def tearDown(self):
+        join_helpers()
+        self.tmp.cleanup()
+
+    def bad(self, boot=NEXT, text='Text page corruption detected for pid 99'):
+        return {'bootUUID': boot, 'processImagePath': '/kernel', 'timestamp': STAMP,
+                'eventMessage': text}
+
+    def guard(self, entries=None, why=None, prev=None):
+        Path(self.p.journal).write_text(json.dumps({'boots': [] if prev == 'none' else [prev or self.prev]}))
+        Path(self.p.mode).write_text('%s daily\n' % BOOT)
+        Path(self.p.boot_log).write_text('== 2026-11-24 12:00:11 phxboot\nboot %s\neveryday desktop\n' % BOOT)
+        f = Fake()
+        f.scan_result = (None, why) if why else ([self.anchor] if entries is None else entries, None)
+        f.last_line = '2026-11-24 12:00:00.5+0100'
+        f.boot_time = B + 2000.0
+        g = P.Guard(f, self.p, now=lambda: 0.0)
+        self.assertTrue(g.start())
+        g.line('Filtering the log data')
+        return g
+
+    def test_clean_previous_boot_lets_the_accelerated_boot_start(self):
+        g = self.guard()
+        self.assertFalse(g.ready())                          # not before the check
+        self.assertTrue(g.check_previous())
+        self.assertTrue(g.ready())
+        self.assertEqual(g.sys.scans, [(B + 1100.0 - P.SCAN_OVERLAP, B + 2000.0 + 1)])
+        for _ in range(50):
+            boots = json.loads(Path(self.p.journal).read_text())['boots']
+            if 'prev_unobserved_after' in boots[-1]:
+                break
+            time.sleep(0.05)
+        self.assertEqual(boots[-1]['prev_unobserved_after'], '2026-11-24 12:00:00.5+0100')
+        self.assertEqual(boots[-1]['prev_checked']['boot'], NEXT)
+
+    def test_without_a_verified_point_the_check_starts_at_the_previous_start(self):
+        prev = dict(self.prev)
+        del prev['verified_to']
+        g = self.guard(prev=prev)
+        self.assertTrue(g.check_previous())
+        self.assertEqual(g.sys.scans[0][0], B + 1000.0 - P.SCAN_OVERLAP)
+
+    def test_integrity_line_of_the_previous_boot_turns_daily_off_and_reboots(self):
+        for text in ('Text page corruption detected for pid 99',
+                     'apfs_pagein:15350: disk1s8 ino 1 error 94 (bluetoothd)'):
+            with self.subTest(text=text):
+                Path(self.p.daily_on).touch()
+                g = self.guard(entries=[self.anchor, self.bad(text=text)])
+                self.assertFalse(g.check_previous())
+                self.assertFalse(g.ready())
+                self.assertEqual(g.sys.reboots, 1)
+                self.assertFalse(Path(self.p.daily_on).exists())
+                self.assertTrue(g.evidence[0].startswith('boot %s (persisted' % NEXT))
+                self.assertEqual('B-65' in g.evidence[0], 'bluetoothd' in text)
+
+    def test_lines_of_another_boot_are_not_the_previous_boots(self):
+        g = self.guard(entries=[self.anchor, self.bad(boot=THIRD)])
+        self.assertTrue(g.check_previous())
+        self.assertEqual(g.sys.reboots, 0)
+        g = self.guard(entries=[dict(self.anchor, bootUUID=THIRD)])
+        self.assertFalse(g.check_previous())                 # the shutdown line must be the previous boot's own
+        self.assertFalse(g.ready())
+
+    def test_integrity_line_counts_even_without_the_shutdown_line(self):
+        g = self.guard(entries=[self.bad()])
+        self.assertFalse(g.check_previous())
+        self.assertEqual(g.sys.reboots, 1)
+        self.assertFalse(Path(self.p.daily_on).exists())
+
+    def test_a_window_not_verified_stays_pending_across_a_gpu_off_boot(self):
+        g = self.guard(why='log show exit 1')               # boot BOOT: the check of NEXT fails
+        self.assertFalse(g.check_previous())
+        pending = json.loads(Path(self.p.pending).read_text())
+        self.assertEqual([i['boot'] for i in pending], [NEXT])
+        # BOOT ends GPU-off; THIRD is a GPU-off boot (no check) that arms; FOURTH comes up accelerated
+        boots = [self.prev, {'boot': BOOT, 'mode': 'daily', 'started': B + 1990.0, 'term': B + 2100.0, 'ended': {}},
+                 {'boot': THIRD, 'mode': 'off', 'started': B + 2300.0, 'verified_to': B + 2400.0,
+                  'term': B + 2450.0,
+                  'ended': {'how': 'sigterm', 'shutdown': True, 'armed': True, 'prepared': 'y', 'unhealthy': False,
+                            'blocked': False, 'why': []}}]
+        Path(self.p.journal).write_text(json.dumps({'boots': boots}))
+        Path(self.p.mode).write_text('%s daily\n' % FOURTH)
+        Path(self.p.boot_log).write_text('== 2026-11-24 12:00:11 phxboot\nboot %s\neveryday desktop\n' % FOURTH)
+        f = Fake(boot=FOURTH)
+        f.boot_time = B + 2500.0
+        anchor3 = dict(self.anchor, bootUUID=THIRD, timestamp='2026-11-24 12:31:40.000000+0100')   # B + 2450
+        f.scan_result = ([self.anchor, anchor3], None)
+        g4 = P.Guard(f, self.p, now=lambda: 0.0)
+        self.assertTrue(g4.start())
+        g4.line('Filtering the log data')
+        self.assertTrue(g4.check_previous())
+        self.assertEqual(f.scans, [(B + 1100.0 - P.SCAN_OVERLAP, B + 2000.0 + 1),
+                                   (B + 2400.0 - P.SCAN_OVERLAP, B + 2500.0 + 1)])
+        self.assertEqual(json.loads(Path(self.p.pending).read_text()), [])
+        # an evidence line in the old window, found only now: daily off and one reboot
+        Path(self.p.pending).write_text(json.dumps([{'boot': NEXT, 'from': B + 1095.0, 'to': B + 2001.0}]))
+        Path(self.p.daily_on).touch()
+        f2 = Fake(boot=FOURTH)
+        f2.boot_time = B + 2500.0
+        f2.scan_result = ([self.anchor, anchor3, self.bad()], None)
+        g5 = P.Guard(f2, self.p, now=lambda: 0.0)
+        g5.start()
+        self.assertFalse(g5.check_previous())
+        self.assertEqual(f2.reboots, 1)
+
+    def test_unusable_pending_record_means_never_ready(self):
+        good = {'boot': NEXT, 'from': B + 1095.0, 'to': B + 2001.0}
+        for name, text in (('not a list', '{"boot": 1}'), ('no UUID', '[{"boot": 1, "from": 1, "to": 2}]'),
+                           ('not a UUID', json.dumps([dict(good, boot='x')])),
+                           ('lower case', json.dumps([dict(good, boot=NEXT.lower())])),
+                           ('reversed', json.dumps([dict(good, to=B + 1000.0)])),
+                           ('infinite', '[{"boot": "%s", "from": 1, "to": Infinity}]' % NEXT),
+                           ('NaN', '[{"boot": "%s", "from": NaN, "to": 2}]' % NEXT),
+                           ('bool', json.dumps([dict(good, **{'from': True})])),
+                           ('anchor flag', json.dumps([dict(good, anchor=False)]))):
+            with self.subTest(name):
+                Path(self.p.pending).write_text(text)
+                g = self.guard()
+                self.assertFalse(g.check_previous())
+                self.assertFalse(g.ready())
+                self.assertEqual(g.sys.scans, [])
+
+    def test_shutdown_line_must_lie_inside_its_window(self):
+        early = dict(self.anchor, timestamp='2026-11-24 11:40:00.000000+0100')      # B - 650: before the window
+        g = self.guard(entries=[early])
+        self.assertFalse(g.check_previous())
+        self.assertFalse(g.ready())
+        self.assertEqual([i['boot'] for i in json.loads(Path(self.p.pending).read_text())], [NEXT])
+
+    def test_unknown_last_observation_is_recorded_as_unknown(self):
+        g = self.guard()
+        g.sys.last_line = P.UNKNOWN
+        self.assertTrue(g.check_previous())
+        for _ in range(50):
+            boots = json.loads(Path(self.p.journal).read_text())['boots']
+            if 'prev_unobserved_after' in boots[-1]:
+                break
+            time.sleep(0.05)
+        self.assertEqual(boots[-1]['prev_unobserved_after'], P.UNKNOWN)
+
+    def test_unreadable_or_unverifiable_log_means_never_ready(self):
+        cases = {'log show failed': dict(why='log show exit 1'),
+                 'no shutdown line': dict(entries=[]),
+                 'no SIGTERM record': dict(prev=dict(self.prev, term=None)),
+                 'SIGTERM after this boot began': dict(prev=dict(self.prev, term=B + 2500.0)),
+                 'no previous boot': dict(prev='none')}
+        for name, kw in cases.items():
+            with self.subTest(name):
+                g = self.guard(**kw)
+                self.assertFalse(g.check_previous())
+                self.assertFalse(g.ready())
+                self.assertTrue(g.problems)
+                self.assertEqual(g.sys.reboots, 0)
+
 
 class SignalTests(unittest.TestCase):
     """main() for real in its own process: SIGTERM ends the watch and the arming decision is made."""
@@ -768,6 +1182,60 @@ class SignalTests(unittest.TestCase):
                 self.assertEqual(p.wait(timeout=10), 0)
                 self.assertEqual(Path(d, 'gpu', 'phxboot-daily-next').exists(), shutting == '1')
                 self.assertEqual(Path(d, 'nvram').exists(), shutting == '1')
+
+    def test_stream_closed_by_the_shutdown_right_after_sigterm(self):
+        # the real case (orch-83): the stream reaches EOF just after SIGTERM, as launchd stops diagnosticd
+        stream = ('echo Filtering the log data; while [ ! -e "$0/closed" ]; do sleep 0.05; done; '
+                  '[ "$1" = evidence ] && echo "%s"; [ "$1" = failed ] && exit 3; '
+                  '[ "$1" = stuck ] && exec 1>&- && sleep 4; exit 0' % TEXT)
+        # stuck: EOF, then no exit within the wait - the final check must not count the reader as alive meanwhile
+        for case, arms in (('clean', True), ('evidence', False), ('early', False), ('failed', False),
+                           ('stuck', False)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as d:
+                for sub in ('gpu', 'run', 'db', 'log', 'shared'):
+                    os.mkdir(os.path.join(d, sub))
+                Path(d, 'gpu', 'phxboot-daily').touch()
+                Path(d, 'run', 'phxguard.mode').write_text('%s off\n' % BOOT)
+                Path(d, 'log', 'phxboot.log').write_text('== 2026-11-24 12:00:11 phxboot\nboot %s\n'
+                                                         'kill switch present\nNVRAM verified clear\n' % BOOT)
+                runner = textwrap.dedent('''
+                    import importlib.util, os, subprocess, sys
+                    spec = importlib.util.spec_from_file_location('phxguard', sys.argv[1])
+                    P = importlib.util.module_from_spec(spec); spec.loader.exec_module(P)
+                    P.SHUTDOWN_WAIT, P.GRACE = 0.5, 0.5
+                    class Fake(P.System):
+                        def sysctl(self, name):
+                            return {'kern.bootsessionuuid': sys.argv[3], 'kern.willshutdown': '1'}.get(name)
+                        def stream(self):
+                            return subprocess.Popen(['/bin/sh', '-c', sys.argv[4], sys.argv[2], sys.argv[5]],
+                                                    stdout=subprocess.PIPE, universal_newlines=True)
+                        def nvram_arm(self): open(sys.argv[2] + '/nvram', 'w').write('armed'); return True
+                        def nvram_clear(self): return True
+                        def nvram_absent(self): return True
+                        def sync(self): pass
+                        def console_uid(self): return os.getuid()
+                        def ventoy_mounted(self): return False
+                    d = sys.argv[2]
+                    sys.exit(P.main(Fake(), P.Paths(d + '/gpu', d + '/run', d + '/db', d + '/log', d + '/shared')))
+                ''')
+                p = subprocess.Popen([sys.executable, '-c', runner, str(ROOT / 'tools/phxctl/phxguard.py'), d, BOOT,
+                                      stream, case])
+                for _ in range(100):
+                    if Path(d, 'run', 'phxguard.ready').exists():
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(Path(d, 'run', 'phxguard.ready').exists())
+                if case == 'early':
+                    Path(d, 'closed').touch()                # the stream ends before SIGTERM
+                    time.sleep(1.5)
+                p.send_signal(signal.SIGTERM)
+                Path(d, 'closed').touch()                    # diagnosticd stops right after the guard's SIGTERM
+                self.assertEqual(p.wait(timeout=15), 0)
+                self.assertEqual(Path(d, 'gpu', 'phxboot-daily-next').exists(), arms)
+                self.assertEqual(Path(d, 'nvram').exists(), arms)
+                boots = json.loads(Path(d, 'db', 'phxguard.json').read_text())['boots']
+                self.assertEqual(boots[-1]['stream_end']['after_term'], case != 'early')
+                self.assertIn('term', boots[-1])
 
 
 if __name__ == '__main__':

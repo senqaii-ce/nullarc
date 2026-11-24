@@ -2673,3 +2673,23 @@ the Ventoy stick plugged in (ejected). Design and nine review rounds (orch-73..8
 Tests (fake machines): test_desktop_once 26 (unchanged), test_daily_boot 21, test_phxguard 44, test_phxdaily 9.
 Unknown until the first real shutdown: whether kern.willshutdown turns 1 before launchd's SIGTERM. If it does not, no
 boot is ever armed (safe) and a controlled-restart button is the next design step.
+First real restart (2026-11-24 15:24, boot 461C786C, GPU-off, daily mode on): kern.willshutdown did read 1 (shutdown
+true), but launchd removes com.apple.diagnosticd in the same BOOTOUT_ACTIVE_SERVICES batch as local.phxguard
+(15:24:10.918 vs .922; diagnosticd exited 11.039), so `log stream` ended right after SIGTERM and the guard recorded a
+gap: no arming, a block (safe). The persisted kernel log of that boot ends at 15:24:11.568887, 0.65 s into the
+shutdown, a second holding 1.18 M smbfs reconnect lines and no integrity line. No kernel-log watch, live or persisted,
+sees more than ~0.6 s past SIGTERM. orch-83..87 (KABUL at orch-87):
+- SIGTERM and the stream's EOF are timed when they happen (journal: term, stream_end {at, code, after_term}). The
+  stream counts as closed by the shutdown only with a clean EOF (every delivered line handled) after SIGTERM, exit code
+  in STREAM_EXIT_OK and kern.willshutdown 1; otherwise a gap. STREAM_EXIT_OK is (0,) until the first ordinary GPU-off
+  shutdown records the real code (-15 not accepted). Counters stay watched to the armed record.
+- Every 60 s the persisted log of the boot is read up to 10 s ago (log show ndjson; every event must carry a valid
+  boot UUID, timestamp, process and message, and the output its full count): integrity lines -> found(); the point
+  reached is the last verified point (verified_to).
+- An accelerated boot, before ready, reads every pending window (/var/db/phxguard.pending; the previous boot's from
+  its last verified point to this boot's kern.boottime is added first): that boot's integrity lines -> found() (daily
+  off, one GPU-off reboot); then that boot's own shutdown line, timed inside the window, must be there; a window leaves
+  the record only when verified, so a GPU-off boot in between does not lose it; unreadable -> never ready (GPU-off).
+  Measured on 461C786C (5-minute window with the smbfs flood): 7.1 s; phxboot waits 30 s. The time after the previous
+  boot's last persisted kernel line goes into the journal (prev_unobserved_after, or unknown), in the background.
+Tests: test_phxguard 67, the rest unchanged.
