@@ -2625,3 +2625,28 @@ kernel thread logs within 2 s after it give the verdict "BÜTÜNLÜK HATASI — 
 corruption evidence is there too); the note says whether the 30 minutes were complete with the event only after the use
 window. A corruption line without that bluetoothd anchor stays BOZULMA. The runner still halts on every such line.
 Re-judged, E26 run 3 gives B-65 with an incomplete window (owner stop at 876 s). 24 tests pass.
+
+E26 full repeat, first try with r4 (2026-11-24, boot 11:12:29, consent and sudo from the owner, Ventoy physically
+removed, runner started by start_detached.py): the owner clicked HAZIR before the runner was up, so GO came from his
+chat "Hazır" at 11:14:47. At 11:15:44 (boot + 195 s) the runner halted ERROR "report updated:
+mediaanalysisd-2026-11-24-014534.000.ips" after 58 s of use and rebooted GPU-off. Cause: macOS set analytics xattrs
+(SubmissionPolicy, SubmissionSkipped) on old reports in bulk, which changes only their ctime; crashwatch compared mtime
+and ctime. GPU counters clean (fence_rejects, hang_kills, ktext_hits, vm_faults all 0). post: HATA for the report
+updates only. Recorded per orch-69 as "stopped early because of report metadata"; r4's records kept. r4's post first
+crashed (TypeError): the new records() was shadowed by post's local `records` (flight decode); renamed kernel_records().
+
+Package r5 (`screen-e26-r5-0b1ea2a-20261124`, orch-69/70): crashwatch compares mtime, size and the `Multiple` xattr
+(getxattr through ctypes; none only for ENOATTR, other errors fail the snapshot, a value that grows or vanishes between
+the two calls is read again), not ctime; an end-to-end post() test with a fake machine (it fails on the r4 code).
+38 tests. The Desktop HAZIR now waits up to 5 minutes for the runner.
+
+E26 r5 (boot 11:27:36, SSE=1, IOMMU off, recycler on): GO 11:29:35 by the owner's HAZIR; **30 minutes clean**: live
+CLEAN, used 1800 s; post "30 dakikada bozulma gözlenmedi" (0 signal exits, APFS / and Data clean, no machine-check bank,
+flight clean, no kernel corruption line, no B-65 event, no USB 0x20, other boots none). Recycler 78 passes. Frame copies
+in the window: 44338, average 24.7/s, p50 25.1, p90 28.1, p99 58.9, only 35 s above 55/s, mean copy 14.2 ms (E26 run 1:
+p50 0, p90 60.2, 747 s above 55/s, mean 11.1 ms): this run sat near 25/s, which looks like 25 fps content.
+orch-71 (Codex): SSE=1 becomes the default of the one-shot accelerated test boots (each armed with the owner's consent;
+the everyday boot stays GPU-off, B-54 stays open). Restore the old phxboot and experiment file now (owner's sudo),
+remove the Desktop HAZIR/DUR (done), keep r5's records. Next E27: one hour of ordinary use with the same settings, with
+two minutes of a 60 fps animation verified on the panel at the start and at the end; target 55-60 copies/s in those
+stretches, copy time and missed refreshes measured. If it holds: Metal in one app and its latency; if not: the copy path.
