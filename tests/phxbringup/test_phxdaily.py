@@ -1,7 +1,7 @@
 """phxdaily.py (install, put back, watch-now) against a fake root and temp paths (orch-74: half installs and failed
 put-backs are reported)."""
 from pathlib import Path
-import importlib.util, os, shutil, subprocess, tempfile, unittest
+import importlib.util, os, shutil, subprocess, tempfile, time, unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('phxdaily', str(ROOT / 'tools/phxctl/phxdaily.py'))
@@ -14,9 +14,12 @@ BOOT = 'CDDC64F5-B0D2-47BC-A773-02F464671C7A'
 class Machine:
     """A fake root and user shell over temp paths."""
 
-    def __init__(self, fail=(), panel=False, state='64', accelerated=False):
+    def __init__(self, fail=(), panel=False, state='64', accelerated=False, unload_after=0, agent_unload_after=0):
         self.fail, self.panel, self.state, self.accelerated = set(fail), panel, state, accelerated
         self.loaded, self.nvram, self.calls = False, set(), []
+        self.unload_after, self.stopping = unload_after, 0     # prints that still show a guard being stopped
+        self.agent_loaded, self.agent_unload_after, self.agent_stopping = False, agent_unload_after, 0
+        self.user_calls = []
 
     def root(self, *args, timeout=60):
         a = [str(x) for x in args]
@@ -29,11 +32,22 @@ class Machine:
             os.chmod(a[-1], int(a[a.index('-m') + 1], 8))
         elif cmd == '/bin/launchctl':
             if a[1] == 'bootstrap':
+                if self.stopping:
+                    return 5, 'Bootstrap failed: 5: Input/output error'
                 self.loaded = True
             elif a[1] == 'bootout':
                 if not self.loaded:
                     return 3, 'Boot-out failed: 3: No such process'
                 self.loaded = False
+                self.stopping = self.unload_after
+            elif a[1] == 'print':
+                if self.loaded:
+                    return 0, 'state = running'
+                if self.stopping:
+                    self.stopping -= 1
+                    return 0, 'state = SIGTERMed'
+                return 113, 'Could not find service "local.phxguard" in domain for system'
+
             elif a[1] == 'kickstart':
                 run = Path(self.run)
                 boot, mode = (run / 'phxguard.mode').read_text().split()
@@ -57,6 +71,7 @@ class Machine:
 
     def user(self, *args, timeout=60):
         a = [str(x) for x in args]
+        self.user_calls.append(a)
         if a[0] == '/usr/sbin/sysctl':
             if a[2] == 'debug.nvaccelfb':
                 return (0, '1\n') if self.accelerated else (1, "sysctl: unknown oid 'debug.nvaccelfb'")
@@ -73,8 +88,29 @@ class Machine:
             if a[2] == 'IONDRVFramebuffer':
                 return 0, '' if self.panel else '+-o IONDRVFramebuffer  <class IONDRVFramebuffer>'
             return 0, '+-o PhxAMDFB  <class PhxAMDFB>' if self.panel else ''
+        if a[0] == '/bin/launchctl' and 'rx16-backup-reminder' in ' '.join(a[2:]):
+            return self.agent(a)
         if a[0] == '/bin/launchctl':
             return (0 if self.loaded else 113), ''
+        return 0, ''
+
+    def agent(self, a):
+        """The reminder LaunchAgent in the user's launchd: like the guard, SIGTERMed for a while after a bootout."""
+        if a[1] == 'bootout':
+            if not self.agent_loaded:
+                return 3, 'Boot-out failed: 3: No such process'
+            self.agent_loaded, self.agent_stopping = False, self.agent_unload_after
+        elif a[1] == 'bootstrap':
+            if self.agent_stopping:
+                return 5, 'Bootstrap failed: 5: Input/output error'
+            self.agent_loaded = True
+        elif a[1] == 'print':
+            if self.agent_loaded:
+                return 0, 'state = running'
+            if self.agent_stopping:
+                self.agent_stopping -= 1
+                return 0, 'state = SIGTERMed'
+            return 113, 'Could not find service "local.rx16-backup-reminder" in domain for gui'
         return 0, ''
 
 
@@ -118,6 +154,52 @@ class DailyInstallTests(unittest.TestCase):
         self.assertTrue(all(self.installed().values()), self.installed())
         self.assertTrue(m.loaded)
         self.assertEqual(m.nvram, set())                     # arms nothing
+
+    def test_install_over_a_running_guard_waits_until_it_is_gone(self):
+        # 2026-11-24 16:18: the running guard was SIGTERMed by the bootout and still stopping; the bootstrap failed
+        m = Machine(unload_after=3)
+        m.loaded = True
+        self.assertEqual(D.install(self.box(m)), [])
+        self.assertTrue(m.loaded)
+        self.assertTrue(all(self.installed().values()), self.installed())
+        prints = [c for c in m.calls if c[:2] == ['/bin/launchctl', 'print']]
+        self.assertEqual(len(prints), 4)                     # three while stopping, then gone
+
+    def test_guard_that_never_unloads_stops_the_install_and_is_reported(self):
+        real = D.UNLOAD_WAIT
+        D.UNLOAD_WAIT = 1
+        try:
+            m = Machine(unload_after=10 ** 6)
+            m.loaded = True
+            bad = D.install(self.box(m))
+        finally:
+            D.UNLOAD_WAIT = real
+        self.assertTrue(bad[0].startswith('the running guard did not unload'), bad)
+        self.assertTrue(any(b.startswith('put back: the guard did not unload') for b in bad), bad)
+        self.assertFalse((self.d / 'gpu/phxboot-daily').exists())
+        self.assertEqual([c for c in m.calls if c[:2] == ['/bin/launchctl', 'bootstrap']], [])
+
+    def test_install_over_a_stopping_reminder_waits_and_is_not_put_back(self):
+        m = Machine(agent_unload_after=3)
+        m.agent_loaded = True
+        self.assertEqual(D.install(self.box(m)), [])
+        self.assertTrue(m.agent_loaded and m.loaded)
+        self.assertTrue(all(self.installed().values()), self.installed())
+        prints = [c for c in m.user_calls if c[:2] == ['/bin/launchctl', 'print'] and 'rx16-backup-reminder' in c[2]]
+        self.assertEqual(len(prints), 4)
+
+    def test_each_query_and_pause_gets_only_what_is_left(self):
+        timeouts = []
+
+        def run(*a, timeout=60):
+            timeouts.append(timeout)
+            time.sleep(0.3)
+            return 0, 'state = SIGTERMed'
+        t0 = time.monotonic()
+        self.assertFalse(D.service_gone(run, 'system/local.phxguard', seconds=2))
+        self.assertLess(time.monotonic() - t0, 2.5)
+        self.assertTrue(all(0 < x <= 2 for x in timeouts), timeouts)
+        self.assertEqual(timeouts, sorted(timeouts, reverse=True))
 
     def test_refused_without_a_fresh_backup_and_nothing_touched(self):
         m = Machine()

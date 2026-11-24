@@ -105,12 +105,39 @@ def nvram_cleared(b):
     return []
 
 
+UNLOAD_WAIT = 45        # the guard's ExitTimeOut (30 s) and a margin: a running guard first finishes its shutdown
+
+
+def service_gone(run, label, seconds=None):
+    """After a bootout: wait until launchd no longer knows the service (a running one is SIGTERMed and finishes
+    first; a bootstrap before that fails with 5: Input/output error, seen 2026-11-24 16:18). Every query and every
+    pause gets only what is left of the limit."""
+    end = time.monotonic() + (UNLOAD_WAIT if seconds is None else seconds)
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            return False
+        code, text = run('/bin/launchctl', 'print', label, timeout=left)
+        if code and ('Could not find service' in text or code == 113):
+            return True
+        left = end - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(1.0, left))
+
+
+def guard_gone(b, seconds=None):
+    return service_gone(b.root, b.label, seconds)
+
+
 def put_back(b):
     """Everything to the GPU-off state with the pre-E25 phxboot; returns what could not be put back."""
     bad = []
     code, text = b.root('/bin/launchctl', 'bootout', b.label)
     if code and 'No such process' not in text and 'Could not find service' not in text and code != 113:
         bad.append('guard bootout failed: %s' % text.strip()[:160])
+    elif not guard_gone(b):
+        bad.append('the guard did not unload within %d s' % UNLOAD_WAIT)
     for path in (b.g / 'phxboot-daily', b.g / 'phxboot-daily-next', b.db / 'phxguard.armed', b.plist,
                  b.g / 'phxguard.py', b.g / 'phxboot-daily-profile'):
         if b.root('/bin/rm', '-f', path)[0] or path.exists():
@@ -126,6 +153,8 @@ def put_back(b):
     for path in (b.desktop, b.agent):
         if path == b.agent:
             b.user('/bin/launchctl', 'bootout', b.agent_label)
+            if not service_gone(b.user, b.agent_label):
+                bad.append('backup reminder did not unload within %d s' % UNLOAD_WAIT)
         try:
             path.unlink()
         except FileNotFoundError:
@@ -148,6 +177,8 @@ def install(b):
         if code or digest(target) != digest(SRC / name):
             return failed('%s not installed: %s' % (target, text.strip()[:200]))
     b.root('/bin/launchctl', 'bootout', b.label)
+    if not guard_gone(b):
+        return failed('the running guard did not unload within %d s' % UNLOAD_WAIT)
     code, text = b.root('/bin/launchctl', 'bootstrap', 'system', b.plist)
     if code:
         return failed('guard not loaded: %s' % text.strip()[:200])
@@ -167,6 +198,8 @@ def install(b):
     except OSError as exc:
         return failed('backup reminder not placed: %r' % exc)
     b.user('/bin/launchctl', 'bootout', b.agent_label)
+    if not service_gone(b.user, b.agent_label):
+        return failed('backup reminder did not unload within %d s' % UNLOAD_WAIT)
     code, text = b.user('/bin/launchctl', 'bootstrap', b.agent_label.rsplit('/', 1)[0], b.agent)
     if code:
         return failed('backup reminder not loaded: %s' % text.strip()[:200])
