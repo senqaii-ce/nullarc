@@ -2609,3 +2609,19 @@ orch-62 (Codex): the bluetoothd failure is a separate bug (B-65), the GPU is not
 it; next a GPU-off Bluetooth on/off comparison (15 min each, USB storage ejected, same BIOS, normal shutdowns); SSE=1
 stays test-only until one full repeat with the runner detached from the Terminal and the owner's stop kept. The runner
 is now started by `~/rx16-build/out/b54trap/start_detached.py` (own session, no terminal; tested with a stand-in).
+
+B-65 Bluetooth comparison (2026-11-24, GPU-off by the kill switch, IOMMU off, Ventoy ejected at login, ordinary Apple menu
+restarts; three narrow kernel predicates up to the next boot, so each shutdown is included): Bluetooth on, boot 02:54:05,
+use from 03:05:08, restart 03:21: 0 page-in failures, 0 text-page corruption, 0 USB 0x20. Bluetooth off (State: Off from
+03:24:58), boot 03:21:34, restart 10:41 (about 7 h 20 min): 0 / 0 / 0. The kept logs show bluetoothd failures in 3 of the 16
+boots since 2026-11-22 21:56 (plus E18), so two clean runs decide nothing. orch-63 (Codex): B-65 stays an open S1 without
+more owner time; go on with the E26 full repeat (restore first, fresh verified backup, Ventoy physically removed, the
+owner's consent, start_detached.py). e25.py keeps halting on an integrity failure and records a verified bluetoothd event
+as "integrity failure, B-65"; if it comes only in the shutdown the completed 30 minutes count, the run is not called clean
+and the event is not tied to B-54.
+Package r4 (`screen-e26-r4-0b1ea2a-20261124`): r3 with only e25.py and test_e25.py changed (e25.py 488b2762, tests
+2858a7fb). post/judge split out B-65: an `apfs_pagein ... error 94 (bluetoothd)` line and the text-page corruption the same
+kernel thread logs within 2 s after it give the verdict "BÜTÜNLÜK HATASI — B-65" (never clean, never BOZULMA unless other
+corruption evidence is there too); the note says whether the 30 minutes were complete with the event only after the use
+window. A corruption line without that bluetoothd anchor stays BOZULMA. The runner still halts on every such line.
+Re-judged, E26 run 3 gives B-65 with an incomplete window (owner stop at 876 s). 24 tests pass.
