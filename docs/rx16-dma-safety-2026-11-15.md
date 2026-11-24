@@ -2591,3 +2591,21 @@ waiting: 16 passes, about 17.2 GB of fresh pages, clean. Nothing judged. Old phx
 file (da5d5e91) restored 2026-11-24 with the owner's sudo. The owner missed this window twice (15:00 and 18:47 boots),
 so the next run puts a `HAZIR.command` on the Desktop (touches `run/GO` only while a run waits; removed afterwards):
 a double-click on the panel replaces typing Hazır in the chat.
+
+B-64 again (2026-11-24 01:41:03, GPU-off boot, IOMMU off): a cached backup update (Pictures.tar) to Ventoy on XHC3 ended
+in the 0x20 system error. update.py now writes the stick only uncached (F_NOCACHE, whole 8 MiB pieces, the git bundle
+made on the internal disk and copied); the same update written that way at 01:43 was clean and verified (20814 files)
+after a software replug (unmount, USB re-enumeration of the stick, uncached read-back), so the owner no longer replugs.
+
+E26 run 3 (2026-11-24, boot 02:37, r3, SSE=1, IOMMU off, recycler on): GO 02:39:01 by the Desktop HAZIR button; 876 s of
+use; at 02:53:37 the owner closed the Terminal window that ran the Claude session, and the runner (its child) got SIGHUP,
+halted as OWNER and rebooted GPU-off. Recycler 40 passes, 42.9 GB clean; watcher clean; APFS verify clean; no machine
+check, no WindowServer report. post: BOZULMA for the shutdown: decmpfs verification of bluetoothd failed at 02:53:39.12
+(f_offset 3653632, 1 valid / 3 invalid, 3 valid / 1 invalid on the retry 1 ms later; WindowServer still logging at
+02:53:39.33) and the kernel logged `Text page corruption detected in dying process 162` (bluetoothd).
+Log search (kept logs reach 2026-11-23): the same failure, same inode and offset 3653632, six times 12:04:50-12:05:48 on
+2026-11-23 in the GPU-off boot of 2026-11-22 21:56 (kill switch, no GPU initialization), always 3 valid / 1 invalid.
+orch-62 (Codex): the bluetoothd failure is a separate bug (B-65), the GPU is not needed for it; e25.py keeps halting on
+it; next a GPU-off Bluetooth on/off comparison (15 min each, USB storage ejected, same BIOS, normal shutdowns); SSE=1
+stays test-only until one full repeat with the runner detached from the Terminal and the owner's stop kept. The runner
+is now started by `~/rx16-build/out/b54trap/start_detached.py` (own session, no terminal; tested with a stand-in).
