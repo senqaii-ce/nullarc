@@ -8,16 +8,52 @@
 # Kill switch: the file $G/phxboot-off. A phxboot-desktop-once request overrides it
 # for one attempt only, retains OFF, allows only WindowServer/probes and never rearms NVRAM. That boot also ends by
 # itself after ONCE_LIMIT seconds, whether or not a test runner ever starts.
+# Everyday desktop (orch-72/73): while $G/phxboot-daily exists, a $G/phxboot-daily-next made by the guard (phxguard.py)
+# at a healthy ordinary shutdown overrides the kill switch for one boot the same way, with the E26 profile
+# ($G/phxboot-daily-profile) and no time limit. phxboot starts the guard before any GPU work and never re-arms; only the
+# guard arms the next boot. A failure in such a boot leaves $G/phxboot-daily-block: no automatic re-arm.
 G=${PHX_GPU_DIR:-/Users/Shared/gpu}
 LOG=/var/log/phxboot.log; MARK=/var/db/phxboot.pending; OFF=$G/phxboot-off
 ONCE=$G/phxboot-desktop-once; DESKTOP_ONCE=0
+DAILY_ON=$G/phxboot-daily; DAILY_NEXT=$G/phxboot-daily-next; DAILY_BLOCK=$G/phxboot-daily-block; DAILY=0; STRICT=0
+PROFILE=$G/phxboot-daily-profile; GUARD_LABEL=system/local.phxguard
+GUARD_MODE=/var/run/phxguard.mode; GUARD_READY=/var/run/phxguard.ready; GUARD_ARMED=/var/db/phxguard.armed
+GUARD_JOURNAL=/var/db/phxguard.json
 ALLOW=/Library/GPUBundles/nvmtl-allow.txt; DR=/Library/Logs/DiagnosticReports
 exec >>"$LOG" 2>&1
 echo "== $(date '+%F %T') phxboot"
+echo "boot $(sysctl -n kern.bootsessionuuid 2>/dev/null)"    # the guard finds this boot's section by it
 release() { sysctl -w debug.phxfb_hold=0 >/dev/null 2>&1; }
 # NVRAM changes reach flash on a clean shutdown only, unless forced: the arming written after a good boot was lost when
 # the battery ran out overnight, and the next boot left WindowServer on the firmware framebuffer (2026-10-22)
 nv_commit() { nvram IONVRAM-FORCESYNCNOW-PROPERTY=phxfb >/dev/null 2>&1; }
+# NVRAM phxfb-boot verifiably gone: the forced sync worked and nvram says plainly that the variable is not found
+# (the read must fail AND say so); an unverified clear blocks the everyday re-arm while daily mode is on
+# The failure is also tied to this boot ($G/phxboot-nvfail holds its id): the guard and watch-now refuse that boot.
+nv_unverified() {
+    echo "NVRAM $1"
+    sysctl -n kern.bootsessionuuid > "$G/phxboot-nvfail" 2>/dev/null
+    [ -e "$DAILY_ON" ] && { echo "$(date '+%F %T') phxboot: NVRAM $1" >> "$DAILY_BLOCK"; }
+    sync; return 1
+}
+nv_clear() {
+    local out
+    nvram -d phxfb-boot >/dev/null 2>&1
+    nv_commit || { nv_unverified "forced sync failed"; return 1; }
+    if out=$(nvram phxfb-boot 2>&1); then nv_unverified "phxfb-boot still answers"; return 1; fi
+    [[ "$out" == *'data was not found'* ]] || { nv_unverified "read unclear: ${out:0:80}"; return 1; }
+}
+# Leave a panel PhxAMDFB took without an arming: clear NVRAM and reboot into the firmware framebuffer. When the clear
+# cannot be verified, only one such reboot in a row (a marker that only a verified clear removes): no reboot loop.
+panel_reboot() {
+    if nv_clear; then rm -f "$G/phxboot-unverified-reboot"
+    elif [ -e "$G/phxboot-unverified-reboot" ]; then
+        echo "$1: NVRAM clear not verified again: NOT rebooting (no reboot loop)"; return 1
+    elif ! touch "$G/phxboot-unverified-reboot" || [ ! -e "$G/phxboot-unverified-reboot" ]; then
+        echo "$1: NVRAM clear not verified and the loop marker cannot be written: NOT rebooting"; return 1
+    fi
+    echo "$1: rebooting"; sync; shutdown -r now
+}
 apps_only() { printf '# phxboot: Metal for the built-in test tools only\n-WindowServer\n' > "$ALLOW"; }
 desktop_only() { printf '# phxboot: one-boot compositor test; built-in probes also allowed\n!WindowServer\n' > "$ALLOW"; }
 # every process gets the Metal device; WindowServer too once the accelerator is armed (NullMoth's own default list).
@@ -31,10 +67,12 @@ all_apps() { { printf '# phxboot: Metal for every app%s\n' "$1"; for d in $DENY;
                printf '*\n'; [ -z "$2" ] || printf '%s\n' "$2"; } > $ALLOW; }
 # PhxAMDFB without the arming leaves the panel black: give up on M2 (until $G/phxboot-m2 is put back) and reboot into
 # the firmware framebuffer
+daily_block() { [ "$DAILY" = 1 ] && { echo "$(date '+%F %T') $1" >> "$DAILY_BLOCK"; sync; }; return 0; }
 m2_fail() {
     echo "M2 failed ($1): PhxAMDFB off, rebooting"
+    daily_block "phxboot: $1"
     touch "$OFF"; apps_only; sysctl -w debug.phxagdc=0 >/dev/null 2>&1
-    nvram -d phxfb-boot; nv_commit; rm -f "$MARK" $G/phxboot-m2; sync; shutdown -r now; exit 0
+    rm -f "$MARK" $G/phxboot-m2; panel_reboot "M2 failed"; exit 0
 }
 # PhxAMDFB comes from the Aux KC, which loads well after PhxBringup: wait for the panel's framebuffer (PhxAMDFB, or
 # IONDRV when PhxAMDFB was not armed) before telling which one took it
@@ -55,6 +93,25 @@ once_timer() {
         "$ONCE_LIMIT" "$READY_LIMIT" "$READY" </dev/null
 }
 wait_fb() { for i in $(seq 1 90); do ioreg -rc IOFramebuffer -d0 | grep -q 'class ' && break; sleep 1; done; }
+# The guard reports ready for this boot (its kernel log stream running, and on an accelerated boot the safety counters
+# read) before the GPU is touched; without that no acceleration.
+start_guard() {
+    local boot; boot=$(sysctl -n kern.bootsessionuuid 2>/dev/null)
+    [ ${#boot} = 36 ] || return 1
+    rm -f "$GUARD_READY"; printf '%s %s\n' "$boot" "$1" > "$GUARD_MODE" || return 1
+    launchctl kickstart "$GUARD_LABEL" >/dev/null 2>&1 || return 1
+    for i in $(seq 1 30); do
+        grep -qx "$boot $1 ready" "$GUARD_READY" 2>/dev/null && { echo "guard ready ($1)"; return 0; }
+        sleep 1
+    done
+    return 1
+}
+# daily mode runs only over the kill switch: without it the old everyday path (Metal for all apps, NVRAM re-armed by
+# phxboot) would start; put it back and take the GPU-off path below (orch-75)
+if [ -e "$DAILY_ON" ] && [ ! -e "$OFF" ]; then
+    echo "daily mode without the kill switch: kill switch restored"
+    touch "$OFF" || exit 1
+fi
 if [ -e "$ONCE" ]; then
     # Consume before any GPU operation. OFF remains present even after success,
     # and PhxAMDFB itself consumes its NVRAM arming: the following boot is off.
@@ -65,15 +122,53 @@ if [ -e "$ONCE" ]; then
     echo "one-boot desktop test: startup stays disabled for subsequent boots"
     rm -f "$READY" && [ ! -e "$READY" ] && once_timer &&
         { TIMER=1; echo "one-boot time limit armed: reboot in $ONCE_LIMIT s, in $READY_LIMIT s if nobody is ready"; }
+elif [ -e "$DAILY_NEXT" ]; then
+    # Consume before any GPU operation, as the one-shot test does: OFF stays, and PhxAMDFB consumes its NVRAM arming.
+    # Valid only as the guard made it: the same fresh token in both files, daily mode on, the profile there, no block.
+    token=$(head -c 200 "$DAILY_NEXT" 2>/dev/null); armed=$(head -c 200 "$GUARD_ARMED" 2>/dev/null)
+    # ... and the guard's journal ends with that arming confirmed: armed true, the same boot and token (orch-79)
+    n=$(plutil -extract boots raw -o - "$GUARD_JOURNAL" 2>/dev/null); journal=""
+    if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt 0 ] &&
+       [ "$(plutil -extract "boots.$((n - 1)).ended.armed" raw -o - "$GUARD_JOURNAL" 2>/dev/null)" = true ]; then
+        journal="$(plutil -extract "boots.$((n - 1)).boot" raw -o - "$GUARD_JOURNAL" 2>/dev/null) $(plutil -extract "boots.$((n - 1)).ended.prepared" raw -o - "$GUARD_JOURNAL" 2>/dev/null)"
+    fi
+    rm -f "$DAILY_NEXT" "$GUARD_ARMED"; [ ! -e "$DAILY_NEXT" ] || exit 1
+    sync
+    E26=$'nvaccel_iop_async=1\nnvaccel_iop_sse=1\nnvaccel_iop_vsync=1\nnvaccel_surface_gpu_on=1\nphx_pm_ms=250'
+    profile=$(grep -v '^#' "$PROFILE" 2>/dev/null | grep -v '^[[:space:]]*$' | LC_ALL=C sort)
+    if [ -e "$DAILY_ON" ] && [ "$profile" = "$E26" ] && [ ! -e "$DAILY_BLOCK" ] && [ ${#token} -gt 40 ] &&
+       [ "$token" = "$armed" ] && [ "$token" = "$journal" ]; then
+        DAILY=1; STRICT=1
+        echo "everyday desktop: one accelerated boot (the guard arms the next one)"
+    else
+        echo "everyday desktop request not valid (daily mode, the exact E26 profile, block or guard token): GPU off"
+        apps_only; nv_clear; sync
+        wait_fb; ioreg -rc PhxAMDFB -d0 | grep -q PhxAMDFB && { panel_reboot "PhxAMDFB took the panel"; exit 0; }
+        release; exit 0
+    fi
 elif [ -e "$OFF" ]; then
     echo "kill switch present: built-in probes only, no GPU initialization"
     apps_only || exit 1
-    release; exit 0
+    # an NVRAM arming without a request (a half-made arming) left PhxAMDFB on the panel, which stays black: clear it
+    # and reboot once into the firmware framebuffer
+    # only "data was not found" proves it absent; present or any unclear answer: clear it (verified, else a block)
+    nvout=$(nvram phxfb-boot 2>&1); nvcode=$?
+    NVFAIL=0
+    if [ $nvcode = 0 ] || [[ "$nvout" != *'data was not found'* ]]; then nv_clear || NVFAIL=1; sync; fi
+    [ "$NVFAIL" = 0 ] && echo "NVRAM verified clear"     # the positive record the guard and watch-now require
+    wait_fb; ioreg -rc PhxAMDFB -d0 | grep -q PhxAMDFB && { panel_reboot "PhxAMDFB took the panel without a request"; exit 0; }
+    release
+    # an NVRAM clear that could not be verified holds for the whole boot: no guard, so no arming from this session
+    if [ -e "$DAILY_ON" ] && [ "$NVFAIL" = 1 ]; then echo "NVRAM clear not verified: no guard and no arming this boot"
+    elif [ -e "$DAILY_ON" ]; then start_guard off || echo "guard did not report ready (GPU-off boot: no re-arm)"; fi
+    exit 0
 fi
+[ "$DESKTOP_ONCE" = 1 ] && STRICT=1
 if [ -e "$MARK" ]; then
     echo "previous attempt did not finish: phxboot and PhxAMDFB off"
-    touch "$OFF"; apps_only; rm -f "$MARK"; nvram -d phxfb-boot; nv_commit; sync
-    wait_fb; ioreg -rc PhxAMDFB -d0 | grep -q PhxAMDFB && { echo "PhxAMDFB took the panel: rebooting"; shutdown -r now; }
+    daily_block "previous attempt did not finish"
+    touch "$OFF"; apps_only; rm -f "$MARK"; nv_clear; sync
+    wait_fb; ioreg -rc PhxAMDFB -d0 | grep -q PhxAMDFB && { panel_reboot "PhxAMDFB took the panel"; exit 0; }
     release; exit 0
 fi
 for i in $(seq 1 60); do ioreg -l | grep -q '"phx-build"' && break; sleep 1; done
@@ -81,16 +176,18 @@ wait_fb
 M2=0; ioreg -rc PhxAMDFB -d0 | grep -q PhxAMDFB && M2=1
 ioreg -l | grep -q '"phx-build"' || {
     [ $M2 = 1 ] && m2_fail "PhxBringup not loaded"
-    if [ "$DESKTOP_ONCE" = 1 ]; then nvram -d phxfb-boot; nv_commit; sync; fi
+    if [ "$STRICT" = 1 ]; then daily_block "PhxBringup not loaded"; nv_clear; sync; fi
     echo "PhxBringup not loaded"; exit 1
 }
 echo "PhxAMDFB on the panel: $M2"
-if [ "$DESKTOP_ONCE" = 1 ] && [ "$M2" != 1 ]; then
+if [ "$STRICT" = 1 ] && [ "$M2" != 1 ]; then
     echo "one-boot desktop test requires PhxAMDFB; startup remains disabled"
-    apps_only; nvram -d phxfb-boot; nv_commit; sync; release; exit 1
+    daily_block "PhxAMDFB not on the panel"
+    apps_only; nv_clear; sync; release; exit 1
 fi
 bringup_fail() {
     echo "bring-up failed: $1; startup disabled until inspection"
+    daily_block "bring-up: $1"
     touch "$OFF"; apps_only; sync
     [ "$M2" = 1 ] && m2_fail "$1"
     release; exit 1
@@ -99,7 +196,7 @@ bringup_fail() {
 touch "$MARK" || bringup_fail "cannot persist attempt marker"
 sync
 apps_only || bringup_fail "cannot restrict Metal allow list"
-if [ "$DESKTOP_ONCE" = 1 ]; then
+if [ "$STRICT" = 1 ]; then
     ioreg -l | grep -Eq '"phx-build" = 63$' || bringup_fail "one-boot test requires b63"
     # A macOS update can remove the targets of the two GPUBundles links.
     for file in NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver nvmtl/libvulkan.dylib \
@@ -122,6 +219,8 @@ if [ "$DESKTOP_ONCE" = 1 ]; then
     for key in phx_dma_unsafe phx_tlb_timeouts phx_mem_quarantined phx_mem_quarantine_total phx_mem_reclaimed phx_vm_faults phx_ktext_hits; do
         [ "$(sysctl -n debug.$key 2>/dev/null)" = 0 ] || bringup_fail "unsafe or unavailable $key"
     done
+    # the everyday guard watches from here on: the counters exist now, the GPU is still untouched
+    if [ "$DAILY" = 1 ]; then start_guard daily || bringup_fail "guard not ready"; fi
 fi
 MC=1 CS=1 ADOPT=1 GFX=1 AG=1 bash "$G/full.sh" kiqsched || bringup_fail "firmware/queue initialization"
 "$G/phxctl/mesboot" claim || bringup_fail "accelerator claim"
@@ -141,6 +240,9 @@ if [ $M2 = 1 ]; then
         sysctl -w debug.phxfb_alias=0 >/dev/null || m2_fail "scan-out copy path"
         echo "scan-out copy path: BAR (phxfb-alias-off)"
     fi
+    if [ "$DAILY" = 1 ] && [ "$(sysctl -n debug.phxfb_alias 2>/dev/null)" != 0 ]; then
+        m2_fail "everyday desktop needs the BAR copy path (phxfb-alias-off)"
+    fi
     sysctl -w debug.nvaccelfb=1 >/dev/null || m2_fail "accelerator arming"; sleep 1
     sysctl -w debug.nvaccel_iop=1 >/dev/null || m2_fail "display pipe enable"
     sysctl -w debug.nvaccelfb=3 >/dev/null || m2_fail "display pipe registration"; sleep 1
@@ -148,6 +250,7 @@ if [ $M2 = 1 ]; then
     # frames copied with SSE streaming loads (XMM saved around them): 1.0 ms a frame against 2.1 (2026-10-20)
     if [ "$DESKTOP_ONCE" = 1 ]; then
         sysctl -w debug.nvaccel_iop_sse=0 >/dev/null || m2_fail "basic copy mode"
+    # everyday desktop: SSE=1 here and again from the profile below (orch-71)
     else
         sysctl -w debug.nvaccel_iop_sse=1 >/dev/null || m2_fail "SSE copy mode"
     fi
@@ -157,7 +260,11 @@ if [ $M2 = 1 ]; then
     # One-boot experiments (RX16 freeze hunt): $G/phxboot-experiment holds name=value lines for a fixed set of display
     # and PM settings, applied here as root before WindowServer opens the panel (a reboot drops the user's sudo, so
     # setting them after login failed). Anything else in the file, or a failed setting, stops the test.
-    if [ "$DESKTOP_ONCE" = 1 ] && [ -f "$G/phxboot-experiment" ]; then
+    SETTINGS=""
+    [ "$DESKTOP_ONCE" = 1 ] && [ -f "$G/phxboot-experiment" ] && SETTINGS="$G/phxboot-experiment"
+    [ "$DAILY" = 1 ] && SETTINGS="$PROFILE"
+    if [ -n "$SETTINGS" ]; then
+        APPLIED=" "
         while IFS='=' read -r name value || [ -n "$name" ]; do
             case "$name" in ''|'#'*) continue ;; esac
             case "$name" in
@@ -167,10 +274,25 @@ if [ $M2 = 1 ]; then
             esac
             [[ "$value" =~ ^[0-9]+$ ]] || m2_fail "experiment value for $name is not a number"
             sysctl -w "debug.$name=$value" >/dev/null || m2_fail "experiment setting $name=$value"
+            # everyday desktop: each value read back before WindowServer gets the panel (orch-75)
+            if [ "$DAILY" = 1 ] && [ "$(sysctl -n "debug.$name" 2>/dev/null)" != "$value" ]; then
+                m2_fail "profile $name=$value did not hold"
+            fi
             echo "experiment: debug.$name=$value"
-        done < "$G/phxboot-experiment"
+            APPLIED="$APPLIED$name "
+        done < "$SETTINGS"
+        if [ "$DAILY" = 1 ]; then
+            for name in phx_pm_ms nvaccel_iop_async nvaccel_iop_sse nvaccel_iop_vsync nvaccel_surface_gpu_on; do
+                [[ "$APPLIED" == *" $name "* ]] || m2_fail "daily profile lacks $name"
+            done
+        fi
+    elif [ "$DAILY" = 1 ]; then
+        m2_fail "daily profile missing"
     fi
-    if [ "$DESKTOP_ONCE" = 1 ]; then desktop_only || m2_fail "cannot set compositor allow list"
+    if [ "$DAILY" = 1 ] && [ "$(sysctl -n debug.phxfb_alias 2>/dev/null)" != 0 ]; then
+        m2_fail "everyday desktop lost the BAR copy path"
+    fi
+    if [ "$STRICT" = 1 ]; then desktop_only || m2_fail "cannot set compositor allow list"
     else all_apps "; WindowServer composites on the 780M (armed only)" '!WindowServer'; fi
     # WindowServer's process starts early but opens the panel only once GPUWrangler publishes the GPU, which the busy
     # hold delays. A panel opened before the arming (the hold timed out) stays black, and a restarted WindowServer then
@@ -183,16 +305,17 @@ if [ $M2 = 1 ]; then
     for ((t = 0; t < 90; t += 5)); do
         sleep 5
         n=$(( $(ls $DR | grep -c '^WindowServer[-_]') - before ))
-        [ "$DESKTOP_ONCE" = 1 ] && [ "$n" -gt 0 ] && m2_fail "WindowServer report during one-boot test"
+        [ "$STRICT" = 1 ] && [ "$n" -gt 0 ] && m2_fail "WindowServer report during one-boot test"
         [ $n -ge 3 ] && m2_fail "WindowServer crashed or hung $n times on the 780M"
     done
     pgrep -qx WindowServer || m2_fail "no WindowServer"
     echo "WindowServer pid $(pgrep -x WindowServer), frames on the panel $(sysctl -n debug.nvaccel_iop_ok)"
 else
+    [ "$STRICT" = 1 ] && bringup_fail "a one-boot or everyday desktop without PhxAMDFB"
     release
     all_apps " (WindowServer stays on the firmware framebuffer)" ""
 fi
-if [ "$DESKTOP_ONCE" = 0 ] && [ -e "$G/phxboot-m2" ]; then
+if [ "$STRICT" = 0 ] && [ -e "$G/phxboot-m2" ]; then
     nvram phxfb-boot=1 && { nv_commit; echo "PhxAMDFB armed for the next boot"; }
 fi
 rm -f "$MARK"; sync
@@ -203,13 +326,13 @@ echo "done $(date '+%T')"
 # reports within 5 minutes reboot the Mac; three such reboots within an hour take WindowServer off the GPU.
 watch_hangs() {
     local base n now first=0
-    if [ "$DESKTOP_ONCE" = 1 ]; then base=$before
+    if [ "$STRICT" = 1 ]; then base=$before
     else base=$(ls $DR | grep -c '^WindowServer-.*\.ips$'); fi
     while sleep 15; do
-        if [ "$DESKTOP_ONCE" = 1 ]; then n=$(ls $DR | grep -c '^WindowServer[-_]')
+        if [ "$STRICT" = 1 ]; then n=$(ls $DR | grep -c '^WindowServer[-_]')
         else n=$(ls $DR | grep -c '^WindowServer-.*\.ips$'); fi
         [ $n -gt $base ] || continue
-        [ "$DESKTOP_ONCE" = 1 ] && m2_fail "WindowServer report after one-boot test startup"
+        [ "$STRICT" = 1 ] && m2_fail "WindowServer report after one-boot test startup"
         now=$(date +%s); [ $first = 0 ] && first=$now
         if [ $((n - base)) -ge 2 ]; then
             echo "$(date '+%F %T') WindowServer hung $((n - base)) times on the GPU: rebooting"

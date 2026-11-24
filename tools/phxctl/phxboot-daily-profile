@@ -1,0 +1,7 @@
+# Everyday accelerated desktop (orch-71/72): the E26 profile, twice clean for 30 minutes (2026-11-23, 2026-11-24).
+# The BAR copy path comes from $G/phxfb-alias-off; flip stays off; host imports stay on.
+phx_pm_ms=250
+nvaccel_iop_async=1
+nvaccel_iop_sse=1
+nvaccel_iop_vsync=1
+nvaccel_surface_gpu_on=1

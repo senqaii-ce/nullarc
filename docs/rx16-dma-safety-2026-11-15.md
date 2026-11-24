@@ -2650,3 +2650,26 @@ the everyday boot stays GPU-off, B-54 stays open). Restore the old phxboot and e
 remove the Desktop HAZIR/DUR (done), keep r5's records. Next E27: one hour of ordinary use with the same settings, with
 two minutes of a 60 fps animation verified on the panel at the start and at the end; target 55-60 copies/s in those
 stretches, copy time and missed refreshes measured. If it holds: Metal in one app and its latency; if not: the copy path.
+
+Everyday accelerated desktop (B-66, 2026-11-24). The owner wants acceleration every day (orch-72: conditional yes;
+E27 dropped as a separate experiment). He agreed to an automatic GPU-off reboot on integrity evidence and to keeping
+the Ventoy stick plugged in (ejected). Design and nine review rounds (orch-73..82, KABUL at orch-82):
+- phxboot.sh: with /Users/Shared/gpu/phxboot-daily, a phxboot-daily-next made by the guard overrides the kill switch
+  for one boot. It is accepted only when its token equals /var/db/phxguard.armed and the guard journal's last entry
+  (armed true, same boot and token), no block file exists and the profile is exactly the five E26 lines. The boot then
+  takes the one-shot path without the timer: b63, runtime files, safety counters 0, the guard started and ready before
+  any GPU work, every profile value and phxfb_alias=0 read back before the release, Metal for WindowServer only, any
+  WindowServer report -> m2_fail. Daily mode without the kill switch puts it back. NVRAM clears are verified (forced
+  sync, "data was not found"); an unverified clear writes a block and a per-boot marker, and allows one reboot in a row
+  at most (no loop). GPU-off boots log "NVRAM verified clear" only when that holds.
+- phxguard.py (root LaunchDaemon local.phxguard, started by phxboot): kernel log stream and safety counters; integrity
+  evidence (B-65 included) on an accelerated boot -> daily mode off, arming cleared, one GPU-off reboot; on a GPU-off
+  boot -> block. Gaps, a damaged journal, a restart within the boot, an unproven NVRAM state of the boot -> no arming.
+  At SIGTERM it watches while it waits for kern.willshutdown, 5 s more, then arms: daily-next, NVRAM (read back),
+  journal "prepared", re-check, armed record, journal "armed". Blocks travel in the journal until an arming the owner
+  asked for (Desktop button, his file with this boot id) is confirmed by the next accelerated boot.
+- phxdaily.py: status, install (with put_back on any failure), watch-now (only a verified GPU-off boot), disable,
+  uninstall. backup_reminder.sh: a notification when the verified USB backup is older than 24 h.
+Tests (fake machines): test_desktop_once 26 (unchanged), test_daily_boot 21, test_phxguard 44, test_phxdaily 9.
+Unknown until the first real shutdown: whether kern.willshutdown turns 1 before launchd's SIGTERM. If it does not, no
+boot is ever armed (safe) and a controlled-restart button is the next design step.
