@@ -2584,3 +2584,10 @@ I/O error, recovery re-enumerated the stick. The AMD IOMMU function 0:0:2 is abs
 still off. Clean with IOMMU off before it: two cached read+write test rounds, three backup updates (~0.4 GB each) and
 three full verifies (~3.6 GB each). IOMMU off is not the cure; the earlier backups are untouched, the partial folder
 `guncelleme-20261123-183023` stays on the stick.
+
+E26 attempt 2 (2026-11-23 18:47 boot, owner's consent; package r3 unchanged): **LOST, no Hazır from the owner** within
+the 470 s limit, so no use window started and the runner rebooted GPU-off at 18:55 as designed. The recycler ran while
+waiting: 16 passes, about 17.2 GB of fresh pages, clean. Nothing judged. Old phxboot (b816cce5) and the old experiment
+file (da5d5e91) restored 2026-11-24 with the owner's sudo. The owner missed this window twice (15:00 and 18:47 boots),
+so the next run puts a `HAZIR.command` on the Desktop (touches `run/GO` only while a run waits; removed afterwards):
+a double-click on the panel replaces typing Hazır in the chat.
