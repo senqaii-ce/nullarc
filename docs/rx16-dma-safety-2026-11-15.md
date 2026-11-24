@@ -2693,3 +2693,11 @@ sees more than ~0.6 s past SIGTERM. orch-83..87 (KABUL at orch-87):
   Measured on 461C786C (5-minute window with the smbfs flood): 7.1 s; phxboot waits 30 s. The time after the previous
   boot's last persisted kernel line goes into the journal (prev_unobserved_after, or unknown), in the background.
 Tests: test_phxguard 67, the rest unchanged.
+First everyday accelerated boot (2026-11-24 16:39). Install 16:35 (the first attempt at 16:18 had failed safely: the
+bootstrap came while the old guard was still SIGTERMed; phxdaily now waits for the unload, orch-88/89). GPU-off boot
+B2196932: guard ready (off), first persisted scan 16:38. The owner's button, Restart: SIGTERM 16:39:04.10, stream EOF
+16:39:04.21 exit 0 (the code is 0: STREAM_EXIT_OK holds), kern.willshutdown 1, armed 16:39:09. Boot 8F471620: daily
+branch, the previous boot's window 16:38:04-16:39:34 clean with its shutdown line, guard ready 16:39:44, armed and
+released 16:39:53, WindowServer frames on the panel, done 16:41:25, the guard confirmed the E26 profile, counters 0.
+The previous boot's last persisted kernel line was 16:39:04.570 (0.47 s after SIGTERM). Every shutdown on this Mac
+also leaves a shutdown_stall report, before the daily mode too (48 since 2026-11-2x): not from the guard.
