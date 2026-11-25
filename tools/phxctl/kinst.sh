@@ -4,11 +4,13 @@
 # is kept in $BK (default /Users/Shared/gpu/backup). Run as root; takes effect at the next boot.
 # PHXACCEL_UUID=<uuid>: publish only if the new collection's com.luuumi.PhxAccel has that UUID (the build just installed).
 # Nothing is published unless kmutil succeeds, every wanted bundle is in the new collection and the old one is backed up
-# byte for byte.
+# byte for byte. Both inspections of the new collection must succeed, not only print the right lines (orch-131).
+# PHX_AUX_KC, PHX_LE_DIR, PHX_KMUTIL_LOG: for tests only (sudo's env reset drops them in real use).
 set -u
-KC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc; NEW=$KC.phx-new; BK=${BK:-/Users/Shared/gpu/backup}; TS=$(date +%Y%m%d-%H%M%S)
-EXTRA=(); WANT=(); [ -d /Library/Extensions/PhxAccel.kext ] && { EXTRA+=(--bundle-path /Library/Extensions/PhxAccel.kext); WANT+=(com.luuumi.PhxAccel); }
-H=/Library/Extensions/AppleHDA.kext
+KC=${PHX_AUX_KC:-/Library/KernelCollections/AuxiliaryKernelExtensions.kc}; NEW=$KC.phx-new; BK=${BK:-/Users/Shared/gpu/backup}; TS=$(date +%Y%m%d-%H%M%S)
+LE=${PHX_LE_DIR:-/Library/Extensions}; LOG=${PHX_KMUTIL_LOG:-/tmp/phx-kmutil.log}
+EXTRA=(); WANT=(); [ -d $LE/PhxAccel.kext ] && { EXTRA+=(--bundle-path $LE/PhxAccel.kext); WANT+=(com.luuumi.PhxAccel); }
+H=$LE/AppleHDA.kext
 if [ -d $H ]; then
   for b in $H $H/Contents/PlugIns/IOHDAFamily.kext $H/Contents/PlugIns/AppleHDAController.kext $H/Contents/PlugIns/DspFuncLib.kext \
            $H/Contents/PlugIns/AppleHDAHardwareConfigDriver.kext $H/Contents/PlugIns/AppleMikeyDriver.kext; do EXTRA+=(--bundle-path $b); done
@@ -18,14 +20,15 @@ rm -f $NEW
 kmutil create -n aux --volume-root / --allow-missing-kdk --kernel /System/Library/Kernels/kernel \
   -B /System/Library/KernelCollections/BootKernelExtensions.kc -S /System/Library/KernelCollections/SystemKernelExtensions.kc \
   --repository /Library/Extensions --repository /Library/Apple/System/Library/Extensions \
-  ${EXTRA[@]+"${EXTRA[@]}"} -A $NEW -z > /tmp/phx-kmutil.log 2>&1
+  ${EXTRA[@]+"${EXTRA[@]}"} -A $NEW -z > $LOG 2>&1
 RC=$?; echo "kmutil rc=$RC"
-[ $RC -eq 0 ] && [ -s $NEW ] || { echo "  kmutil failed -- not publishing"; tail -5 /tmp/phx-kmutil.log; rm -f $NEW; exit 1; }
-INS=$(kmutil inspect -a x86_64 -A $NEW 2>/dev/null)
-for b in ${WANT[@]+"${WANT[@]}"}; do echo "$INS" | grep -q "^$b[[:space:]]" || { echo "  MISSING: $b -- not publishing"; tail -5 /tmp/phx-kmutil.log; rm -f $NEW; exit 1; }; done
+[ $RC -eq 0 ] && [ -s $NEW ] || { echo "  kmutil failed -- not publishing"; tail -5 $LOG; rm -f $NEW; exit 1; }
+INS=$(kmutil inspect -a x86_64 -A $NEW 2>/dev/null) || { echo "  kmutil inspect failed -- not publishing"; rm -f $NEW; exit 1; }
+for b in ${WANT[@]+"${WANT[@]}"}; do echo "$INS" | grep -q "^$b[[:space:]]" || { echo "  MISSING: $b -- not publishing"; tail -5 $LOG; rm -f $NEW; exit 1; }; done
 echo "$INS" | awk '{print "  " $1, $2}'
 if [ -n "${PHXACCEL_UUID:-}" ]; then
-  GOT=$(kmutil inspect -a x86_64 -A $NEW --show-kext-uuids 2>/dev/null | awk '$1 == "com.luuumi.PhxAccel" {gsub(/[()]/, "", $NF); print $NF}')
+  UU=$(kmutil inspect -a x86_64 -A $NEW --show-kext-uuids 2>/dev/null) || { echo "  kmutil inspect (UUIDs) failed -- not publishing"; rm -f $NEW; exit 1; }
+  GOT=$(printf '%s\n' "$UU" | awk '$1 == "com.luuumi.PhxAccel" {gsub(/[()]/, "", $NF); print $NF}')
   [ "$GOT" = "$PHXACCEL_UUID" ] || { echo "  PhxAccel UUID in the new collection is '$GOT', want $PHXACCEL_UUID -- not publishing"; rm -f $NEW; exit 1; }
   echo "  PhxAccel UUID $GOT as expected"
 fi
