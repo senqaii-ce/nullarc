@@ -197,6 +197,9 @@ public:
  bool mmio=true;uint64_t fbMcBase=0x8000000000ull,fbAperLen=65536;
  void *gpuLock=reinterpret_cast<void*>(1);
  uint64_t done=0, ptes[8]{};
+ // orch-115 late-write trap: what the client offers it (the trap itself: test_late_trap.py)
+ bool trapTakes=false;unsigned trapOffers=0;uint64_t trapOfferedSize=0;
+ bool lateTrapTake(IOMemoryDescriptor*,uint8_t *kva,uint64_t size,int,uint32_t){assert(kva&&!gpuDepth);++trapOffers;trapOfferedSize+=size;return trapTakes;}
  bool ready=true, ack=true,isSleeping=false,suspended=false;
  enum : uint32_t {kFaultUnverified=0};uint32_t faultMode=1;
  bool pmResync=false,gfxOffAllowed=false,gfxPgOn=false;
@@ -932,6 +935,20 @@ int main() {
   for(uint64_t e:p.ptes)assert(!e);
   assert(gemVa(c,PHX_AMDGPU_VA_OP_MAP,0,0x11000,4096,4096)==0&&p.ptes[0x11000/4096%8]);   // the last page itself maps
   ++cases;}
+ // orch-115 (roadmap 2): a released buffer the driver allocated and never exported is offered to the late-write trap;
+ // a host import, an exported buffer and one without a kernel view are not; a taken buffer is not released here
+ for(int kind=0;kind<4;kind++)for(int takes=0;takes<2;takes++)for(int zombie=0;zombie<2;zombie++){
+  reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);p.trapTakes=takes;c.lastSeq=0;
+  c.bos[1]={&md,4096,2,0,kind==2?nullptr:md.bytes,kind==1};   // 0 driver-only, 1 host import, 2 no kernel view, 3 exported
+  if(kind==3){IOOptionBits o=0;IOMemoryDescriptor *out=nullptr;assert(c.clientMemoryForType(1,&o,&out)==0&&out==&md);}
+  if(zombie){c.lastSeq=10;p.done=0;}
+  IOExternalMethodArguments a{{1}};assert(c.doBoFree(&a)==0);
+  if(zombie){assert(c.nZombies==1&&releases==0&&p.trapOffers==0);p.done=10;c.reapZombies(false);assert(c.nZombies==0);}
+  const bool offered=kind==0;
+  assert(p.trapOffers==(offered?1u:0u)&&"orch-115: the wrong buffers reach the late-write trap");
+  assert(releases==((offered&&takes)?0:1)&&"orch-115: a trapped buffer was released, or an untrapped one kept");
+  assert(uncharged==4096&&"orch-115: the client's accounting must drop the buffer either way");
+  ++cases;}
  printf("%d DMA lifetime scenarios passed (production method bodies, fake hardware).\n",cases);
 }
 '''
@@ -956,6 +973,7 @@ with tempfile.TemporaryDirectory(prefix='phx-dma-tests-') as folder:
     real = [method('uint64_t PhxBringup::queueFence('),
             method('uint64_t PhxBringup::gpuRetiredLocked(').replace('::gpuRetiredLocked(', '::realRetiredLocked(')]
     source.write_text(prelude + '\n\n'.join([method(m) for m in methods] + real) + TESTS)
-    subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-fsanitize=address,undefined',
+    subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-missing-field-initializers',
+                    '-fsanitize=address,undefined',
                     str(source),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True)

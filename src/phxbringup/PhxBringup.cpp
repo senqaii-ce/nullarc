@@ -24,6 +24,7 @@
 #include <kern/clock.h>
 
 #include "PhxNativeABI.h"
+#include "phx_late_trap.h"
 #include "../amd/phx_smu_pm.h"
 
 #define PHX_KEXT_BUILD 63u
@@ -327,11 +328,14 @@ struct PhxBo {
     uint32_t domain, bits;
     uint8_t *kva;
     bool host;
+    bool exported;   // handed to user space by clientMemoryForType: the late-write trap leaves it alone
 };
 struct PhxZombie {
     IOMemoryDescriptor *md;
     uint64_t size, seq;
     bool host;
+    uint8_t *kva;
+    bool exported;
 };
 static constexpr uint32_t kPhxMaxZombies = 1024;
 struct PhxHeldMemory {
@@ -448,6 +452,9 @@ public:
                       PhxBo *&bos, PhxZombie *&zombies, uint32_t &nZombies);
     bool dmaSafe() const { return __atomic_load_n(&gDmaUnsafe, __ATOMIC_ACQUIRE) == 0; }
     void failDma(uint32_t handle, const char *reason);
+    // B-54 late-write trap (phx_late_trap.h): a released driver-only buffer is watched before its pages go back
+    bool lateTrapTake(IOMemoryDescriptor *md, uint8_t *kva, uint64_t size, int pid, uint32_t handle);
+    void lateTrapSweep(bool force);
     IOReturn vmMap(uint32_t vmid, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size, uint32_t pageFlags);
     IOReturn vmUnmap(uint32_t vmid, uint64_t va, uint64_t size);
     IOReturn gpuSubmit(uint32_t vmid, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seq,
@@ -1390,6 +1397,67 @@ void IOAccelPhxNativeClient::faultDescribe(uint64_t va, char *out, size_t n, uin
     IOLockUnlock(lock);
 }
 
+// ---- B-54 late-write trap (orch-115, roadmap step 2; phx_late_trap.h) ----------------------------------------------
+static phxlate::Trap gLate;
+static IOLock *gLateLock;
+static volatile SInt64 gLateChecked, gLateSkipped, gLateHits, gLateHeld;
+static char gLateLast[256];
+SYSCTL_QUAD(_debug, OID_AUTO, phx_late_checked_pages, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gLateChecked,
+            "pages of released driver-only buffers watched for late writes and found intact");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_late_skipped_pages, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gLateSkipped,
+            "pages of released driver-only buffers released unwatched (trap full or too large)");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_late_hits, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gLateHits,
+            "released buffers changed while watched (late writes); each is kept and GPU work is stopped");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_late_held_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gLateHeld,
+            "bytes of released buffers held by the late-write trap now");
+SYSCTL_STRING(_debug, OID_AUTO, phx_late_last, CTLFLAG_RD | CTLFLAG_LOCKED, gLateLast, sizeof(gLateLast),
+              "the last late write: owner pid, size, age, first changed offset and value");
+static void lateFlush(const void *p) { __asm__ __volatile__("clflush (%0)" ::"r"(p) : "memory"); }
+static void lateCounters() {
+    gLateChecked = static_cast<SInt64>(gLate.checkedPages);
+    gLateSkipped = static_cast<SInt64>(gLate.skippedPages);
+    gLateHits = static_cast<SInt64>(gLate.hits);
+    gLateHeld = static_cast<SInt64>(gLate.bytes);
+}
+bool PhxBringup::lateTrapTake(IOMemoryDescriptor *md, uint8_t *kva, uint64_t size, int pid, uint32_t handle) {
+    if (!gLateLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, reinterpret_cast<void *volatile *>(&gLateLock)))
+            IOLockFree(l);
+        if (!gLateLock)
+            return false;
+    }
+    IOLockLock(gLateLock);
+    const bool held = phxlate::take(gLate, md, kva, size, pid, handle, fltNs(), lateFlush);
+    __asm__ __volatile__("mfence" ::: "memory");
+    lateCounters();
+    IOLockUnlock(gLateLock);
+    return held;
+}
+// From the 500 ms tick (force: at stop, release what is intact). A changed buffer is never released and GPU work stops.
+void PhxBringup::lateTrapSweep(bool force) {
+    if (!gLateLock)
+        return;
+    bool hit = false;
+    IOLockLock(gLateLock);
+    const uint64_t now = fltNs();
+    phxlate::sweep(gLate, now, force, lateFlush,
+        [](void *md) { static_cast<IOMemoryDescriptor *>(md)->release(); },
+        [&](const phxlate::Entry &x, uint64_t off, uint32_t got) {
+            hit = true;
+            snprintf(gLateLast, sizeof(gLateLast), "pid %d buffer %llu B released %llu ms ago: offset 0x%llx reads 0x%08x, "
+                     "pattern 0x%08x", x.pid, static_cast<unsigned long long>(x.size),
+                     static_cast<unsigned long long>((now - x.freedNs) / 1000000), static_cast<unsigned long long>(off), got,
+                     phxlate::pattern(off));
+            fltEvent(kFltEvHang + 12, static_cast<uint32_t>(x.pid), off, (static_cast<uint64_t>(got) << 32) | x.handle);
+            IOLog("PhxBringup: LATE WRITE into a released buffer: %s\n", gLateLast);
+        });
+    lateCounters();
+    IOLockUnlock(gLateLock);
+    if (hit)
+        failDma(0, "late write into a released buffer (B-54 trap)");
+}
+
 // After every bring-up (adoption of the first queue, gpuLock held): point the fault default address at a page of our own,
 // then choose redirect or stop-on-fault, and believe only what reads back (orch-109). The default address matters in
 // both modes: the contexts' *_ENABLE_DEFAULT bits (VM_CONTEXT_CNTL 0x01fffe07) send faulting accesses there too, and
@@ -1706,6 +1774,11 @@ bool PhxBringup::start(IOService *provider) {
         sysctl_register_oid(&sysctl__debug_phx_vm_fault_setup_fails);
         sysctl_register_oid(&sysctl__debug_phx_vm_fault_regs_lost);
         sysctl_register_oid(&sysctl__debug_phx_vm_fault_refused);
+        sysctl_register_oid(&sysctl__debug_phx_late_checked_pages);
+        sysctl_register_oid(&sysctl__debug_phx_late_skipped_pages);
+        sysctl_register_oid(&sysctl__debug_phx_late_hits);
+        sysctl_register_oid(&sysctl__debug_phx_late_held_bytes);
+        sysctl_register_oid(&sysctl__debug_phx_late_last);
         gVmSysctlUp = true;
     }
     gfxLock = IOLockAlloc();
@@ -1751,6 +1824,7 @@ bool PhxBringup::start(IOService *provider) {
 void PhxBringup::stop(IOService *provider) {
     gWdtSuspended = true;
     wdtStop("driver stop");
+    lateTrapSweep(true);   // B-54 trap: release what is intact; a changed buffer stays
     if (gWdtSysctlUp) {
         sysctl_unregister_oid(&sysctl__debug_phx_wdt_enable);
         sysctl_unregister_oid(&sysctl__debug_phx_wdt_state);
@@ -1771,6 +1845,11 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phx_vm_fault_setup_fails);
         sysctl_unregister_oid(&sysctl__debug_phx_vm_fault_regs_lost);
         sysctl_unregister_oid(&sysctl__debug_phx_vm_fault_refused);
+        sysctl_unregister_oid(&sysctl__debug_phx_late_checked_pages);
+        sysctl_unregister_oid(&sysctl__debug_phx_late_skipped_pages);
+        sysctl_unregister_oid(&sysctl__debug_phx_late_hits);
+        sysctl_unregister_oid(&sysctl__debug_phx_late_held_bytes);
+        sysctl_unregister_oid(&sysctl__debug_phx_late_last);
         gVmSysctlUp = false;
     }
     // faultPage is kept: the GPU may still be pointed at it, and freeing it would let a late fault write into a page
@@ -2836,6 +2915,7 @@ void PhxBringup::hangTick(thread_call_param_t self, thread_call_param_t) {
     }
     me->vmFaultVerify();
     me->vmFaultCheck();
+    me->lateTrapSweep(false);
     me->hangCheck();
     me->reapQuarantined();
     if (me->hangStop)
@@ -3747,6 +3827,7 @@ IOReturn IOAccelPhxNativeClient::clientMemoryForType(UInt32 type, IOOptionBits *
         return kIOReturnNotFound;
     }
     b->md->retain();
+    b->exported = true;   // user space may write it from now on: never a late-write trap candidate
     *memory = b->md;
     *options = 0;
     IOLockUnlock(lock);
@@ -4018,7 +4099,7 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
     else
         visUsed -= b->size;
     if (inFlight) {
-        zombies[nZombies++] = Zombie{b->md, b->size, lastSeq, b->host};
+        zombies[nZombies++] = Zombie{b->md, b->size, lastSeq, b->host, b->kva, b->exported};
         OSIncrementAtomic(&gMemDeferred);
         *b = Bo{};
         return kIOReturnSuccess;
@@ -4089,7 +4170,9 @@ void IOAccelPhxNativeClient::reapZombies(bool all) {
         }
         if (z.host)
             z.md->complete();
-        z.md->release();
+        // B-54 late-write trap: a driver-only buffer is watched before its pages go back
+        if (z.host || z.exported || !z.kva || !owner || !owner->lateTrapTake(z.md, z.kva, z.size, pid, 0))
+            z.md->release();
         memUncharge(z.size);
     }
     nZombies = keep;
@@ -4098,7 +4181,9 @@ void IOAccelPhxNativeClient::reapZombies(bool all) {
 void IOAccelPhxNativeClient::boRelease(Bo &b) {
     if (b.host)
         b.md->complete();
-    b.md->release();
+    // B-54 late-write trap: a driver-only buffer is watched before its pages go back
+    if (b.host || b.exported || !b.kva || !owner || !owner->lateTrapTake(b.md, b.kva, b.size, pid, 0))
+        b.md->release();
     memUncharge(b.size);
     b = Bo{};
 }
