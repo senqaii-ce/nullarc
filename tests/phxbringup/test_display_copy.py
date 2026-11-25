@@ -174,6 +174,8 @@ public:
     }
     IOLock *gpuLock = IOLockAlloc();
     uint64_t gpuRetiredLocked() { assert(gpuLock->depth == 1); return retired; }
+    bool gpuReadyLocked() const { assert(gpuLock->depth == 1); return ready; }
+    bool suspended = false, isSleeping = false;
     uint64_t gpuRetired() {
         if (!never && ++polls > retireAfterPolls) retired = gSeq;
         return retired; }
@@ -335,6 +337,11 @@ int main() {
         assert(q.scanoutPhys == 77 && q.srcBytes == 70 && p.gpuLock->depth == 0);
         p.safe = false; q.status = 0;
         assert(p.callPlatformFunction(&seq, false, &q, nullptr, nullptr, nullptr) == 0 && q.status == (unsigned)kIOReturnNotReady);
+        p.safe = true;
+        for (int k = 0; k < 3; k++) {   // orch-125: not ready, suspended or sleeping, read under the lock
+            p.ready = k != 0; p.suspended = k == 1; p.isSleeping = k == 2; q.status = 0;
+            assert(p.callPlatformFunction(&seq, false, &q, nullptr, nullptr, nullptr) == 0 && q.status == (unsigned)kIOReturnNotReady);
+            assert(p.gpuLock->depth == 0); }
         q.version = 9; assert(p.callPlatformFunction(&seq, false, &q, nullptr, nullptr, nullptr) == kIOReturnBadArgument); ++cases; }
     {   // the platform-function entry
         reset(); PhxBringup p; OSSymbol setup{PHX_DC_FN_SETUP}, copy{PHX_DC_FN_COPY}, other{"somethingElse"};

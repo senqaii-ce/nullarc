@@ -1272,7 +1272,8 @@ static void nvAccelSurfScanoutSync(IOSurface *s);
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static bool nvSurfWaitReady(unsigned int id);
-static bool nvSurfDrained(NVAccel *a);
+static bool nvSurfDrained(NVAccel *a, unsigned *gen);
+static bool nvSurfStillClear(unsigned gen);
 static void nvAccelIopHome(IOService *fb, unsigned head);
 static IOService *nvAccelPhxBringup(NVAccel *a)
 {
@@ -1339,6 +1340,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     IOSurface *s  = txn->getPlaneIOSurface(0, 0);
     OSObject  *ro = txn->getPlaneResource(0, 0);
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
+    // orch-124/125: after a WindowServer change that left work behind, no frame until that work has retired; the
+    // generation read here is checked again when the frame is allowed to write
+    unsigned drainGen = 0;
+    if (!nvSurfDrained(a, &drainGen)) { OSAddAtomic64(1, &gCntIopDrainSkip); return kIOReturnSuccess; }
 
     const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false, l10r = false;
     NVIopSrcHold srcHold;   // keeps a surface source prepared and mapped until this function returns
@@ -1374,7 +1379,6 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         // Such a frame now keeps the previous picture on the panel instead.
         flt.phase(phxflt::kIopCopy | 1); // waiting for the surface's GPU work
         // a copied frame is read here, so its GPU work must be done first; if it is not, the frame is skipped (orch-121)
-        if (!nvSurfDrained(a)) { OSAddAtomic64(1, &gCntIopDrainSkip); return kIOReturnSuccess; }
         if (!nvSurfWaitReady(s->getSurfaceID())) { OSAddAtomic64(1, &gCntIopNotReadySkip); return kIOReturnSuccess; }
         if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
         const unsigned fmt = s->getPixelFormat();
@@ -1443,6 +1447,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // B-47 (orch-120/121): a BGRA frame from an IOSurface goes through the GPU; the CPU copy below only when that is off
     // or was refused before anything was submitted, and counted. After an uncertain GPU copy nothing is written here.
     if (!gIopWriters.begin()) { OSAddAtomic64(1, &gCntIopLockedSkip); return kIOReturnSuccess; }
+    // orch-125: a WindowServer change while this frame waited may have dropped its mark with old GPU work running
+    if (!nvSurfStillClear(drainGen)) { gIopWriters.end(false); OSAddAtomic64(1, &gCntIopDrainSkip); return kIOReturnSuccess; }
     bool gpuCopied = false;
     if (gIopGpu && !fromRes && !l10r && srcHold.r && srcHold.r->md) {
         flt.phase(phxflt::kIopCopy | 6); // GPU copy (PhxBringup display copy)
@@ -1721,10 +1727,12 @@ static bool nvSurfWaitReady(unsigned int id)
     clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
     bool waited = false, ready = true;
     IOLockLock(l);
+    const unsigned gen0 = gSurfDrainGen;
     for (;;) {
         unsigned i = 0;
         while (i < kSurfSlots && gSurfPend[i].id != id) i++;
-        if (i == kSurfSlots) { ready = !gSurfUntracked; break; }   // not tracked: done, unless tracking was lost
+        // not tracked: done, unless tracking was lost, or a WindowServer change dropped marks while waiting (orch-125)
+        if (i == kSurfSlots) { ready = !gSurfUntracked && !gSurfDrain && gSurfDrainGen == gen0; break; }
         // orch-122: the mark stays until the producer's real completion mark, so the next frame of this surface is not
         // taken for ready while its composite still runs
         if (mach_absolute_time() >= deadline) { ready = false; break; }
@@ -1746,13 +1754,15 @@ NVACCEL_CNT(nvaccel_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited h
 NVACCEL_CNT(nvaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within 100 ms");
 // Called without the marks' lock held across PhxBringup: the state is read, PhxBringup asked, and the answer applied only
 // if no newer change came in between. The first answer fixes the sequence to wait for; done when it has retired.
-static bool nvSurfDrained(NVAccel *a)
+static bool nvSurfDrained(NVAccel *a, unsigned *genOut)
 {
     IOLock *l = gSurfPendLock;
+    *genOut = 0;
     if (!l) return !gSurfGpuOn;
     IOLockLock(l);
     const int drain = gSurfDrain; const unsigned gen = gSurfDrainGen;
     IOLockUnlock(l);
+    *genOut = gen;
     if (!drain) return true;
     IOService *pb = a ? nvAccelPhxBringup(a) : nullptr;
     PhxDisplayCopyRequest r; bzero(&r, sizeof r); r.version = PHX_DC_ABI_VERSION;
@@ -1767,6 +1777,16 @@ static bool nvSurfDrained(NVAccel *a)
     IOLockUnlock(l);
     if (done) ALOG("surface marks: the previous WindowServer's GPU work has retired; panel frames resume");
     return done;
+}
+// orch-125: at the write grant (writers' lock held): no WindowServer change left work behind since nvSurfDrained.
+static bool nvSurfStillClear(unsigned gen)
+{
+    IOLock *l = gSurfPendLock;
+    if (!l) return !gSurfGpuOn;
+    IOLockLock(l);
+    const bool ok = !gSurfDrain && gSurfDrainGen == gen;
+    IOLockUnlock(l);
+    return ok;
 }
 NVACCEL_CNT(nvaccel_iop_drain_skip, gCntIopDrainSkip, "frames skipped while a dead WindowServer's GPU work was not known retired");
 NVACCEL_CNT(nvaccel_surface_gpu_overflow, gCntSurfOverflow, "pending marks that found the table full (untracked: frames skipped)");

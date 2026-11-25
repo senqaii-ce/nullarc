@@ -77,7 +77,9 @@ def source_checks():
     unc = unc[:unc.index('}')]
     if 'gIopWriters.end(true);' not in unc or 'return kIOReturnSuccess;' not in unc:
         bad.append('an uncertain GPU copy does not lock the writers before returning')
-    if region.count('return') != 2:    # the refusal at begin() and the uncertain exit, nothing else between
+    # the refusal at begin(), the generation recheck (orch-125) and the uncertain exit; each later one releases first
+    rets = [l for l in region.split('\n') if 'return' in l]
+    if len(rets) != 3 or 'gIopWriters.end(false);' not in rets[1] or 'nvSurfStillClear' not in rets[1]:
         bad.append('another exit between begin() and end() would leave the writers held')
     c = NV[NV.index('if (!gIopWriters.begin()) { NVFLIPWHY('):]
     c = c[:c.index('gIopWriters.end(false);')]

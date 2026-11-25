@@ -19,7 +19,7 @@ NV = (ROOT / 'src/phxaccel/accel/nvrm-accel.cpp').read_text()
 
 def extract():
     a = NV.index('static int gSurfGpuOn = 1;')
-    b = NV.index('static bool nvSurfDrained(NVAccel *a)\n{')
+    b = NV.index('static bool nvSurfStillClear(unsigned gen)\n{')
     b = NV.index('\n}\n', b) + 3
     code = NV[a:b]
     return code
@@ -121,31 +121,47 @@ int main() {
         nvSurfMark(900, true, WS + 1);
         assert(gSurfUntracked == 0 && wakeups == w0 + 1 && gSurfPendPid == WS + 1);
         unsigned n = 0; for (unsigned i = 0; i < kSurfSlots; i++) n += gSurfPend[i].id != 0;
-        assert(n == 1 && nvSurfWaitReady(101) && nvSurfWaitReady(500));
+        assert(n == 1 && gSurfDrain == 1 && !nvSurfWaitReady(101));   // the old marks went: not ready until drained
+        { static IOService pbs; NVAccel acc{&pbs}; unsigned g = 0; assert(nvSurfDrained(&acc, &g)); }   // 0 issued, 0 retired
+        assert(nvSurfWaitReady(101) && nvSurfWaitReady(500));
         nvSurfMark(900, false, WS + 1); assert(nvSurfWaitReady(900)); ++cases; }
     {   // orch-124: a new WindowServer after one that left marks: frames wait until everything issued then has retired
-        static IOService pbs; NVAccel acc{&pbs}, none{nullptr};
+        static IOService pbs; NVAccel acc{&pbs}, none{nullptr}; unsigned g = 0;
         nvSurfMark(950, true, 300);                             // WindowServer 300 dies with surface 950 pending
-        assert(nvSurfDrained(&acc) && gSurfDrain == 0);
+        assert(nvSurfDrained(&acc, &g) && gSurfDrain == 0);
         issued = 500; retired = 480;
         nvSurfMark(960, true, 301);                             // its successor
         assert(gSurfDrain == 1);
-        assert(!nvSurfDrained(&none) && "no PhxBringup: nothing is known");
-        seqFail = true; assert(!nvSurfDrained(&acc) && !gSurfDrainHave); seqFail = false;
-        assert(!nvSurfDrained(&acc) && gSurfDrainHave && gSurfDrainSeq == 500);
-        issued = 520; retired = 499; assert(!nvSurfDrained(&acc) && gSurfDrainSeq == 500);   // the target stays fixed
-        retired = 500; assert(nvSurfDrained(&acc) && gSurfDrain == 0 && logs >= 2);
-        const int c0 = seqCalls; assert(nvSurfDrained(&acc) && seqCalls == c0);              // not asked again
+        assert(!nvSurfDrained(&none, &g) && "no PhxBringup: nothing is known");
+        seqFail = true; assert(!nvSurfDrained(&acc, &g) && !gSurfDrainHave); seqFail = false;
+        assert(!nvSurfDrained(&acc, &g) && gSurfDrainHave && gSurfDrainSeq == 500);
+        issued = 520; retired = 499; assert(!nvSurfDrained(&acc, &g) && gSurfDrainSeq == 500);   // the target stays fixed
+        retired = 500; assert(nvSurfDrained(&acc, &g) && gSurfDrain == 0 && logs >= 2);
+        const int c0 = seqCalls; assert(nvSurfDrained(&acc, &g) && seqCalls == c0);              // not asked again
         nvSurfMark(960, false, 301);
         nvSurfMark(970, true, 302);                             // 301 left nothing: no wait
-        assert(gSurfDrain == 0 && nvSurfDrained(&acc));
+        assert(gSurfDrain == 0 && nvSurfDrained(&acc, &g));
         nvSurfMark(970, false, 302);
         for (unsigned id = 2000; id < 2000 + kSurfSlots + 1; id++) nvSurfMark(id, true, 302);   // full table
         for (unsigned id = 2000; id < 2000 + kSurfSlots; id++) nvSurfMark(id, false, 302);      // all tracked done
         issued = 600; retired = 590; nvSurfMark(3000, true, 303);   // successor of one that lost tracking
-        assert(gSurfDrain == 1 && !nvSurfDrained(&acc));
-        retired = 600; assert(nvSurfDrained(&acc));
+        assert(gSurfDrain == 1 && !nvSurfDrained(&acc, &g));
+        retired = 600; assert(nvSurfDrained(&acc, &g));
         ++cases; }
+    {   // orch-125: the WindowServer changes while a frame waits: the dropped mark does not make the frame ready, and
+        // the write grant refuses the generation read before the change, even after the old work has retired
+        static IOService pbs; NVAccel acc{&pbs}; unsigned g = 0;
+        issued = 700; retired = 700;
+        nvSurfMark(4000, true, 400);
+        assert(nvSurfDrained(&acc, &g) && nvSurfStillClear(g));
+        const unsigned g0 = g;
+        issued = 710; retired = 705;                              // the old WindowServer's work still runs
+        during = [] { nvSurfMark(4100, true, 401); };             // its successor marks while this frame waits
+        assert(!nvSurfWaitReady(4000) && gSurfDrain == 1);
+        assert(!nvSurfStillClear(g0) && "no CPU or GPU panel copy for this frame");
+        assert(!nvSurfDrained(&acc, &g) && !nvSurfStillClear(g));   // next frames: skipped until 710 retires
+        retired = 710; assert(nvSurfDrained(&acc, &g) && nvSurfStillClear(g) && !nvSurfStillClear(g0));
+        nvSurfMark(4100, false, 401); ++cases; }
     printf("PASS: %%d producer-wait scenarios (timeout keeps the mark, completion wakes, off and unmarked ready)\n", cases);
     return 0;
 }
@@ -166,8 +182,16 @@ def source_checks():
         bad.append('a pending mark can still be evicted to make room')
     if 'nvSurfMark(p->surfaceID, (p->plane & 1u) != 0, proc_selfpid());' not in NV:
         bad.append("the marks do not carry WindowServer's pid")
-    if 'if (!nvSurfDrained(a)) { OSAddAtomic64(1, &gCntIopDrainSkip); return kIOReturnSuccess; }' not in NV:
-        bad.append('the panel copy does not wait for a dead WindowServer\'s GPU work')
+    pt = NV[NV.index('IOReturn NVDisplayPipe::performTransaction('):]
+    pt = pt[:pt.index('\n}\n')]
+    d = pt.find('if (!nvSurfDrained(a, &drainGen)) { OSAddAtomic64(1, &gCntIopDrainSkip); return kIOReturnSuccess; }')
+    w = pt.find('if (!nvSurfWaitReady(s->getSurfaceID()))')
+    if d < 0 or w < 0 or d > w or d > pt.find('} else if (s) {'):
+        bad.append('the panel copy does not wait for a dead WindowServer\'s GPU work before any frame source')
+    b = pt.find('if (!gIopWriters.begin()) {')
+    c = pt.find('if (!nvSurfStillClear(drainGen)) { gIopWriters.end(false); OSAddAtomic64(1, &gCntIopDrainSkip); return kIOReturnSuccess; }', b)
+    if b < 0 or c < 0 or pt[b:c].count('\n') != 2 or 'nvAccelGpuCopy' in pt[b:c]:
+        bad.append('the write grant does not recheck the WindowServer generation right after taking the writers')
     if 'if (!gSurfGpuOn || !gSurfPendLock) return NVRM_SS_OFF;' not in NV:
         bad.append('marks are taken without a lock to record them')
     inst = NV[NV.index('static void nvaccelInstallSysctl(void)\n{'):]

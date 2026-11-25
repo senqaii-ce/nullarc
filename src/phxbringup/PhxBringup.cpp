@@ -1798,13 +1798,15 @@ IOReturn PhxBringup::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
         if (!q || q->version != PHX_DC_ABI_VERSION)
             return kIOReturnBadArgument;
         q->status = static_cast<unsigned int>(kIOReturnNotReady);
-        if (gpuLock && gpuReady() && dmaSafe()) {
-            IOLockLock(gpuLock);
+        if (!gpuLock)
+            return kIOReturnSuccess;
+        IOLockLock(gpuLock);   // orch-125: the state and both sequences from one moment
+        if (gpuReadyLocked() && dmaSafe() && !suspended && !isSleeping) {
             q->scanoutPhys = gSeq;
             q->srcBytes = gpuRetiredLocked();
-            IOLockUnlock(gpuLock);
             q->status = kIOReturnSuccess;
         }
+        IOLockUnlock(gpuLock);
         return kIOReturnSuccess;
     }
     if (fn && (fn->isEqualTo(PHX_DC_FN_SETUP) || fn->isEqualTo(PHX_DC_FN_COPY))) {
