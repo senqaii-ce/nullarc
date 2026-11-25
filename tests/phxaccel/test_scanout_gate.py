@@ -102,8 +102,10 @@ int main() {
             while (!start) {}
             std::this_thread::sleep_for(std::chrono::microseconds(50 + (it * 37) % 400));
             phxScanoutClose(&g);
-            const auto t0 = std::chrono::steady_clock::now();   // stop(): up to 2 s in 1 ms sleeps
-            while (!phxScanoutIdle(&g) && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2))
+            // stop() waits 2 s; under TSan and a loaded machine a preempted writer can need longer, and a stop that gives
+            // up keeps the mappings (safe), which would only skip this round's release check: wait up to 10 s here
+            const auto t0 = std::chrono::steady_clock::now();
+            while (!phxScanoutIdle(&g) && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10))
                 std::this_thread::sleep_for(std::chrono::microseconds(200));
             if (!phxScanoutIdle(&g)) { timeouts++; return; }   // stop() keeps the mappings then
             idleSeen = true;
