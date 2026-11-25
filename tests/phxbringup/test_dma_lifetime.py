@@ -786,7 +786,7 @@ int main() {
  }
  // B-54 write_permission: the leaf's write bit (6) is the mapping's WRITEABLE request. 0xe is what RADV asks for a
  // writable BO, 0xa for a read-only one.
- constexpr uint64_t kRw=0x0004000000000077ull,kRo=0x0004000000000037ull;
+ constexpr uint64_t kRw=0x0000000000000077ull,kRo=0x0000000000000037ull;   // orch-114: MTYPE NC (0), as amdgpu
  const uint32_t MAP=PHX_AMDGPU_VA_OP_MAP,UNMAP=PHX_AMDGPU_VA_OP_UNMAP;
  // 0xa against 0xe, every page, host import and ordinary BO: nothing but the write bit differs
  for(int host=0;host<2;host++){
@@ -826,7 +826,7 @@ int main() {
   assert(gemVa(c,MAP,high|bits|mtype<<5,0x11000)==0);
   const uint64_t w=p.ptes[1]&0x40,m=(p.ptes[1]>>48)&0xffff;
   assert(w==(bits&4?0x40u:0u)&&"B-54 write_permission: another flag changed the permission");
-  assert(m==(mtype==4?3u:4u)&&"B-61 uc_request: MTYPE is not exactly the UC request");
+  assert(m==(mtype==4?3u:0u)&&"B-61 uc_request: MTYPE is not exactly the UC request (UC 3, everything else NC 0)");
   assert((p.ptes[1]&0x0000ffffffffffbfull)==(0x100000|0x37)&&"B-61 uc_request: another bit changed");++cases;
  }
  // the requests RADV makes, and 0xaa (MTYPE RW = 5) which shares bit 7 with UC: whole entries, every page

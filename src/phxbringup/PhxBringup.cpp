@@ -2070,10 +2070,13 @@ IOReturn PhxBringup::sysMem(uint64_t op, uint64_t a, uint64_t b, uint64_t *out0,
 
 // ---- E8: GPU execution ------------------------------------------------------------------------------------
 // Everything here reproduces what tools/phxctl/mesboot.c proved on the 780M: VMID 8 with a 4-level table in
-// system memory (PDE = next|VALID|SYSTEM|SNOOPED, no BFS/TF since gmc_v11 has translate_further off), system-page
-// PTEs with MTYPE 4, invalidation on engine 17, and an ACQUIRE/RELEASE_MEM GL2 writeback after each IB.
+// system memory (PDE = next|VALID|SYSTEM|SNOOPED, no BFS/TF since gmc_v11 has translate_further off), invalidation on
+// engine 17, and a RELEASE_MEM GL2 writeback after each IB (gfx_v11_0_ring_emit_fence).
+// MTYPE (orch-114, B-54): system pages are NC (0), as amdgpu maps them (gmc_v11_0_map_mtype: DEFAULT and NC -> MTYPE_NC;
+// UC -> MTYPE_UC). mesboot's scan had picked 4 (C_RW_S), a value amdgpu never uses on gfx11; the B-54 corruption (only
+// byte 3, BGRA's alpha, of each word in one 64-byte line) fits partially dirty GPU cache lines written back late.
 static constexpr uint32_t kFirstUserVmid = 8, kNumUserVmids = 8;   // VMIDs 8..15, lent to client contexts (vmBind)
-static constexpr uint64_t kPteSysFlags = 0x77ull | (4ull << 48);  // VALID SYSTEM SNOOPED EXEC READ WRITE, MTYPE 4
+static constexpr uint64_t kPteSysFlags = 0x77ull;                  // VALID SYSTEM SNOOPED EXEC READ WRITE, MTYPE NC (0)
 static constexpr uint64_t kPteWrite = 1ull << 6;                  // left out of a mapping that did not ask for WRITEABLE
 static constexpr uint64_t kPteMtypeMask = 7ull << 48;             // gfx10+ leaf MTYPE
 static constexpr uint64_t kPteMtypeUc = 3ull << 48;               // a mapping that asked for MTYPE_UC (RADV: command buffers)
