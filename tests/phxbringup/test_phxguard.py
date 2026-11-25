@@ -335,6 +335,20 @@ class GuardTests(unittest.TestCase):
         self.down(g)
         self.assertFalse(g.finish())
 
+    def test_daily_turned_off_during_an_accelerated_session_leaves_the_next_boot_off(self):
+        """orch-116 (roadmap step 4): the one-shot WindowServer + Terminal trial is an accelerated daily boot whose daily
+        mode is turned off (phxdaily.py disable) once it is up; the guard keeps watching it and arms nothing."""
+        g = self.guard()
+        g.tick()
+        self.assertTrue(g.is_ready)
+        Path(self.p.daily_on).unlink()
+        g.tick()
+        self.down(g)
+        self.assertFalse(g.finish())
+        self.assertFalse(self.armed())
+        self.assertFalse(Path(self.p.armed).exists())
+        self.assertIn('daily mode off', json.dumps(self.journal()[-1]))
+
     def test_phxboot_section_with_its_real_inner_headers(self):
         g = self.guard(done=False)
         Path(self.p.boot_log).write_text(
