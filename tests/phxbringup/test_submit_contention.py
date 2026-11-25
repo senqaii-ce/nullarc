@@ -108,7 +108,10 @@ QUEUE_TYPE
  std::vector<unsigned> killedVmids;
  PhxBringup(){gq[0].ready=true;gq[0].ringDw=4096;gq[0].wbOff=20000;gq[0].fenceOff=21000;}
  bool dmaSafe() const{return safe;}
- bool faultVerified=true;bool faultModeVerified() const{return faultVerified;}   // orch-109
+ bool faultVerified=true;uint32_t defLo=0x12345,wantLo=0x12345;unsigned faultLost=0;   // orch-109/110
+ bool faultModeVerified() const{return faultVerified;}
+ bool faultRegsHold() const{assert(gpuDepth==1);return defLo==wantLo;}
+ void faultLostLocked(){assert(gpuDepth==1);faultVerified=false;++faultLost;}
  VmCtx *vmCtx(uint32_t h){return h&&h<=96&&vm[h-1].busy&&!vm[h-1].quarantined&&!vm[h-1].held.active?&vm[h-1]:nullptr;}
  struct GfxGuard {explicit GfxGuard(PhxBringup*){assert(gpuDepth==1);}};
  void wreg(unsigned,unsigned){assert(gpuDepth==1);++registerWrites;}
@@ -353,6 +356,14 @@ int main(){unsigned cases=0;
   assert(submit(p,1,&seq)==kIOReturnNotReady&&seq==77&&p.gSeq==0&&p.binds==0&&p.registerWrites==0);
   assert(gVmFaultRefused==before+1);
   p.faultVerified=true;assert(submit(p,1,&seq)==0&&seq==1);++cases;}
+ // orch-110: DEF_LO changes between ticks: the next submit reads it under gpuLock and is refused, ring untouched
+ {reset();PhxBringup p;uint64_t seq=0;assert(submit(p,1,&seq)==0&&seq==1);
+  const uint64_t gs=p.gSeq;const unsigned rw=p.registerWrites,binds=p.binds;const int before=gVmFaultRefused;
+  p.defLo=0xa23c;seq=55;
+  assert(submit(p,1,&seq)==kIOReturnNotReady&&seq==55&&p.gSeq==gs&&p.registerWrites==rw&&p.binds==binds);
+  assert(!p.faultVerified&&p.faultLost==1&&gVmFaultRefused==before+1);
+  assert(submit(p,1,&seq)==kIOReturnNotReady&&p.faultLost==1);   // stays refused, counted once as lost
+  p.defLo=p.wantLo;p.faultVerified=true;assert(submit(p,1,&seq)==0&&seq==2);++cases;}   // the tick applied it again
  printf("%u submission contention/state scenarios passed (production methods, real threads, fake hardware).\n",cases);
 }
 '''

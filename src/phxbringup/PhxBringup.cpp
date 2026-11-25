@@ -463,6 +463,7 @@ public:
     enum : uint32_t { kFaultUnverified = 0, kFaultRedirect = 1, kFaultStop = 2 };
     bool faultModeVerified() const { return faultMode != kFaultUnverified; }
     bool faultRegsHold() const;
+    void faultLostLocked();
     void vmFaultVerify();
     uint32_t hwVmidCtx(uint32_t vmid) const {
         return vmid >= 8 && vmid < 16 ? hwv[vmid - 8].ctx : 0;
@@ -1451,8 +1452,8 @@ void PhxBringup::vmFaultSetup() {
     }
     faultDefLo = lo;
     faultDefHi = hi;
-    faultCntl = want;
-    faultMode = gVmFaultRedirect ? kFaultRedirect : kFaultStop;
+    faultCntl = gotCntl;
+    faultMode = gotCntl == kFaultCntlRedirect ? kFaultRedirect : kFaultStop;   // the mode the hardware reads back
     gVmFaultMode = static_cast<SInt32>(faultMode);
     IOLog("PhxBringup: vm fault: %s, default page 0x%llx (CNTL 0x%x, verified)\n",
           faultMode == kFaultRedirect ? "redirect" : "stop on fault", static_cast<unsigned long long>(faultPagePhys), gotCntl);
@@ -1465,20 +1466,25 @@ bool PhxBringup::faultRegsHold() const {
            (rreg(kRegFaultCntl) & ~1u) == faultCntl;
 }
 
+// gpuLock held: the registers no longer hold the verified setup. Work is refused until it verifies again.
+void PhxBringup::faultLostLocked() {
+    faultMode = kFaultUnverified;
+    gVmFaultMode = 0;
+    OSIncrementAtomic(&gVmFaultRegsLost);
+    fltEvent(kFltEvHang + 11, faultDefLo, faultDefHi, faultCntl);
+    IOLog("PhxBringup: vm fault: registers changed since the verified setup; GPU work refused until it is applied again\n");
+}
+
 // From the 500 ms tick: a verified setup whose registers changed (a reset the driver did not see) is applied again;
-// an unverified one is tried again. Work stays refused until a setup verifies.
+// an unverified one is tried again. Serialized with the setup, the submit gate and sleep (gpuLock), and touching the
+// registers only on a GPU that is powered, ready and DMA-safe as seen under that lock (orch-110).
 void PhxBringup::vmFaultVerify() {
-    if (!mmio || !gpuLock || suspended || isSleeping || !gpuReady() || !dmaSafe())
-        return;
-    if (faultModeVerified() && faultRegsHold())
+    if (!mmio || !gpuLock)
         return;
     IOLockLock(gpuLock);
-    if (!suspended && !isSleeping && (!faultModeVerified() || !faultRegsHold())) {
-        if (faultModeVerified()) {
-            OSIncrementAtomic(&gVmFaultRegsLost);
-            fltEvent(kFltEvHang + 11, faultDefLo, faultDefHi, faultCntl);
-            IOLog("PhxBringup: vm fault: registers changed since the verified setup; applying it again\n");
-        }
+    if (!suspended && !isSleeping && gpuReadyLocked() && dmaSafe() && (!faultModeVerified() || !faultRegsHold())) {
+        if (faultModeVerified())
+            faultLostLocked();
         vmFaultSetup();
     }
     IOLockUnlock(gpuLock);
@@ -1486,16 +1492,26 @@ void PhxBringup::vmFaultVerify() {
 
 // From the 500 ms tick: record a latched fault with its owner, then clear the latch for the next one.
 void PhxBringup::vmFaultCheck() {
-    if (!mmio || suspended || isSleeping || !gpuReady())
+    if (!mmio || !gpuLock)
         return;
-    GfxGuard awake(this);
-    const uint32_t st = rreg(kRegFaultStatus);
+    // orch-110: the status read and its clear strobe are serialized with the fault setup and with sleep (gpuLock), on a
+    // GPU powered and ready as seen under that lock. The owner lookup and the walk below take their own locks.
+    uint32_t st = 0, lo = 0, hi = 0;
+    IOLockLock(gpuLock);
+    if (!suspended && !isSleeping && gpuReadyLocked()) {
+        GfxGuard awake(this);
+        st = rreg(kRegFaultStatus);
+        if (st) {
+            lo = rreg(kRegFaultAddrLo);
+            hi = rreg(kRegFaultAddrHi);
+            const uint32_t cntl = rreg(kRegFaultCntl);
+            wreg(kRegFaultCntl, cntl | 1u);                    // CLEAR_PROTECTION_FAULT_STATUS_ADDR
+            wreg(kRegFaultCntl, cntl & ~1u);
+        }
+    }
+    IOLockUnlock(gpuLock);
     if (!st)
         return;
-    const uint32_t lo = rreg(kRegFaultAddrLo), hi = rreg(kRegFaultAddrHi);
-    const uint32_t cntl = rreg(kRegFaultCntl);
-    wreg(kRegFaultCntl, cntl | 1u);                    // CLEAR_PROTECTION_FAULT_STATUS_ADDR
-    wreg(kRegFaultCntl, cntl & ~1u);
     const uint32_t vmid = (st >> 20) & 0xf;
     const uint64_t va = (static_cast<uint64_t>(hi & 0xf) << 44) | (static_cast<uint64_t>(lo) << 12);
     char who[256];
@@ -1683,6 +1699,10 @@ bool PhxBringup::start(IOService *provider) {
         sysctl_register_oid(&sysctl__debug_phx_vm_fault_redirect);
         sysctl_register_oid(&sysctl__debug_phx_vm_faults);
         sysctl_register_oid(&sysctl__debug_phx_vm_last_fault);
+        sysctl_register_oid(&sysctl__debug_phx_vm_fault_mode);
+        sysctl_register_oid(&sysctl__debug_phx_vm_fault_setup_fails);
+        sysctl_register_oid(&sysctl__debug_phx_vm_fault_regs_lost);
+        sysctl_register_oid(&sysctl__debug_phx_vm_fault_refused);
         gVmSysctlUp = true;
     }
     gfxLock = IOLockAlloc();
@@ -1744,6 +1764,10 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phx_vm_fault_redirect);
         sysctl_unregister_oid(&sysctl__debug_phx_vm_faults);
         sysctl_unregister_oid(&sysctl__debug_phx_vm_last_fault);
+        sysctl_unregister_oid(&sysctl__debug_phx_vm_fault_mode);
+        sysctl_unregister_oid(&sysctl__debug_phx_vm_fault_setup_fails);
+        sysctl_unregister_oid(&sysctl__debug_phx_vm_fault_regs_lost);
+        sysctl_unregister_oid(&sysctl__debug_phx_vm_fault_refused);
         gVmSysctlUp = false;
     }
     // faultPage is kept: the GPU may still be pointed at it, and freeing it would let a late fault write into a page
@@ -2672,8 +2696,11 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
             IOLockUnlock(gpuLock);
             return kIOReturnNotReady;
         }
-        // orch-109: no work while the fault setup is unverified (a fault could write to a page we do not own)
-        if (!faultModeVerified()) {
+        // orch-109/110: no work unless the fault setup is verified and its registers still hold it, read here under
+        // gpuLock: a fault could otherwise write to a page we do not own. A lost setup is re-applied by the tick.
+        if (!faultModeVerified() || !faultRegsHold()) {
+            if (faultModeVerified())
+                faultLostLocked();
             IOLockUnlock(gpuLock);
             OSIncrementAtomic(&gVmFaultRefused);
             return kIOReturnNotReady;

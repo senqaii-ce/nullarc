@@ -81,24 +81,26 @@ CLASS = r'''
 // fake registers: writes land unless dropped, reads may be masked
 static uint32_t regs[0x3000];
 static uint32_t dropWrites = 0, readMask[0x3000];
-static int guardDepth, wregs;
+static int guardDepth, wregs, rregs;
 class PhxBringup {
 public:
     enum : uint32_t { kFaultUnverified = 0, kFaultRedirect = 1, kFaultStop = 2 };
     bool faultModeVerified() const { return faultMode != kFaultUnverified; }
     bool faultRegsHold() const;
+    void faultLostLocked();
     void vmFaultVerify();
     void vmFaultSetup();
     bool mmio = true, suspended = false, isSleeping = false, ready = true, safe = true;
     IOLock lockObject; IOLock *gpuLock = &lockObject;
     bool gpuReady() const { return ready; }
+    bool gpuReadyLocked() const { assert(lockObject.depth == 1); return ready; }
     bool dmaSafe() const { return safe; }
     struct GfxGuard { const PhxBringup *p; explicit GfxGuard(const PhxBringup *q) : p(q) { guardDepth++; } ~GfxGuard() { guardDepth--; } };
     IOBufferMemoryDescriptor *faultPage{nullptr};
     uint64_t faultPagePhys{0};
     uint32_t faultMode{kFaultUnverified};
     uint32_t faultDefLo{0}, faultDefHi{0}, faultCntl{0};
-    uint32_t rreg(uint32_t r) const { assert(guardDepth > 0); return regs[r] & ~readMask[r]; }
+    uint32_t rreg(uint32_t r) const { assert(guardDepth > 0); rregs++; return regs[r] & ~readMask[r]; }
     void wreg(uint32_t r, uint32_t v) const { assert(guardDepth > 0); wregs++; if (r != dropWrites) regs[r] = v; }
 };
 '''
@@ -157,8 +159,8 @@ int main() {
       pg.create = true; p.vmFaultVerify(); assert(p.faultModeVerified() && gVmFaultRegsLost == 0); ++cases; }   // the tick retries
     { reset(); PhxBringup p; setup(p); memset(regs, 0, sizeof regs);   // asleep / suspended / GPU not ready / DMA unsafe: untouched
       for (int k = 0; k < 4; k++) {
-        p.isSleeping = k == 0; p.suspended = k == 1; p.ready = k != 2; p.safe = k != 3; const int before = wregs;
-        p.vmFaultVerify(); assert(wregs == before && gVmFaultRegsLost == 0); }
+        p.isSleeping = k == 0; p.suspended = k == 1; p.ready = k != 2; p.safe = k != 3; const int w = wregs, r = rregs;
+        p.vmFaultVerify(); assert(wregs == w && rregs == r && gVmFaultRegsLost == 0 && lockDepth == 0); }   // no MMIO at all
       ++cases; }
     { reset(); PhxBringup p; p.mmio = false; setup(p); assert(!p.faultModeVerified() && wregs == 0 && pg.creates == 0); ++cases; }
     printf("PASS: %d fault-redirect scenarios (production vmFaultSetup/faultRegsHold/vmFaultVerify, fake hardware)\n", cases);
@@ -171,7 +173,7 @@ def main():
     consts = line_with('kRegFaultCntl = 0x2824')
     globals_ = block('static constexpr uint32_t kFaultCntlRedirect', 'void PhxBringup::vmFaultSetup()')
     bodies = [method('void PhxBringup::vmFaultSetup()'), method('bool PhxBringup::faultRegsHold() const'),
-              method('void PhxBringup::vmFaultVerify()')]
+              method('void PhxBringup::faultLostLocked()'), method('void PhxBringup::vmFaultVerify()')]
     src = PRELUDE + consts + '\n' + globals_ + CLASS + '\n'.join(bodies) + TESTS
     with tempfile.TemporaryDirectory() as d:
         c, exe = Path(d) / 'fault.cpp', Path(d) / 'fault'
