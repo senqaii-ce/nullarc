@@ -89,10 +89,13 @@ struct IOMemoryDescriptor {
         auto *m = new IOMemoryDescriptor; m->bytes = carve.data() + (phys - kCarvePhys); m->len = n; return m; }
 };
 static int buffersMade, failBuffers;
+struct IOBufferMemoryDescriptor;
+static std::vector<IOBufferMemoryDescriptor *> made;
 struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
     static IOBufferMemoryDescriptor *inTaskWithOptions(void *, int, uint64_t n, uint64_t) {
         if (failBuffers) return nullptr;
-        auto *b = new IOBufferMemoryDescriptor; b->bytes = new uint8_t[n](); b->len = n; b->owned = true; buffersMade++; return b; }
+        auto *b = new IOBufferMemoryDescriptor; b->bytes = new uint8_t[n](); b->len = n; b->owned = true; buffersMade++;
+        made.push_back(b); return b; }
 };
 struct OSSymbol { const char *s; bool isEqualTo(const char *o) const { return !strcmp(s, o); } };
 '''
@@ -116,9 +119,11 @@ public:
     bool faultModeVerified() const { return fmode; }
     void failDma(uint32_t, const char *) { failed++; safe = false; }
     uint32_t vmidAlloc() { return ++ctxs; }
+    int mapFailAt = -1, mapsDone = 0;
     IOReturn vmMap(uint32_t h, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size, uint32_t flags) {
         assert(h == dcCtx && !maps.count(va) && off + size <= md->getLength() && size % 4096 == 0);
-        maps[va] = Mapping{md, off, size, flags}; evlog.push_back({'M', va}); return 0; }
+        maps[va] = Mapping{md, off, size, flags}; evlog.push_back({'M', va});
+        return mapsDone++ == mapFailAt ? kIOReturnTimeout : 0; }   // Timeout: entries written, no TLB acknowledgement
     IOReturn vmUnmap(uint32_t h, uint64_t va, uint64_t size) {
         assert(h == dcCtx && maps.count(va) && maps[va].size == size);
         if (unmaps++ == unmapFailAt) { evlog.push_back({'X', va}); return kIOReturnTimeout; }   // no TLB acknowledgement
@@ -239,6 +244,18 @@ int main() {
         assert(!p.maps.count(phxdc::kDstVa));
         if (fault >= 2) assert(p.maps.count(phxdc::kTestVa) && "buffers whose unmapping or copy was not confirmed stay mapped");
         ++cases; }
+    for (int at = 0; at < 3; at++) {   // orch-122: a mapping without a TLB acknowledgement (IB, A, B): what it maps stays
+        reset(); PhxBringup p; made.clear(); p.mapFailAt = at;
+        assert(p.dcRunSelfTest() != 0 && gDcSelfTest == 2);
+        assert(!made.empty() && made[0]->releases == 0);                       // the IB or buffer A, mapped live: kept
+        if (at >= 1) assert(made.size() == 3 && made[1]->releases == 0 && made[2]->releases == 0 && p.maps.count(phxdc::kTestVa));
+        if (at == 2) assert(p.maps.count(phxdc::kTestVa + (64u << 10)));
+        ++cases; }
+    {   // the frame's mapping without a TLB acknowledgement: nothing submitted, but the frame stays held, uncertain
+        reset(); PhxBringup p; assert(p.dcRunSelfTest() == 0 && p.displayCopySetup(0x440000000ull, 1920, 1200, 7680) == 0);
+        IOMemoryDescriptor *f = frame(1920, 1200, 7680); p.mapFailAt = p.mapsDone; const uint64_t seq = p.gSeq;
+        assert(p.displayCopy(f, 7680ull * 1200, 7680, 1920, 1200) == kIOReturnTimeout && p.gSeq == seq && gDcCopies == 0);
+        assert(p.maps.count(phxdc::kSrcVa) && f->retains == 1 && f->prepares == 1 && f->completes == 0 && f->releases == 0); ++cases; }
     {   // the panel destination: exactly PhxAMDFB's published surface, page-rounded range in VRAM, clear of the flight record
         const uint64_t bad[4] = {0x43FFFF000ull, 0x440000000ull + 0x0EF00000, 0x440000100ull, 0x440000000ull + (256ull << 20) - 8192};
         for (uint64_t x : bad) {

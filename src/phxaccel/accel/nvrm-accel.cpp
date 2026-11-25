@@ -10,6 +10,7 @@
 #include "nmx_accel_names.h"
 #include "phxflight.h"
 #include "../../phxbringup/phx_display_copy_abi.h"
+#include "phx_scanout_writer.h"
 #endif
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -1175,7 +1176,18 @@ static SInt64 gCntIopGap[4], gIopPhaseUsSum;
 static int gIopGpu = 0;   // debug.nvaccel_iop_gpu
 static SInt64 gCntIopGpuCopies, gCntIopCpuCopies, gCntIopGpuRefused, gCntIopNotReadySkip, gCntIopLockedSkip;
 static volatile SInt32 gIopGpuSetup;   // 0 not yet, 1 ready, 2 refused for this boot
-static volatile SInt32 gIopScanoutLocked;   // 1 after an uncertain GPU copy: every later frame is skipped
+// every CPU or GPU write into the scan-out holds the writers' lock; after an uncertain GPU copy none is let in (orch-122)
+struct NVIopWriterLock {
+    IOLock *l = nullptr;
+    bool lock() {
+        if (!l) { IOLock *n = IOLockAlloc(); if (n && !OSCompareAndSwapPtr(nullptr, n, (void *volatile *)&l)) IOLockFree(n); }
+        if (!l) return false;
+        IOLockLock(l);
+        return true;
+    }
+    void unlock() { IOLockUnlock(l); }
+};
+static PhxScanoutWriters<NVIopWriterLock> gIopWriters;
 enum { kNvGpuNotDone = 0, kNvGpuCopied = 1, kNvGpuUncertain = -1 };
 static IOService *nvAccelPhxBringup(NVAccel *a);
 static int nvAccelGpuCopy(NVAccel *a, const struct NVRMVramRequest &q, IOMemoryDescriptor *md, unsigned w, unsigned h,
@@ -1427,13 +1439,13 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // DRAM under it, in stripes (2026-10-20). Through the BAR (uncached) they behave as plain stores.
     // B-47 (orch-120/121): a BGRA frame from an IOSurface goes through the GPU; the CPU copy below only when that is off
     // or was refused before anything was submitted, and counted. After an uncertain GPU copy nothing is written here.
-    if (gIopScanoutLocked) { OSAddAtomic64(1, &gCntIopLockedSkip); return kIOReturnSuccess; }
+    if (!gIopWriters.begin()) { OSAddAtomic64(1, &gCntIopLockedSkip); return kIOReturnSuccess; }
     bool gpuCopied = false;
     if (gIopGpu && !fromRes && !l10r && srcHold.r && srcHold.r->md) {
         flt.phase(phxflt::kIopCopy | 6); // GPU copy (PhxBringup display copy)
         const int g = nvAccelGpuCopy(a, q, srcHold.r->md, w, h, pitch);
         if (g == kNvGpuUncertain) {
-            gIopScanoutLocked = 1;
+            gIopWriters.end(true);
             ALOG("iop: GPU copy did not complete: the scan-out is locked, frames are skipped from now on");
             OSAddAtomic64(1, &gCntIopGpuRefused);
             return kIOReturnSuccess;
@@ -1479,6 +1491,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     }
     }
     __asm__ __volatile__("sfence" ::: "memory");   // the frame is in DRAM before the transaction completes
+    gIopWriters.end(false);
     fIopVblSeq = __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE);
     {
         uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -1680,7 +1693,9 @@ static bool nvSurfWaitReady(unsigned int id)
         unsigned i = 0;
         while (i < 32 && gSurfPend[i].id != id) i++;
         if (i == 32) break;
-        if (mach_absolute_time() >= deadline) { gSurfPend[i].id = 0; ready = false; break; }
+        // orch-122: the mark stays until the producer's real completion mark, so the next frame of this surface is not
+        // taken for ready while its composite still runs
+        if (mach_absolute_time() >= deadline) { ready = false; break; }
         waited = true;
         IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
     }
@@ -2734,6 +2749,7 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
         return false;
     }
 
+    if (!gIopWriters.begin()) { NVFLIPWHY("copyToScanout: the scan-out is locked (an uncertain GPU copy)"); return false; }
     const unsigned rows = (h < q.height) ? h : q.height;
     const unsigned rowb = ((pitch < q.pitch) ? pitch : q.pitch) & ~3u;
     const unsigned words = rowb / 4;
@@ -2745,6 +2761,7 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
         volatile unsigned int *dp = d + (unsigned long)y * dpr;
         for (unsigned x = 0; x < words; x++) dp[x] = sp[x];
     }
+    gIopWriters.end(false);
     nvScanoutCopies++;
     if (nvScanoutCopies <= 3 || nvScanoutCopies == NVSCANOUT_COPY_MAX)
         ALOG("*** COPIED THE COMPOSITED FRAME ONTO THE PANEL *** #%u: %ux%u, %u rows x %u bytes, "

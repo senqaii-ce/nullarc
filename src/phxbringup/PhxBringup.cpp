@@ -1560,8 +1560,10 @@ bool PhxBringup::dcEnsureContext() {
     if (!ib)
         return false;
     bzero(ib->getBytesNoCopy(), phxdc::kIbBytes);
-    if (vmMap(dcCtx, phxdc::kIbVa, ib, 0, phxdc::kIbBytes, PHX_AMDGPU_VM_MTYPE_UC) != kIOReturnSuccess) {
-        ib->release();
+    const IOReturn m = vmMap(dcCtx, phxdc::kIbVa, ib, 0, phxdc::kIbBytes, PHX_AMDGPU_VM_MTYPE_UC);
+    if (m != kIOReturnSuccess) {
+        if (m != kIOReturnTimeout)              // Timeout: its entries may be live (no TLB acknowledgement): keep it
+            ib->release();
         return false;
     }
     dcIb = ib;
@@ -1591,12 +1593,15 @@ bool PhxBringup::dcSelfTest() {
     };
     flushAll(pa, kBytes);
     flushAll(pb, kBytes);
-    const bool mappedA = vmMap(dcCtx, phxdc::kTestVa, a, 0, kBytes, 0) == kIOReturnSuccess;
-    const bool mappedB = mappedA && vmMap(dcCtx, phxdc::kTestVa + kBytes, b, 0, kBytes, PHX_AMDGPU_VM_PAGE_WRITEABLE) == kIOReturnSuccess;
-    bool ok = mappedB, hung = false;
+    // a mapping that returned Timeout wrote its entries without a TLB acknowledgement: treated as live (orch-122)
+    const IOReturn ma = vmMap(dcCtx, phxdc::kTestVa, a, 0, kBytes, 0);
+    const IOReturn mb = ma == kIOReturnSuccess ? vmMap(dcCtx, phxdc::kTestVa + kBytes, b, 0, kBytes, PHX_AMDGPU_VM_PAGE_WRITEABLE)
+                                               : kIOReturnNotReady;
+    const bool mappedA = ma == kIOReturnSuccess, mappedB = mb == kIOReturnSuccess;
+    bool ok = mappedB, hung = ma == kIOReturnTimeout || mb == kIOReturnTimeout;
     if (ok) {                                   // 1: one block, equal pitches
         const IOReturn r = dcRun(phxdc::kTestVa, 1024, phxdc::kTestVa + kBytes, 1024, 1024, kBytes / 1024);
-        hung = r == kIOReturnTimeout;
+        hung = hung || r == kIOReturnTimeout;
         ok = r == kIOReturnSuccess;
         flushAll(pb, kBytes);
         ok = ok && !memcmp(pa, pb, kBytes);
@@ -1605,7 +1610,7 @@ bool PhxBringup::dcSelfTest() {
         bzero(pb, kBytes);
         flushAll(pb, kBytes);
         const IOReturn r = dcRun(phxdc::kTestVa, 1024, phxdc::kTestVa + kBytes, 512, 256, 64);
-        hung = r == kIOReturnTimeout;
+        hung = hung || r == kIOReturnTimeout;
         ok = r == kIOReturnSuccess;
         flushAll(pb, kBytes);
         for (uint32_t y = 0; ok && y < 64; y++) {
@@ -1617,7 +1622,7 @@ bool PhxBringup::dcSelfTest() {
             ok = !pb[i];
     }
     if (hung) {
-        IOLog("PhxBringup: display copy self-test: a copy did not complete; its buffers stay\n");
+        IOLog("PhxBringup: display copy self-test: a copy or a mapping did not complete; its buffers stay\n");
         return false;
     }
     const bool unB = !mappedB || vmUnmap(dcCtx, phxdc::kTestVa + kBytes, kBytes) == kIOReturnSuccess;
@@ -1706,6 +1711,7 @@ IOReturn PhxBringup::displayCopySetup(uint64_t scanoutPhys, uint32_t width, uint
     } else {
         const uint64_t off = scanoutPhys - fbAperPhys;
         dcDst = IOMemoryDescriptor::withPhysicalAddress(fbPhys + off, bytes, kIODirectionInOut);
+        // the scan-out is device memory of the GPU's own: a Timeout here leaves nothing to keep, only refuses the panel
         if (!dcDst || vmMap(dcCtx, phxdc::kDstVa, dcDst, 0, bytes, PHX_AMDGPU_VM_PAGE_WRITEABLE) != kIOReturnSuccess) {
             gDcState = 2;
             r = kIOReturnNoResources;
@@ -1746,8 +1752,10 @@ IOReturn PhxBringup::displayCopy(IOMemoryDescriptor *src, uint64_t srcBytes, uin
     if (r != kIOReturnSuccess) {
         src->release();
     } else if ((r = vmMap(dcCtx, phxdc::kSrcVa, src, 0, mapped, 0)) != kIOReturnSuccess) {
-        src->complete();
-        src->release();
+        if (r != kIOReturnTimeout) {            // Timeout: entries written, no TLB acknowledgement: src stays held
+            src->complete();
+            src->release();
+        }
     } else {
         r = dcRun(phxdc::kSrcVa, srcPitch, phxdc::kDstVa, dcPitch, width * 4, height);
         if (r != kIOReturnTimeout) {

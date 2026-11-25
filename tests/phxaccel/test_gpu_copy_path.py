@@ -47,11 +47,11 @@ def main():
         bad.append('the GPU copy is on by default')
     if 'if (!nvSurfWaitReady(s->getSurfaceID())) { OSAddAtomic64(1, &gCntIopNotReadySkip); return kIOReturnSuccess; }' not in pt:
         bad.append('a frame whose producer did not finish is still copied')
-    lock = pt.find('if (gIopScanoutLocked) { OSAddAtomic64(1, &gCntIopLockedSkip); return kIOReturnSuccess; }')
+    lock = pt.find('if (!gIopWriters.begin()) { OSAddAtomic64(1, &gCntIopLockedSkip); return kIOReturnSuccess; }')
     if lock < 0 or lock > gpu:
         bad.append('a locked scan-out is not checked before any copy')
     unc = pt[gpu:cpu]
-    if 'if (g == kNvGpuUncertain) {' not in unc or 'gIopScanoutLocked = 1;' not in unc or 'return kIOReturnSuccess;' not in unc:
+    if 'if (g == kNvGpuUncertain) {' not in unc or 'gIopWriters.end(true);' not in unc or 'return kIOReturnSuccess;' not in unc:
         bad.append('an uncertain GPU copy does not lock the scan-out and skip the CPU copy')
     call = func('static IOReturn nvAccelDcCall(')
     if 'return rr != kIOReturnSuccess ? rr : (IOReturn)r->status;' not in call:
