@@ -2803,6 +2803,9 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
     if (!res) return false;
     NVAccel *a = NVAccel::gAccel;
     if (!a || !a->fFB) { NVFLIPWHY("copyToScanout: no accelerator/framebuffer"); return false; }
+    // orch-126: as the display pipe: nothing while a dead WindowServer's GPU work may run, rechecked at the write grant
+    unsigned drainGen = 0;
+    if (!nvSurfDrained(a, &drainGen)) { OSAddAtomic64(1, &gCntIopDrainSkip); NVFLIPWHY("copyToScanout: waiting for the previous WindowServer's GPU work"); return false; }
     if (gNvHeadsPiped & (gNvHeadsPiped - 1)) { NVFLIPWHY("copyToScanout: refused -- heads piped 0x%x, no way to tell whose frame this is", gNvHeadsPiped); return false; }
     NVVidMemory *vm = nvres_vidmem(res);
     if (!vm || !vm->fKva) { NVFLIPWHY("copyToScanout: source has no kva"); return false; }
@@ -2829,6 +2832,7 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
     }
 
     if (!gIopWriters.begin()) { NVFLIPWHY("copyToScanout: the scan-out is locked (an uncertain GPU copy)"); return false; }
+    if (!nvSurfStillClear(drainGen)) { gIopWriters.end(false); OSAddAtomic64(1, &gCntIopDrainSkip); NVFLIPWHY("copyToScanout: WindowServer changed"); return false; }
     const unsigned rows = (h < q.height) ? h : q.height;
     const unsigned rowb = ((pitch < q.pitch) ? pitch : q.pitch) & ~3u;
     const unsigned words = rowb / 4;
