@@ -42,6 +42,7 @@ PRELUDE = r'''
 #include <map>
 #include <vector>
 #include <functional>
+enum { kIOMemoryMapperNone = 0x800 };
 using SInt32 = int; using SInt64 = long long; using IOReturn = int; using IOByteCount = uint64_t; using addr64_t = uint64_t;
 static const IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = 0x2c2, kIOReturnNotReady = 0x2d8, kIOReturnNoMemory = 0x2bd,
     kIOReturnNoResources = 0x2be, kIOReturnTimeout = 0x2d6, kIOReturnNotPermitted = 0x2e2, kIOReturnIOError = 0x2ca;
@@ -84,6 +85,16 @@ struct IOMemoryDescriptor {
     IOReturn prepare() { prepares++; return 0; }
     void complete() { completes++; }
     void *getBytesNoCopy() { return bytes; }
+    // fake physical pages: page-aligned, one page per segment; badPage turns one page misaligned (1), short (2) or absent (3)
+    int64_t badPage = -1; int badKind = 0;
+    addr64_t getPhysicalSegment(uint64_t off, IOByteCount *segLen, int) {
+        if (off >= len) { *segLen = 0; return 0; }
+        const uint64_t pa = 0x80000000ull + off; *segLen = len - off < 4096 ? len - off : 4096;
+        if ((int64_t)(off / 4096) == badPage) {
+            if (badKind == 1) return pa + 0x40;
+            if (badKind == 2) { *segLen = 2048; return pa; }
+            return 0; }
+        return pa; }
     static IOMemoryDescriptor *withPhysicalAddress(uint64_t phys, uint64_t n, int) {
         assert(phys >= kCarvePhys && phys - kCarvePhys + n <= carve.size());
         auto *m = new IOMemoryDescriptor; m->bytes = carve.data() + (phys - kCarvePhys); m->len = n; return m; }
@@ -251,6 +262,13 @@ int main() {
         if (at >= 1) assert(made.size() == 3 && made[1]->releases == 0 && made[2]->releases == 0 && p.maps.count(phxdc::kTestVa));
         if (at == 2) assert(p.maps.count(phxdc::kTestVa + (64u << 10)));
         ++cases; }
+    for (int kind = 1; kind <= 3; kind++) {   // orch-123: a misaligned, short or absent source page: nothing mapped or submitted
+        reset(); PhxBringup p; assert(p.dcRunSelfTest() == 0 && p.displayCopySetup(0x440000000ull, 1920, 1200, 7680) == 0);
+        IOMemoryDescriptor *f = frame(1920, 1200, 7680); f->badPage = 1000; f->badKind = kind;
+        const uint64_t seq = p.gSeq; evlog.clear();
+        assert(p.displayCopy(f, 7680ull * 1200, 7680, 1920, 1200) == kIOReturnBadArgument && p.gSeq == seq && evlog.empty());
+        assert(!p.maps.count(phxdc::kSrcVa) && f->prepares == 1 && f->completes == 1 && f->releases == 1 && gDcCopies == 0);
+        f->badPage = -1; assert(p.displayCopy(f, 7680ull * 1200, 7680, 1920, 1200) == 0 && gDcCopies == 1); ++cases; }
     {   // the frame's mapping without a TLB acknowledgement: nothing submitted, but the frame stays held, uncertain
         reset(); PhxBringup p; assert(p.dcRunSelfTest() == 0 && p.displayCopySetup(0x440000000ull, 1920, 1200, 7680) == 0);
         IOMemoryDescriptor *f = frame(1920, 1200, 7680); p.mapFailAt = p.mapsDone; const uint64_t seq = p.gSeq;

@@ -55,27 +55,51 @@ static int IOLockSleepDeadline(IOLock *l, void *, uint64_t deadline, int) {
     return 0;
 }
 static void IOLockWakeup(IOLock *, void *, bool) { wakeups++; }
+#define ALOG(...) do { logs++; } while (0)
+static int logs;
 %s
 int main() {
     int cases = 0;
+    const int WS = 88;   // WindowServer's pid
     {   // a composite that does not finish: not ready, the mark stays, the next frame is not ready either
-        nvSurfMark(7, true);
+        nvSurfMark(7, true, WS);
         assert(!nvSurfWaitReady(7) && gCntSurfTimeouts == 1 && now == 100000000);
         assert(!nvSurfWaitReady(7) && gCntSurfTimeouts == 2 && "the next frame of a still-running surface");
-        nvSurfMark(7, false);                                   // WindowServer's real completion
+        nvSurfMark(7, false, WS);                                   // WindowServer's real completion
         assert(nvSurfWaitReady(7) && gCntSurfTimeouts == 2 && wakeups == 1); ++cases; }
     {   // the completion arrives during the wait: woken, ready, counted as a wait
-        nvSurfMark(8, true); during = [] { nvSurfMark(8, false); };
+        nvSurfMark(8, true, WS); during = [] { nvSurfMark(8, false, WS); };
         const SInt64 w = gCntSurfWaits;
         assert(nvSurfWaitReady(8) && gCntSurfWaits == w + 1 && gSurfWaitMaxUs >= 5000); ++cases; }
     {   // unmarked, id 0, marks switched off: ready at once, no sleep
         const int s0 = sleeps;
         assert(nvSurfWaitReady(9) && nvSurfWaitReady(0) && sleeps == s0);
-        nvSurfMark(10, true); gSurfGpuOn = 0; assert(nvSurfWaitReady(10) && sleeps == s0); gSurfGpuOn = 1;
-        nvSurfMark(10, false); ++cases; }
+        nvSurfMark(10, true, WS); gSurfGpuOn = 0; assert(nvSurfWaitReady(10) && sleeps == s0); gSurfGpuOn = 1;
+        nvSurfMark(10, false, WS); ++cases; }
     {   // a surface marked again while pending keeps one mark; one completion clears it
-        nvSurfMark(11, true); nvSurfMark(11, true); nvSurfMark(11, false);
+        nvSurfMark(11, true, WS); nvSurfMark(11, true, WS); nvSurfMark(11, false, WS);
         assert(nvSurfWaitReady(11)); ++cases; }
+    {   // orch-123: a full table keeps every mark; the untracked surface (and any not in the table) is not ready
+        for (unsigned id = 100; id < 100 + kSurfSlots; id++) nvSurfMark(id, true, WS);
+        nvSurfMark(500, true, WS);                                       // no room
+        assert(gCntSurfOverflow == 1 && gSurfUntracked == 1 && logs == 1);
+        for (unsigned id = 100; id < 100 + kSurfSlots; id++) { bool in = false;
+            for (unsigned i = 0; i < kSurfSlots; i++) in |= gSurfPend[i].id == id; assert(in && "no pending mark dropped"); }
+        const int s0 = sleeps;
+        assert(!nvSurfWaitReady(500) && !nvSurfWaitReady(501) && sleeps == s0);   // untracked: skipped, no wait
+        nvSurfMark(100, false, WS); assert(!nvSurfWaitReady(100));                 // done, but tracking is lost
+        nvSurfMark(501, true, WS); nvSurfMark(502, true, WS); assert(gCntSurfOverflow == 2 && logs == 1);
+        ++cases; }
+    {   // a ready mark from another process is ignored; a new WindowServer drops the old marks and lost tracking
+        nvSurfMark(101, false, 4242); bool in = false;
+        for (unsigned i = 0; i < kSurfSlots; i++) in |= gSurfPend[i].id == 101;
+        assert(in);
+        const int w0 = wakeups;
+        nvSurfMark(900, true, WS + 1);
+        assert(gSurfUntracked == 0 && wakeups == w0 + 1 && gSurfPendPid == WS + 1);
+        unsigned n = 0; for (unsigned i = 0; i < kSurfSlots; i++) n += gSurfPend[i].id != 0;
+        assert(n == 1 && nvSurfWaitReady(101) && nvSurfWaitReady(500));
+        nvSurfMark(900, false, WS + 1); assert(nvSurfWaitReady(900)); ++cases; }
     printf("PASS: %%d producer-wait scenarios (timeout keeps the mark, completion wakes, off and unmarked ready)\n", cases);
     return 0;
 }
@@ -90,6 +114,14 @@ def source_checks():
         bad.append('a timed-out wait still clears the pending mark')
     if 'if (!nvSurfWaitReady(s->getSurfaceID())) { OSAddAtomic64(1, &gCntIopNotReadySkip); return kIOReturnSuccess; }' not in NV:
         bad.append('the panel copy does not skip a frame whose producer is not done')
+    m = NV[NV.index('static void nvSurfMark(unsigned int id, bool pending, int pid)'):]
+    m = m[:m.index('\n}\n')]
+    if 'oldest' in m:
+        bad.append('a pending mark can still be evicted to make room')
+    if 'nvSurfMark(p->surfaceID, (p->plane & 1u) != 0, proc_selfpid());' not in NV:
+        bad.append("the marks do not carry WindowServer's pid")
+    if 'sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_overflow);' not in NV:
+        bad.append('the overflow counter is not registered')
     return bad
 
 

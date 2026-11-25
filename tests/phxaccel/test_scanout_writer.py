@@ -83,6 +83,8 @@ def source_checks():
     c = c[:c.index('gIopWriters.end(false);')]
     if 'return' in c[c.index('\n'):] or 'dp[x] = sp[x];' not in c:
         bad.append('the old CPU copy path does not hold the writers around its stores')
+    if 'OSAddAtomic64(1, &gCntIopCpuCopies);' not in c:
+        bad.append('the old CPU copy path does not count its frames as CPU copies')
     if 'gIopScanoutLocked' in NV:
         bad.append('the unlocked flag is still used')
     return bad

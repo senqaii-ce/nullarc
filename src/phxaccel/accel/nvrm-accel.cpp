@@ -59,6 +59,7 @@ void clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint64
 uint64_t mach_absolute_time(void);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 void proc_selfname(char *buf, int size);
+int proc_selfpid(void);
 }
 static volatile SInt64 gCntVmAlloc, gCntVmAllocBytes, gCntVmDealloc, gCntVmDeallocBytes, gCntVmRefused,
                        gCntResNew, gCntResFree, gCntMapCommit, gCntMapRelease, gCntMapFree;
@@ -1648,38 +1649,54 @@ static int    gIopAsync = 1;
  * 0 while this is on; the plugin keeps WindowServer's own wait when it answers anything else.
  */
 static int gSurfGpuOn = 1;
-static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts;
+static SInt64 gCntSurfMarks, gCntSurfWaits, gCntSurfTimeouts, gCntSurfOverflow;
 static int gSurfWaitMaxUs;
 static const unsigned kSurfGpuWaitMs = 100;   // a GPU that has not finished a composite in 100 ms is hung; flip anyway
+// orch-123: a pending mark is never dropped while its WindowServer lives: not on a timed-out wait (orch-122), not to make
+// room. A pending mark that finds the table full is not tracked; from then on a surface not in the table may still be
+// drawn, so its frames are not ready (the panel copy skips them) until the next WindowServer. A new WindowServer's first
+// pending mark drops the marks of the one before: its surfaces and its GPU work went with it.
+static const unsigned kSurfSlots = 64;
 struct NVSurfPending { unsigned int id; unsigned int seq; };
-static NVSurfPending gSurfPend[32];
+static NVSurfPending gSurfPend[kSurfSlots];
 static unsigned int gSurfPendSeq;
+static int gSurfPendPid;      // the WindowServer whose marks the table holds
+static int gSurfUntracked;    // 1: a pending mark of this WindowServer found the table full
 static IOLock *gSurfPendLock;
 static IOLock *nvSurfLock()
 {
     if (!gSurfPendLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSurfPendLock)) IOLockFree(l); }
     return gSurfPendLock;
 }
-static void nvSurfMark(unsigned int id, bool pending)
+static void nvSurfMark(unsigned int id, bool pending, int pid)
 {
     IOLock *l = nvSurfLock();
     if (!l || !id) return;
     IOLockLock(l);
-    unsigned slot = 32, oldest = 0;
-    for (unsigned i = 0; i < 32; i++) {
+    bool wake = false, lost = false;
+    if (pending && pid != gSurfPendPid) {
+        for (unsigned i = 0; i < kSurfSlots; i++)
+            if (gSurfPend[i].id) { gSurfPend[i].id = 0; wake = true; }
+        gSurfPendPid = pid;
+        gSurfUntracked = 0;
+    }
+    unsigned slot = kSurfSlots, freeSlot = kSurfSlots;
+    for (unsigned i = 0; i < kSurfSlots; i++) {
         if (gSurfPend[i].id == id) { slot = i; break; }
-        if (slot == 32 && !gSurfPend[i].id) slot = i;
-        if (gSurfPend[i].seq < gSurfPend[oldest].seq) oldest = i;
+        if (freeSlot == kSurfSlots && !gSurfPend[i].id) freeSlot = i;
     }
     if (pending) {
-        if (slot == 32) slot = oldest;   // 32 surfaces in flight at once is not a compositor; the oldest mark goes
-        gSurfPend[slot].id = id; gSurfPend[slot].seq = ++gSurfPendSeq;
-    } else if (slot < 32 && gSurfPend[slot].id == id) {
+        if (slot == kSurfSlots) slot = freeSlot;
+        if (slot < kSurfSlots) { gSurfPend[slot].id = id; gSurfPend[slot].seq = ++gSurfPendSeq; }
+        else { lost = !gSurfUntracked; gSurfUntracked = 1; OSAddAtomic64(1, &gCntSurfOverflow); }
+    } else if (slot < kSurfSlots && pid == gSurfPendPid) {
         gSurfPend[slot].id = 0;
-        IOLockWakeup(l, gSurfPend, false);
+        wake = true;
     }
+    if (wake) IOLockWakeup(l, gSurfPend, false);
     IOLockUnlock(l);
     OSAddAtomic64(1, &gCntSurfMarks);
+    if (lost) ALOG("surface marks: %u surfaces pending at once; untracked frames are skipped until WindowServer restarts", kSurfSlots);
 }
 static bool nvSurfWaitReady(unsigned int id)
 {
@@ -1691,8 +1708,8 @@ static bool nvSurfWaitReady(unsigned int id)
     IOLockLock(l);
     for (;;) {
         unsigned i = 0;
-        while (i < 32 && gSurfPend[i].id != id) i++;
-        if (i == 32) break;
+        while (i < kSurfSlots && gSurfPend[i].id != id) i++;
+        if (i == kSurfSlots) { ready = !gSurfUntracked; break; }   // not tracked: done, unless tracking was lost
         // orch-122: the mark stays until the producer's real completion mark, so the next frame of this surface is not
         // taken for ready while its composite still runs
         if (mach_absolute_time() >= deadline) { ready = false; break; }
@@ -1712,6 +1729,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_on, CTLFLAG_RW | CTLFLAG_LOCKED
 NVACCEL_CNT(nvaccel_surface_gpu_marks,    gCntSurfMarks,    "pending/ready marks from WindowServer");
 NVACCEL_CNT(nvaccel_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited here for their composite to finish");
 NVACCEL_CNT(nvaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within 100 ms");
+NVACCEL_CNT(nvaccel_surface_gpu_overflow, gCntSurfOverflow, "pending marks that found the table full (untracked: frames skipped)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfWaitMaxUs, 0, "longest swap wait for a composite, us");
 static SInt64 gCntIopAsync, gCntIopAsyncRefused, gCntIopAsyncDrop;
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_async, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopAsync, 0, "1 = the swap runs on a thread call and completes through signalTransactionInterrupt (Apple's shape); 0 = the earlier synchronous flip");
@@ -1785,7 +1803,7 @@ static void nvaccelInstallSysctl(void)
     { extern struct sysctl_oid sysctl__debug_nvaccel_svdiag; sysctl_register_oid(&sysctl__debug_nvaccel_svdiag); }
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu);    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_on);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_marks); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_waits);
-    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_overflow); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_refused); sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_drop);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_late);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_maps); sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_busy_evict);
@@ -1995,7 +2013,7 @@ static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
     char nm[32] = { 0 };
     proc_selfname(nm, sizeof nm);
     if (strcmp(nm, "WindowServer")) return NVRM_SS_OFF;
-    if (p->surfaceID) nvSurfMark(p->surfaceID, (p->plane & 1u) != 0);
+    if (p->surfaceID) nvSurfMark(p->surfaceID, (p->plane & 1u) != 0, proc_selfpid());
     return 0;
 }
 static IOReturn nvAccelSurfVram(struct NVRMSurfShareEsc *p, task_t task, unsigned cmd)
@@ -2761,6 +2779,7 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
         volatile unsigned int *dp = d + (unsigned long)y * dpr;
         for (unsigned x = 0; x < words; x++) dp[x] = sp[x];
     }
+    OSAddAtomic64(1, &gCntIopCpuCopies);   // orch-123: every CPU store into the panel counts, this path too
     gIopWriters.end(false);
     nvScanoutCopies++;
     if (nvScanoutCopies <= 3 || nvScanoutCopies == NVSCANOUT_COPY_MAX)

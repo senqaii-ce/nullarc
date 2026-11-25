@@ -1505,6 +1505,17 @@ SYSCTL_PROC(_debug, OID_AUTO, phx_dc_selftest, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
             "run, 1 passed, 2 failed");
 static constexpr uint64_t kDcTimeoutNs = 100000000ull;   // 100 ms; a 1920x1200 frame takes about a millisecond
 static inline void dcFlush(const void *p) { __asm__ __volatile__("clflush (%0)" ::"r"(p) : "memory"); }
+// orch-123: vmMap writes each entry from the first physical address of the page rounded down and does not look at the
+// segment's length, so what the display copy maps must be whole, page-aligned physical pages; checked before mapping.
+static bool dcPagesOk(IOMemoryDescriptor *md, uint64_t size) {
+    for (uint64_t p = 0; p < size; p += 4096) {
+        IOByteCount segLen = 0;
+        const addr64_t pa = md->getPhysicalSegment(p, &segLen, kIOMemoryMapperNone);
+        if (!pa || (pa & 4095) || segLen < 4096)
+            return false;
+    }
+    return true;
+}
 static int sysctlDcSelfTest SYSCTL_HANDLER_ARGS {
     int v = gDcSelfTest;
     const int err = sysctl_handle_int(oidp, &v, 0, req);
@@ -1593,6 +1604,11 @@ bool PhxBringup::dcSelfTest() {
     };
     flushAll(pa, kBytes);
     flushAll(pb, kBytes);
+    if (!dcPagesOk(a, kBytes) || !dcPagesOk(b, kBytes)) {
+        a->release();
+        b->release();
+        return false;
+    }
     // a mapping that returned Timeout wrote its entries without a TLB acknowledgement: treated as live (orch-122)
     const IOReturn ma = vmMap(dcCtx, phxdc::kTestVa, a, 0, kBytes, 0);
     const IOReturn mb = ma == kIOReturnSuccess ? vmMap(dcCtx, phxdc::kTestVa + kBytes, b, 0, kBytes, PHX_AMDGPU_VM_PAGE_WRITEABLE)
@@ -1750,6 +1766,10 @@ IOReturn PhxBringup::displayCopy(IOMemoryDescriptor *src, uint64_t srcBytes, uin
     src->retain();
     IOReturn r = src->prepare();
     if (r != kIOReturnSuccess) {
+        src->release();
+    } else if (!dcPagesOk(src, mapped)) {
+        r = kIOReturnBadArgument;               // nothing mapped, nothing submitted
+        src->complete();
         src->release();
     } else if ((r = vmMap(dcCtx, phxdc::kSrcVa, src, 0, mapped, 0)) != kIOReturnSuccess) {
         if (r != kIOReturnTimeout) {            // Timeout: entries written, no TLB acknowledgement: src stays held
