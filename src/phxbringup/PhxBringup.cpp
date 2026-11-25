@@ -1793,6 +1793,20 @@ IOReturn PhxBringup::displayCopy(IOMemoryDescriptor *src, uint64_t srcBytes, uin
 }
 
 IOReturn PhxBringup::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) {
+    if (fn && fn->isEqualTo(PHX_DC_FN_SEQ)) {   // orch-124: PhxAccel waits for a dead WindowServer's GPU work with this
+        PhxDisplayCopyRequest *q = static_cast<PhxDisplayCopyRequest *>(p1);
+        if (!q || q->version != PHX_DC_ABI_VERSION)
+            return kIOReturnBadArgument;
+        q->status = static_cast<unsigned int>(kIOReturnNotReady);
+        if (gpuLock && gpuReady() && dmaSafe()) {
+            IOLockLock(gpuLock);
+            q->scanoutPhys = gSeq;
+            q->srcBytes = gpuRetiredLocked();
+            IOLockUnlock(gpuLock);
+            q->status = kIOReturnSuccess;
+        }
+        return kIOReturnSuccess;
+    }
     if (fn && (fn->isEqualTo(PHX_DC_FN_SETUP) || fn->isEqualTo(PHX_DC_FN_COPY))) {
         PhxDisplayCopyRequest *q = static_cast<PhxDisplayCopyRequest *>(p1);
         if (!q || q->version != PHX_DC_ABI_VERSION)

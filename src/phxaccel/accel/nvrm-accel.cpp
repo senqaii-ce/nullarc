@@ -1175,7 +1175,7 @@ static SInt64 gCntIopGap[4], gIopPhaseUsSum;
 // same session (debug.phx_dc_selftest). A frame whose producer did not finish is skipped; a GPU copy whose fence is
 // uncertain (timeout) locks the scan-out: no CPU copy may write where the GPU might still write.
 static int gIopGpu = 0;   // debug.nvaccel_iop_gpu
-static SInt64 gCntIopGpuCopies, gCntIopCpuCopies, gCntIopGpuRefused, gCntIopNotReadySkip, gCntIopLockedSkip;
+static SInt64 gCntIopGpuCopies, gCntIopCpuCopies, gCntIopGpuRefused, gCntIopNotReadySkip, gCntIopLockedSkip, gCntIopDrainSkip;
 static volatile SInt32 gIopGpuSetup;   // 0 not yet, 1 ready, 2 refused for this boot
 // every CPU or GPU write into the scan-out holds the writers' lock; after an uncertain GPU copy none is let in (orch-122)
 struct NVIopWriterLock {
@@ -1272,6 +1272,7 @@ static void nvAccelSurfScanoutSync(IOSurface *s);
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static bool nvSurfWaitReady(unsigned int id);
+static bool nvSurfDrained(NVAccel *a);
 static void nvAccelIopHome(IOService *fb, unsigned head);
 static IOService *nvAccelPhxBringup(NVAccel *a)
 {
@@ -1373,6 +1374,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         // Such a frame now keeps the previous picture on the panel instead.
         flt.phase(phxflt::kIopCopy | 1); // waiting for the surface's GPU work
         // a copied frame is read here, so its GPU work must be done first; if it is not, the frame is skipped (orch-121)
+        if (!nvSurfDrained(a)) { OSAddAtomic64(1, &gCntIopDrainSkip); return kIOReturnSuccess; }
         if (!nvSurfWaitReady(s->getSurfaceID())) { OSAddAtomic64(1, &gCntIopNotReadySkip); return kIOReturnSuccess; }
         if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
         const unsigned fmt = s->getPixelFormat();
@@ -1663,11 +1665,21 @@ static unsigned int gSurfPendSeq;
 static int gSurfPendPid;      // the WindowServer whose marks the table holds
 static int gSurfUntracked;    // 1: a pending mark of this WindowServer found the table full
 static IOLock *gSurfPendLock;
-static IOLock *nvSurfLock()
+// orch-124: made once when the accelerator installs its sysctls, before any mark can arrive; without it the marks are
+// refused (WindowServer then waits for its own composites) and no frame is taken for ready
+static IOLock *nvSurfLock() { return gSurfPendLock; }
+static void nvSurfInit()
 {
-    if (!gSurfPendLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSurfPendLock)) IOLockFree(l); }
-    return gSurfPendLock;
+    if (!gSurfPendLock) gSurfPendLock = IOLockAlloc();
+    if (!gSurfPendLock) { gSurfGpuOn = 0; ALOG("surface marks: no lock; the kernel takes no marks this boot"); }
 }
+// orch-124: a new WindowServer whose predecessor left marks (pending, or lost to a full table) does not prove that
+// predecessor's GPU work finished: its contexts can be quarantined with work in flight. Until PhxBringup reports
+// everything issued at that point retired, the panel copy skips every frame.
+static int gSurfDrain;                 // 1: waiting for the old WindowServer's GPU work
+static unsigned gSurfDrainGen;         // bumped by each such change
+static bool gSurfDrainHave;            // gSurfDrainSeq taken
+static uint64_t gSurfDrainSeq;         // the last sequence issued when the wait began
 static void nvSurfMark(unsigned int id, bool pending, int pid)
 {
     IOLock *l = nvSurfLock();
@@ -1675,8 +1687,10 @@ static void nvSurfMark(unsigned int id, bool pending, int pid)
     IOLockLock(l);
     bool wake = false, lost = false;
     if (pending && pid != gSurfPendPid) {
+        bool left = gSurfUntracked != 0;
         for (unsigned i = 0; i < kSurfSlots; i++)
-            if (gSurfPend[i].id) { gSurfPend[i].id = 0; wake = true; }
+            if (gSurfPend[i].id) { gSurfPend[i].id = 0; wake = true; left = true; }
+        if (left) { gSurfDrain = 1; gSurfDrainHave = false; gSurfDrainGen++; }
         gSurfPendPid = pid;
         gSurfUntracked = 0;
     }
@@ -1701,7 +1715,8 @@ static void nvSurfMark(unsigned int id, bool pending, int pid)
 static bool nvSurfWaitReady(unsigned int id)
 {
     IOLock *l = gSurfPendLock;
-    if (!l || !id || !gSurfGpuOn) return true;   // switched off: marks left from before never hold a swap
+    if (!id || !gSurfGpuOn) return true;   // switched off: marks left from before never hold a swap
+    if (!l) return false;                  // orch-124: on without a lock: nothing is known, the frame is not ready
     uint64_t start = mach_absolute_time(), deadline = 0;
     clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
     bool waited = false, ready = true;
@@ -1729,6 +1744,31 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_on, CTLFLAG_RW | CTLFLAG_LOCKED
 NVACCEL_CNT(nvaccel_surface_gpu_marks,    gCntSurfMarks,    "pending/ready marks from WindowServer");
 NVACCEL_CNT(nvaccel_surface_gpu_waits,    gCntSurfWaits,    "swaps that waited here for their composite to finish");
 NVACCEL_CNT(nvaccel_surface_gpu_timeouts, gCntSurfTimeouts, "swaps whose composite did not finish within 100 ms");
+// Called without the marks' lock held across PhxBringup: the state is read, PhxBringup asked, and the answer applied only
+// if no newer change came in between. The first answer fixes the sequence to wait for; done when it has retired.
+static bool nvSurfDrained(NVAccel *a)
+{
+    IOLock *l = gSurfPendLock;
+    if (!l) return !gSurfGpuOn;
+    IOLockLock(l);
+    const int drain = gSurfDrain; const unsigned gen = gSurfDrainGen;
+    IOLockUnlock(l);
+    if (!drain) return true;
+    IOService *pb = a ? nvAccelPhxBringup(a) : nullptr;
+    PhxDisplayCopyRequest r; bzero(&r, sizeof r); r.version = PHX_DC_ABI_VERSION;
+    if (!pb || nvAccelDcCall(pb, PHX_DC_FN_SEQ, &r) != kIOReturnSuccess) return false;
+    bool done = false;
+    IOLockLock(l);
+    if (!gSurfDrain) done = true;
+    else if (gSurfDrainGen == gen) {
+        if (!gSurfDrainHave) { gSurfDrainHave = true; gSurfDrainSeq = r.scanoutPhys; }
+        if (r.srcBytes >= gSurfDrainSeq) { gSurfDrain = 0; done = true; }
+    }
+    IOLockUnlock(l);
+    if (done) ALOG("surface marks: the previous WindowServer's GPU work has retired; panel frames resume");
+    return done;
+}
+NVACCEL_CNT(nvaccel_iop_drain_skip, gCntIopDrainSkip, "frames skipped while a dead WindowServer's GPU work was not known retired");
 NVACCEL_CNT(nvaccel_surface_gpu_overflow, gCntSurfOverflow, "pending marks that found the table full (untracked: frames skipped)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfWaitMaxUs, 0, "longest swap wait for a composite, us");
 static SInt64 gCntIopAsync, gCntIopAsyncRefused, gCntIopAsyncDrop;
@@ -1753,6 +1793,7 @@ SYSCTL_PROC(_debug, OID_AUTO, nvaccel_crc, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LO
 static bool gSysctlInstalled = false;
 static void nvaccelInstallSysctl(void)
 {
+    nvSurfInit();
     if (gSysctlInstalled) return;
 #if defined(NMX_ACCEL) && !defined(PHX_FB)
     // only this one: the NVIDIA accelerator may be loaded too, and owns the debug.nvaccel* names
@@ -1803,7 +1844,7 @@ static void nvaccelInstallSysctl(void)
     { extern struct sysctl_oid sysctl__debug_nvaccel_svdiag; sysctl_register_oid(&sysctl__debug_nvaccel_svdiag); }
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu);    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_on);
     sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_marks); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_waits);
-    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_overflow); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_timeouts); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_overflow); sysctl_register_oid(&sysctl__debug_nvaccel_iop_drain_skip); sysctl_register_oid(&sysctl__debug_nvaccel_surface_gpu_wait_max_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_refused); sysctl_register_oid(&sysctl__debug_nvaccel_iop_async_drop);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_late);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_maps); sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_busy_evict);
@@ -2009,7 +2050,7 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
 // WindowServer sandbox denies sysctl writes. Only WindowServer's own marks are taken, so no other process can hold a swap.
 static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
 {
-    if (!gSurfGpuOn) return NVRM_SS_OFF;
+    if (!gSurfGpuOn || !gSurfPendLock) return NVRM_SS_OFF;
     char nm[32] = { 0 };
     proc_selfname(nm, sizeof nm);
     if (strcmp(nm, "WindowServer")) return NVRM_SS_OFF;

@@ -172,6 +172,8 @@ public:
         if (unsafeAfterSubmit) safe = false;
         return 0;
     }
+    IOLock *gpuLock = IOLockAlloc();
+    uint64_t gpuRetiredLocked() { assert(gpuLock->depth == 1); return retired; }
     uint64_t gpuRetired() {
         if (!never && ++polls > retireAfterPolls) retired = gSeq;
         return retired; }
@@ -325,6 +327,15 @@ int main() {
         assert(p.displayCopy(f, 7680ull * 1200, 7680, 1920, 1200) == kIOReturnNotReady && !p.maps.count(phxdc::kSrcVa));
         assert(evlog.size() == 2 && evlog[0].what == 'M' && evlog[1].what == 'U');
         assert(f->retains == 1 && f->completes == 1 && f->releases == 1); ++cases; }
+    {   // orch-124: the GPU's progress for PhxAccel: issued and retired under gpuLock; not ready when DMA is stopped
+        reset(); PhxBringup p; OSSymbol seq{PHX_DC_FN_SEQ};
+        p.gSeq = 77; p.retired = 70;
+        PhxDisplayCopyRequest q{}; q.version = PHX_DC_ABI_VERSION;
+        assert(p.callPlatformFunction(&seq, false, &q, nullptr, nullptr, nullptr) == 0 && q.status == 0);
+        assert(q.scanoutPhys == 77 && q.srcBytes == 70 && p.gpuLock->depth == 0);
+        p.safe = false; q.status = 0;
+        assert(p.callPlatformFunction(&seq, false, &q, nullptr, nullptr, nullptr) == 0 && q.status == (unsigned)kIOReturnNotReady);
+        q.version = 9; assert(p.callPlatformFunction(&seq, false, &q, nullptr, nullptr, nullptr) == kIOReturnBadArgument); ++cases; }
     {   // the platform-function entry
         reset(); PhxBringup p; OSSymbol setup{PHX_DC_FN_SETUP}, copy{PHX_DC_FN_COPY}, other{"somethingElse"};
         assert(p.dcRunSelfTest() == 0);
