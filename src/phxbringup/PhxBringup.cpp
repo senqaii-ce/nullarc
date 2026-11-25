@@ -450,7 +450,8 @@ public:
     void failDma(uint32_t handle, const char *reason);
     IOReturn vmMap(uint32_t vmid, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size, uint32_t pageFlags);
     IOReturn vmUnmap(uint32_t vmid, uint64_t va, uint64_t size);
-    IOReturn gpuSubmit(uint32_t vmid, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seq);
+    IOReturn gpuSubmit(uint32_t vmid, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seq,
+                       bool memSync = false);
     uint64_t gpuRetired() const;
     const phx_topology *capturedTopology() const { return topology; }
     IOReturn setPowerState(unsigned long ordinal, IOService *whichDevice) override;
@@ -2680,10 +2681,15 @@ uint64_t PhxBringup::gpuRetiredLocked() const {
     return r;
 }
 
-IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seqOut) {
+// orch-115 (roadmap 1b): amdgpu's gfx_v11_0_emit_mem_sync, put before a job's IBs when its first IB asks for
+// AMDGPU_IB_FLAG_EMIT_MEM_SYNC (amdgpu_ib.c): ACQUIRE_MEM over the whole range, GCR_CNTL GL2_INV | GL2_WB | GLM_INV |
+// GLM_WB | GL1_INV | GLV_INV | GLK_INV | GLI_INV (bits 14, 15, 5, 4, 9, 8, 7, 0; mesboot ran 0xC000 = GL2_INV | GL2_WB).
+IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seqOut,
+                               bool memSync) {
+    static constexpr uint32_t kAcquireMemGcr = 0x0000C3B1u, kMemSyncDw = 8;
     if (!gpuLock)
         return kIOReturnNotReady;
-    const uint32_t need = n * 4 + 8;
+    const uint32_t need = n * 4 + 8 + (memSync ? kMemSyncDw : 0);
     IOLockLock(gpuLock);
     uint64_t waitStart = fltNs();
     GpuQueue *qp = nullptr;
@@ -2753,6 +2759,16 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     // One scope for the packet batch, not a barrier/recorder write per dword.
     const unsigned ringRecord = fltBegin(q.ringOff, 5);
     uint32_t k = 0;
+    if (memSync) {
+        ringPut(q, k++, 0xC0065800);                               // ACQUIRE_MEM (gfx_v11_0_emit_mem_sync)
+        ringPut(q, k++, 0);                                        // CP_COHER_CNTL
+        ringPut(q, k++, 0xFFFFFFFF);                               // CP_COHER_SIZE
+        ringPut(q, k++, 0x00FFFFFF);                               // CP_COHER_SIZE_HI
+        ringPut(q, k++, 0);                                        // CP_COHER_BASE
+        ringPut(q, k++, 0);                                        // CP_COHER_BASE_HI
+        ringPut(q, k++, 0x0000000A);                               // POLL_INTERVAL
+        ringPut(q, k++, kAcquireMemGcr);                           // GCR_CNTL
+    }
     for (uint32_t i = 0; i < n; i++) {
         ringPut(q, k++, 0xC0023F00);                               // INDIRECT_BUFFER
         // the CP wants the canonical (sign-extended) address: an upper-half IB (bit 47, where RADV puts them) with a
@@ -4316,11 +4332,11 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
             return kIOReturnBadArgument;
         if (!vaCanonical(ib.va_start) || (ib.va_start & 3))
             return kIOReturnBadArgument;
-        if (ib.flags & (PHX_AMDGPU_IB_FLAG_CE | PHX_AMDGPU_IB_FLAG_RESET_GDS_MAX_WAVE_ID | PHX_AMDGPU_IB_FLAGS_SECURE |
-                        PHX_AMDGPU_IB_FLAG_EMIT_MEM_SYNC))
+        if (ib.flags & (PHX_AMDGPU_IB_FLAG_CE | PHX_AMDGPU_IB_FLAG_RESET_GDS_MAX_WAVE_ID | PHX_AMDGPU_IB_FLAGS_SECURE))
             return kIOReturnUnsupported;
+        // EMIT_MEM_SYNC (orch-115): as amdgpu, the first IB's request puts a cache sync before the job's IBs
         if (ib.flags & ~static_cast<uint32_t>(PHX_AMDGPU_IB_FLAG_PREAMBLE | PHX_AMDGPU_IB_FLAG_PREEMPT |
-                                              PHX_AMDGPU_IB_FLAG_TC_WB_NOT_INVALIDATE))
+                                              PHX_AMDGPU_IB_FLAG_TC_WB_NOT_INVALIDATE | PHX_AMDGPU_IB_FLAG_EMIT_MEM_SYNC))
             return kIOReturnBadArgument;
         if (!ibCovered(ib.va_start, ib.ib_bytes))
             return kIOReturnBadArgument;
@@ -4374,7 +4390,8 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
         bcopy(in + sizeof(h), &ib0, sizeof(ib0));
         if (!ensureVmid())
             return kIOReturnNoResources;
-        const IOReturn r = owner->gpuSubmit(vmid, ib0.ip_type == PHX_AMDGPU_HW_IP_GFX, va, dw, h.num_ibs, &seq);
+        const IOReturn r = owner->gpuSubmit(vmid, ib0.ip_type == PHX_AMDGPU_HW_IP_GFX, va, dw, h.num_ibs, &seq,
+                                            (ib0.flags & PHX_AMDGPU_IB_FLAG_EMIT_MEM_SYNC) != 0);
         if (r != kIOReturnSuccess)
             return r;
         lastSeq = seq;

@@ -131,7 +131,7 @@ QUEUE_TYPE
  QUEUE_FENCE_DECL
  uint64_t gpuRetired() const;
  uint64_t gpuRetiredLocked() const;
- IOReturn gpuSubmit(uint32_t,bool,const uint64_t*,const uint32_t*,uint32_t,uint64_t*);
+ IOReturn gpuSubmit(uint32_t,bool,const uint64_t*,const uint32_t*,uint32_t,uint64_t*,bool memSync=false);
  void hangCheck();
 };
 '''.replace('QUEUE_TYPE', SOURCE[queue_start:queue_end]).replace('FENCE_EVENTS', fence_events).replace('QUEUE_FENCE_DECL', fence_decl)
@@ -364,10 +364,35 @@ int main(){unsigned cases=0;
   assert(!p.faultVerified&&p.faultLost==1&&gVmFaultRefused==before+1);
   assert(submit(p,1,&seq)==kIOReturnNotReady&&p.faultLost==1);   // stays refused, counted once as lost
   p.defLo=p.wantLo;p.faultVerified=true;assert(submit(p,1,&seq)==0&&seq==2);++cases;}   // the tick applied it again
+ // orch-115 (roadmap 1b): EMIT_MEM_SYNC puts amdgpu's ACQUIRE_MEM before the IBs, on both queues, and only then;
+ // every packet in order, and the ring advances by exactly the words written (the `need` the space check used)
+ for(unsigned qi=0;qi<2;qi++)for(int sync=0;sync<2;sync++)for(uint32_t nib:{1u,3u}){
+  reset();PhxBringup p;twoQueues(p);
+  const uint64_t va[3]={0x100000,0x800000000100ull,0x200040};const uint32_t dw[3]={8,16,24};uint64_t seq=0;
+  auto &q=p.gq[qi];const uint64_t w0=q.wptr;
+  assert(p.gpuSubmit(1,qi==1,va,dw,nib,&seq,sync!=0)==0&&seq==1);
+  const uint32_t vmid=p.vm[0].hw;assert(vmid>=8);
+  const uint32_t *r=reinterpret_cast<const uint32_t*>(p.aperture.bytes+q.ringOff);
+  std::vector<uint32_t> want;
+  if(sync)want={0xC0065800u,0,0xFFFFFFFFu,0x00FFFFFFu,0,0,0x0Au,0xC3B1u};
+  for(uint32_t i=0;i<nib;i++){
+   const uint64_t cva=(va[i]&(1ull<<47))?(va[i]|0xFFFF000000000000ull):va[i];
+   want.push_back(0xC0023F00u);want.push_back(uint32_t(cva)&~3u);want.push_back(uint32_t(cva>>32));
+   want.push_back(dw[i]|(qi==1?0u:(1u<<23))|(vmid<<24));
+  }
+  want.push_back(0xC0064900u);want.push_back(0x06603514u);
+  for(size_t i=0;i<want.size();i++)assert(r[(w0+i)&(q.ringDw-1)]==want[i]&&"orch-115: ring words or their order");
+  assert(q.wptr-w0==nib*4+8+(sync?8u:0u)&&"orch-115: the ring advanced by other than the words the space check reserved");
+  ++cases;}
  printf("%u submission contention/state scenarios passed (production methods, real threads, fake hardware).\n",cases);
 }
 '''
 
+# orch-115: doSubmit accepts EMIT_MEM_SYNC and passes the first IB's request to gpuSubmit (amdgpu_ib.c looks at ibs[0])
+_ds = SOURCE[SOURCE.index('IOReturn IOAccelPhxNativeClient::doSubmit('):]
+_ds = _ds[:_ds.index('\n}\n')]
+assert 'PHX_AMDGPU_IB_FLAG_EMIT_MEM_SYNC))\n            return kIOReturnUnsupported' not in _ds, 'doSubmit refuses EMIT_MEM_SYNC'
+assert '(ib0.flags & PHX_AMDGPU_IB_FLAG_EMIT_MEM_SYNC) != 0);' in _ds, "doSubmit does not pass the first IB's EMIT_MEM_SYNC"
 methods = ['uint32_t PhxBringup::vmBind(', 'void PhxBringup::ringPut(',
            'uint64_t PhxBringup::queueFence(', 'uint64_t PhxBringup::gpuRetired(',
            'IOReturn PhxBringup::gpuSubmit(', 'void PhxBringup::hangCheck(']
