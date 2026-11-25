@@ -82,8 +82,12 @@ def source_checks():
     if len(rets) != 3 or 'gIopWriters.end(false);' not in rets[1] or 'nvSurfStillClear' not in rets[1]:
         bad.append('another exit between begin() and end() would leave the writers held')
     c = NV[NV.index('if (!gIopWriters.begin()) { NVFLIPWHY('):]
+    recheck = c.split('\n')[1]   # orch-126: the generation recheck, which releases the writers before it returns
+    if not recheck.strip().startswith('if (!nvSurfStillClear(drainGen)) { gIopWriters.end(false);') or 'return false;' not in recheck:
+        bad.append('the old CPU copy path does not recheck the WindowServer generation right after taking the writers')
+    c = c[c.index('\n', c.index('\n') + 1):]
     c = c[:c.index('gIopWriters.end(false);')]
-    if 'return' in c[c.index('\n'):] or 'dp[x] = sp[x];' not in c:
+    if 'return' in c or 'dp[x] = sp[x];' not in c:
         bad.append('the old CPU copy path does not hold the writers around its stores')
     if 'OSAddAtomic64(1, &gCntIopCpuCopies);' not in c:
         bad.append('the old CPU copy path does not count its frames as CPU copies')
