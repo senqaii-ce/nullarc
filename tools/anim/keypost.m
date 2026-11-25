@@ -1,7 +1,7 @@
 // Key-to-panel latency, the key side (orch-90): posts one letter key at a time to a running app (Terminal.app) as a
 // keyboard would (CGEvent key down/up to that process) and prints the moment of each post on the mach clock, which
-// tools/iosurf/scanlat samples the panel against. Before every key it checks that the frontmost window on screen is
-// the app's test window (its left edge and width), and stops otherwise (no keys into any other window).
+// tools/iosurf/scanlat samples the panel against. Before every key it checks that the app is the active one and that
+// the frontmost window on screen is its test window (left edge and width), and stops otherwise (no keys elsewhere).
 // Needs the Accessibility permission of the app it runs from (Terminal). Letters only: no Return, no control keys.
 // Build: clang -fobjc-arc -framework Cocoa -framework ApplicationServices keypost.m -o keypost
 // Usage: keypost <pid> <win_x> <win_width> <keys> <interval_ms>   "key <i> <mach_ns>" per key, "stop <why>" on refusal
@@ -22,6 +22,11 @@ static uint64_t now_ns(void)
 // Terminal answers late) must belong to `pid` and have the test window's left edge and width.
 static BOOL focused_is_ours(pid_t pid, int x, int w, char *why, size_t whylen)
 {
+    // the app must also be the active one (its key window gets the keys): NSWorkspace learns that only through its
+    // notifications, so let this tool's run loop take them first
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    const pid_t active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    if (active != pid) { snprintf(why, whylen, "active app pid %d", (int)active); return NO; }
     NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly |
                                                                  kCGWindowListExcludeDesktopElements, kCGNullWindowID));
     for (NSDictionary *win in list) {

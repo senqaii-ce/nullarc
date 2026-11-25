@@ -73,6 +73,7 @@ class DesktopOnceTests(unittest.TestCase):
   self.assertEqual(self.run_script().returncode,0)
   self.assertFalse((self.g/'phxboot-desktop-once').exists());self.assertTrue((self.g/'phxboot-off').exists())
   self.assertIn('!WindowServer',(self.r/'allow').read_text());self.assertNotIn('*',(self.r/'allow').read_text())
+  self.assertNotIn('Terminal',(self.r/'allow').read_text())       # a one-boot test stays WindowServer only (orch-96)
   self.assertIn('debug.nvaccel_iop_sse=0',self.calls());self.assertNotIn('nvram phxfb-boot=1',self.calls())
   first=self.calls().count('GPU ');self.run_script(once=False);self.assertEqual(self.calls().count('GPU '),first)
   self.assertIn('-WindowServer',(self.r/'allow').read_text())

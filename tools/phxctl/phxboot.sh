@@ -56,6 +56,9 @@ panel_reboot() {
 }
 apps_only() { printf '# phxboot: Metal for the built-in test tools only\n-WindowServer\n' > "$ALLOW"; }
 desktop_only() { printf '# phxboot: one-boot compositor test; built-in probes also allowed\n!WindowServer\n' > "$ALLOW"; }
+# the everyday accelerated desktop: WindowServer and Terminal (orch-96: CoreAnimation's software path made Terminal's
+# letters reach the panel 3-5 s late under a TUI's output, p95 4820 ms; with Metal 51 ms), both only while armed
+daily_list() { printf '# phxboot: everyday accelerated desktop\n!WindowServer\n!Terminal\n' > "$ALLOW"; }
 # every process gets the Metal device; WindowServer too once the accelerator is armed (NullMoth's own default list).
 # Denied ("-name", before "*"): the background neural-network users. mediaanalysisd (Photos analysis, which starts by
 # itself on an idle Mac on power) ran Espresso convolution kernels and hung the GPU within seconds (2026-10-21), and
@@ -292,7 +295,8 @@ if [ $M2 = 1 ]; then
     if [ "$DAILY" = 1 ] && [ "$(sysctl -n debug.phxfb_alias 2>/dev/null)" != 0 ]; then
         m2_fail "everyday desktop lost the BAR copy path"
     fi
-    if [ "$STRICT" = 1 ]; then desktop_only || m2_fail "cannot set compositor allow list"
+    if [ "$DAILY" = 1 ]; then daily_list || m2_fail "cannot set the everyday allow list"
+    elif [ "$STRICT" = 1 ]; then desktop_only || m2_fail "cannot set compositor allow list"
     else all_apps "; WindowServer composites on the 780M (armed only)" '!WindowServer'; fi
     # WindowServer's process starts early but opens the panel only once GPUWrangler publishes the GPU, which the busy
     # hold delays. A panel opened before the arming (the hold timed out) stays black, and a restarted WindowServer then

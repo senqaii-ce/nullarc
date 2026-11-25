@@ -142,8 +142,8 @@ class DailyBootTests(unittest.TestCase):
                         'debug.nvaccel_iop_vsync=1', 'debug.nvaccel_surface_gpu_on=1', 'debug.phxfb_alias=0'):
             self.assertIn(setting, c)
         self.assertNotIn('nvaccel_iop_async=0', c)                       # the test experiment file is not read
-        self.assertIn('!WindowServer', (self.r / 'allow').read_text())
-        self.assertNotIn('*', (self.r / 'allow').read_text())            # Metal for WindowServer only
+        allow = [l for l in (self.r / 'allow').read_text().splitlines() if l and not l.startswith('#')]
+        self.assertEqual(allow, ['!WindowServer', '!Terminal'])        # WindowServer and Terminal, armed only (orch-96)
         self.assertNotIn('nvram phxfb-boot=1', c)                        # phxboot never re-arms
         self.assertNotIn('perl', c)                                      # no time limit
         self.assertNotIn('shutdown', c)
