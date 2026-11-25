@@ -1494,11 +1494,13 @@ void PhxBringup::vmFaultVerify() {
 void PhxBringup::vmFaultCheck() {
     if (!mmio || !gpuLock)
         return;
-    // orch-110: the status read and its clear strobe are serialized with the fault setup and with sleep (gpuLock), on a
-    // GPU powered and ready as seen under that lock. The owner lookup and the walk below take their own locks.
-    uint32_t st = 0, lo = 0, hi = 0;
+    // orch-110/111: the status read and its clear strobe are serialized with the fault setup and with sleep (gpuLock),
+    // on a GPU powered, ready and DMA-safe as seen under that lock (after a DMA stop the latched fault stays for the
+    // evidence). The VMID's owner is taken under the same lock, so a later rebind cannot pass the fault to another
+    // client. The owner's mappings and the walk below take their own locks.
+    uint32_t st = 0, lo = 0, hi = 0, ctx = 0;
     IOLockLock(gpuLock);
-    if (!suspended && !isSleeping && gpuReadyLocked()) {
+    if (!suspended && !isSleeping && gpuReadyLocked() && dmaSafe()) {
         GfxGuard awake(this);
         st = rreg(kRegFaultStatus);
         if (st) {
@@ -1507,6 +1509,7 @@ void PhxBringup::vmFaultCheck() {
             const uint32_t cntl = rreg(kRegFaultCntl);
             wreg(kRegFaultCntl, cntl | 1u);                    // CLEAR_PROTECTION_FAULT_STATUS_ADDR
             wreg(kRegFaultCntl, cntl & ~1u);
+            ctx = hwVmidCtx((st >> 20) & 0xf);
         }
     }
     IOLockUnlock(gpuLock);
@@ -1516,7 +1519,6 @@ void PhxBringup::vmFaultCheck() {
     const uint64_t va = (static_cast<uint64_t>(hi & 0xf) << 44) | (static_cast<uint64_t>(lo) << 12);
     char who[256];
     uint64_t rec[3] = {0, 0, 0};
-    const uint32_t ctx = hwVmidCtx(vmid);
     if (ctx)
         phxFaultOwner(ctx, va, who, sizeof(who), rec);
     else
