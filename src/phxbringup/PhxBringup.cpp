@@ -459,6 +459,11 @@ public:
     // recorded with the process and mapping it belongs to (vmFaultSetup after a bring-up, vmFaultCheck from the tick)
     void vmFaultSetup();
     void vmFaultCheck();
+    // orch-109: the fault setup as read back from the hardware. Work is accepted only while it is verified.
+    enum : uint32_t { kFaultUnverified = 0, kFaultRedirect = 1, kFaultStop = 2 };
+    bool faultModeVerified() const { return faultMode != kFaultUnverified; }
+    bool faultRegsHold() const;
+    void vmFaultVerify();
     uint32_t hwVmidCtx(uint32_t vmid) const {
         return vmid >= 8 && vmid < 16 ? hwv[vmid - 8].ctx : 0;
     }
@@ -466,6 +471,8 @@ public:
 private:
     IOBufferMemoryDescriptor *faultPage{nullptr};
     uint64_t faultPagePhys{0};
+    uint32_t faultMode{kFaultUnverified};          // gpuLock held to change it
+    uint32_t faultDefLo{0}, faultDefHi{0}, faultCntl{0};   // the values verified by the last setup
     uint32_t rreg(uint32_t reg) const;
     void wreg(uint32_t reg, uint32_t value) const;
     uint32_t smuPoll() const;
@@ -1381,27 +1388,100 @@ void IOAccelPhxNativeClient::faultDescribe(uint64_t va, char *out, size_t n, uin
     IOLockUnlock(lock);
 }
 
-// After every bring-up (adoption of the first queue): point the fault default address at our page, then redirect.
+// After every bring-up (adoption of the first queue, gpuLock held): point the fault default address at a page of our own,
+// then choose redirect or stop-on-fault, and believe only what reads back (orch-109). The default address matters in
+// both modes: the contexts' *_ENABLE_DEFAULT bits (VM_CONTEXT_CNTL 0x01fffe07) send faulting accesses there too, and
+// until this runs it still holds the bring-up's value, a page of Linux's that is a random page under macOS. Without a
+// full, aligned, wired page of ours, or when a register does not read back what was written, faultMode stays
+// unverified and gpuSubmit refuses work: a GPU fault must never write into a page we do not own.
+static constexpr uint32_t kFaultCntlRedirect = 0x3ffffffc, kFaultCntlStop = 0x2;
+static volatile SInt32 gVmFaultMode = 0, gVmFaultSetupFails = 0, gVmFaultRegsLost = 0, gVmFaultRefused = 0;
+SYSCTL_INT(_debug, OID_AUTO, phx_vm_fault_mode, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gVmFaultMode, 0,
+           "GPUVM fault handling as read back: 0 unverified (no GPU work accepted), 1 redirect to our page, 2 stop");
+SYSCTL_INT(_debug, OID_AUTO, phx_vm_fault_setup_fails, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gVmFaultSetupFails, 0,
+           "fault setups that could not be verified (no page, or a register that did not read back)");
+SYSCTL_INT(_debug, OID_AUTO, phx_vm_fault_regs_lost, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gVmFaultRegsLost, 0,
+           "times the verified fault registers were found changed (re-applied)");
+SYSCTL_INT(_debug, OID_AUTO, phx_vm_fault_refused, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gVmFaultRefused, 0,
+           "submissions refused while the fault setup was unverified");
 void PhxBringup::vmFaultSetup() {
-    if (!gVmFaultRedirect || !mmio)
+    faultMode = kFaultUnverified;
+    gVmFaultMode = 0;
+    if (!mmio)
         return;
     if (!faultPage) {
-        faultPage = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        IOBufferMemoryDescriptor *page = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4096, 0x000000FFFFFFF000ull);
-        if (!faultPage || faultPage->prepare() != kIOReturnSuccess) {
-            if (faultPage) { faultPage->release(); faultPage = nullptr; }
-            IOLog("PhxBringup: vm fault: no dummy page, the GPU keeps stopping on faults\n");
+        const bool prepared = page && page->prepare() == kIOReturnSuccess;
+        IOByteCount segLen = 0;
+        const addr64_t pa = prepared ? page->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone) : 0;
+        if (!pa || segLen < 4096 || (pa & 4095) || (pa >> 40) || !page->getBytesNoCopy()) {
+            if (prepared)
+                page->complete();
+            if (page)
+                page->release();
+            OSIncrementAtomic(&gVmFaultSetupFails);
+            IOLog("PhxBringup: vm fault: no full aligned page of our own (pa 0x%llx, segment %llu): GPU work refused\n",
+                  static_cast<unsigned long long>(pa), static_cast<unsigned long long>(segLen));
             return;
         }
-        bzero(faultPage->getBytesNoCopy(), 4096);
-        faultPagePhys = faultPage->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+        bzero(page->getBytesNoCopy(), 4096);
+        faultPage = page;
+        faultPagePhys = pa;
     }
+    const uint32_t lo = static_cast<uint32_t>(faultPagePhys >> 12), hi = static_cast<uint32_t>(faultPagePhys >> 44);
+    const uint32_t want = gVmFaultRedirect ? kFaultCntlRedirect : kFaultCntlStop;
     GfxGuard awake(this);
-    wreg(kRegFaultDefLo, static_cast<uint32_t>(faultPagePhys >> 12));
-    wreg(kRegFaultDefHi, static_cast<uint32_t>(faultPagePhys >> 44));
-    wreg(kRegFaultCntl, 0x3ffffffc);
-    IOLog("PhxBringup: vm fault: redirect to dummy page 0x%llx (CNTL 0x%x)\n",
-          static_cast<unsigned long long>(faultPagePhys), rreg(kRegFaultCntl));
+    wreg(kRegFaultDefLo, lo);
+    wreg(kRegFaultDefHi, hi);
+    const uint32_t gotLo = rreg(kRegFaultDefLo), gotHi = rreg(kRegFaultDefHi);
+    if (gotLo != lo || gotHi != hi) {
+        wreg(kRegFaultCntl, kFaultCntlStop);
+        OSIncrementAtomic(&gVmFaultSetupFails);
+        IOLog("PhxBringup: vm fault: default address reads back 0x%x:%08x, wrote 0x%x:%08x: GPU work refused\n",
+              gotHi, gotLo, hi, lo);
+        return;
+    }
+    wreg(kRegFaultCntl, want);
+    const uint32_t gotCntl = rreg(kRegFaultCntl);
+    if (gotCntl != want) {
+        OSIncrementAtomic(&gVmFaultSetupFails);
+        IOLog("PhxBringup: vm fault: CNTL reads back 0x%x, wrote 0x%x: GPU work refused\n", gotCntl, want);
+        return;
+    }
+    faultDefLo = lo;
+    faultDefHi = hi;
+    faultCntl = want;
+    faultMode = gVmFaultRedirect ? kFaultRedirect : kFaultStop;
+    gVmFaultMode = static_cast<SInt32>(faultMode);
+    IOLog("PhxBringup: vm fault: %s, default page 0x%llx (CNTL 0x%x, verified)\n",
+          faultMode == kFaultRedirect ? "redirect" : "stop on fault", static_cast<unsigned long long>(faultPagePhys), gotCntl);
+}
+
+// The verified registers still hold (bit 0 of CNTL is the status-clear strobe vmFaultCheck pulses).
+bool PhxBringup::faultRegsHold() const {
+    GfxGuard awake(this);
+    return rreg(kRegFaultDefLo) == faultDefLo && rreg(kRegFaultDefHi) == faultDefHi &&
+           (rreg(kRegFaultCntl) & ~1u) == faultCntl;
+}
+
+// From the 500 ms tick: a verified setup whose registers changed (a reset the driver did not see) is applied again;
+// an unverified one is tried again. Work stays refused until a setup verifies.
+void PhxBringup::vmFaultVerify() {
+    if (!mmio || !gpuLock || suspended || isSleeping || !gpuReady() || !dmaSafe())
+        return;
+    if (faultModeVerified() && faultRegsHold())
+        return;
+    IOLockLock(gpuLock);
+    if (!suspended && !isSleeping && (!faultModeVerified() || !faultRegsHold())) {
+        if (faultModeVerified()) {
+            OSIncrementAtomic(&gVmFaultRegsLost);
+            fltEvent(kFltEvHang + 11, faultDefLo, faultDefHi, faultCntl);
+            IOLog("PhxBringup: vm fault: registers changed since the verified setup; applying it again\n");
+        }
+        vmFaultSetup();
+    }
+    IOLockUnlock(gpuLock);
 }
 
 // From the 500 ms tick: record a latched fault with its owner, then clear the latch for the next one.
@@ -1784,6 +1864,8 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
         if (gpuLock)
             IOLockLock(gpuLock);
         isSleeping = true;
+        faultMode = kFaultUnverified;   // orch-109: lost with the power; the next adoption verifies it again
+        gVmFaultMode = 0;
         publishGpuStateLocked();
         if (gpuLock)
             IOLockUnlock(gpuLock);
@@ -2590,6 +2672,12 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
             IOLockUnlock(gpuLock);
             return kIOReturnNotReady;
         }
+        // orch-109: no work while the fault setup is unverified (a fault could write to a page we do not own)
+        if (!faultModeVerified()) {
+            IOLockUnlock(gpuLock);
+            OSIncrementAtomic(&gVmFaultRefused);
+            return kIOReturnNotReady;
+        }
         // Re-select after every unlocked wait; adoption/power/context state may have changed.
         qp = gfx ? (gq[1].ready ? &gq[1] : &gq[0]) : (gq[0].ready ? &gq[0] : &gq[1]);
         GpuQueue &q = *qp;
@@ -2698,6 +2786,7 @@ void PhxBringup::hangTick(thread_call_param_t self, thread_call_param_t) {
         if ((++kt & 3) == 0)
             ktextCheck();
     }
+    me->vmFaultVerify();
     me->vmFaultCheck();
     me->hangCheck();
     me->reapQuarantined();

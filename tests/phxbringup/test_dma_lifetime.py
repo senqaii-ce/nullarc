@@ -105,6 +105,7 @@ constexpr int kIOMemoryMapperNone=0;
 static volatile SInt32 gDmaUnsafe, gTlbTimeouts, gMemQuarantined, gMemCloseBusy, gMemDeferred;
 static volatile SInt32 gMemQuarantineTotal, gMemReclaimed;
 static volatile SInt32 gGpuFreezes, gGpuResumes;
+static volatile SInt32 gVmFaultMode;   // orch-109: setPowerState marks the fault setup unverified
 volatile SInt32 gMemDeadMaps, gMemDeadTotal, gMemMapWaits, gMemMapRefused;
 static bool gWdtSuspended;
 static uint64_t gAliveNs;
@@ -197,6 +198,7 @@ public:
  void *gpuLock=reinterpret_cast<void*>(1);
  uint64_t done=0, ptes[8]{};
  bool ready=true, ack=true,isSleeping=false,suspended=false;
+ enum : uint32_t {kFaultUnverified=0};uint32_t faultMode=1;
  bool pmResync=false,gfxOffAllowed=false,gfxPgOn=false;
  char resumeEvent=0;
  void *gfxLock=nullptr;

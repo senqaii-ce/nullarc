@@ -50,6 +50,7 @@ static int OSIncrementAtomic(volatile SInt32 *p) { return (*p)++; }
 static void fltEvent(uint32_t, uint32_t, uint64_t, uint64_t) {}
 static bool gWdtSuspended;
 static uint64_t gAliveNs;
+static volatile SInt32 gVmFaultMode;   // orch-109
 static void wdtStop(const char *) {}
 STATE_BLOCK
 class PhxBringup {
@@ -58,6 +59,8 @@ QUEUE_TYPE
     GpuQueue gq[2]{};
     uint64_t gSeq = 5, retiredAtSleep = 0;
     bool isSleeping = false, suspended = false, pmResync = false;
+    enum : uint32_t { kFaultUnverified = 0 };
+    uint32_t faultMode = 1;   // orch-109: setPowerState marks it unverified
     char resumeEvent = 0;
     IOLock lockObject;
     IOLock *gpuLock = &lockObject, *gfxLock = nullptr;

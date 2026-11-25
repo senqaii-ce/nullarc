@@ -55,6 +55,7 @@ static std::atomic<uint64_t> now{0};
 static std::atomic<unsigned> pollSleeps{0},powerSleeps{0};
 static std::atomic<int> gSubmitWaits{0},gSubmitBusy{0},gFenceRejects{0};
 static int OSIncrementAtomic(std::atomic<int> *p){return (*p)++;}
+static std::atomic<int> gVmFaultRefused{0};   // orch-109: submissions refused while the fault setup is unverified
 static std::function<void()> pollHook;
 static thread_local unsigned gpuDepth=0;
 static thread_local std::function<void()> beforeGpuLock, afterRingWrite, afterBarRead;
@@ -107,6 +108,7 @@ QUEUE_TYPE
  std::vector<unsigned> killedVmids;
  PhxBringup(){gq[0].ready=true;gq[0].ringDw=4096;gq[0].wbOff=20000;gq[0].fenceOff=21000;}
  bool dmaSafe() const{return safe;}
+ bool faultVerified=true;bool faultModeVerified() const{return faultVerified;}   // orch-109
  VmCtx *vmCtx(uint32_t h){return h&&h<=96&&vm[h-1].busy&&!vm[h-1].quarantined&&!vm[h-1].held.active?&vm[h-1]:nullptr;}
  struct GfxGuard {explicit GfxGuard(PhxBringup*){assert(gpuDepth==1);}};
  void wreg(unsigned,unsigned){assert(gpuDepth==1);++registerWrites;}
@@ -346,6 +348,11 @@ int main(){unsigned cases=0;
   for(unsigned i=4;i<8;i++)assert(rejectEvents[i].raw==196+i&&(rejectEvents[i].a&0xff)==1-qi);
   assert(readFence(p,qi,1)==1&&rejectEvents.size()==8&&gFenceRejects==18);++cases;
  }
+ // orch-109: no work while the fault setup is unverified; nothing reaches the ring, the VMID or the registers
+ {reset();PhxBringup p;p.faultVerified=false;const int before=gVmFaultRefused;uint64_t seq=77;
+  assert(submit(p,1,&seq)==kIOReturnNotReady&&seq==77&&p.gSeq==0&&p.binds==0&&p.registerWrites==0);
+  assert(gVmFaultRefused==before+1);
+  p.faultVerified=true;assert(submit(p,1,&seq)==0&&seq==1);++cases;}
  printf("%u submission contention/state scenarios passed (production methods, real threads, fake hardware).\n",cases);
 }
 '''
