@@ -4,6 +4,7 @@
 Never polls MMIO or phx_cppc_dump. The only writes to the driver preserve the
 existing opt-in C6/watchdog policy. Missing counters are null, never zero.
 """
+import re
 import ctypes
 import ctypes.util
 import datetime
@@ -92,6 +93,26 @@ def atomic_evidence(path, data):
     finally:
         os.close(fd)
 
+def ioreg_number(cls, key):
+    """A numeric property of the first registry entry of a class, or None (B-71: phx-fb-phys of PhxBringup)."""
+    try:
+        out = subprocess.run(['/usr/sbin/ioreg', '-r', '-c', cls, '-d', '1', '-w', '0', '-k', key], capture_output=True,
+                             text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r'"%s" = (\d+)' % re.escape(key), out)
+    return int(match.group(1)) if match else None
+
+def flight_header(text):
+    """B-71: whether the previous boot's flight header was valid where this boot read it, from phx_flight_prev."""
+    if text is None:
+        return {'flight_header_valid': None}
+    first = text.splitlines()[0] if text else ''
+    if first.startswith('boot #'):
+        return {'flight_header_valid': True}
+    match = re.search(r'magic (0x[0-9a-fA-F]+)', first)
+    return {'flight_header_valid': False, 'flight_magic': match.group(1) if match else None}
+
 def save_previous(boot, root=EVIDENCE):
     """A daemon restart is not another crash; preserve one record per current boot."""
     directory = root / boot
@@ -100,7 +121,9 @@ def save_previous(boot, root=EVIDENCE):
     ready = all(value is not None for value in values.values())
     path = directory / 'previous.json'
     if ready and not path.exists():
-        atomic_evidence(path, (json.dumps({'observed_in_boot': boot, **values}, indent=2) + '\n').encode())
+        # B-71 (orch-113): the carve-out address this boot read the record from, and whether the header there was valid
+        extra = {'fb_phys': ioreg_number('PhxBringup', 'phx-fb-phys'), **flight_header(values['phx_flight_prev'])}
+        atomic_evidence(path, (json.dumps({'observed_in_boot': boot, **values, **extra}, indent=2) + '\n').encode())
     raw_path = directory / 'flight-prev.bin'
     if not raw_path.exists():
         raw = sysctl_bytes('debug.phx_flight_prev_raw')

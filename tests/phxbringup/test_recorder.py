@@ -22,6 +22,26 @@ class RecorderTests(unittest.TestCase):
                 m.save_previous('BOOT', root)
             self.assertEqual((root / 'BOOT/flight-prev.bin').read_bytes(), b'raw-flight-record')
 
+    def test_previous_records_carveout_and_header(self):
+        """B-71: the record notes where it was read (phx-fb-phys) and whether the header there was valid."""
+        cases = [('boot #4 (wall 1795610570): last heartbeat', {'flight_header_valid': True}),
+                 ('no flight record from the previous boot (magic 0xa90a2553a54a2557)\n',
+                  {'flight_header_valid': False, 'flight_magic': '0xa90a2553a54a2557'})]
+        for text, want in cases:
+            with tempfile.TemporaryDirectory() as tmp, patch.object(m, 'text_value', return_value=text), \
+                    patch.object(m, 'sysctl_bytes', return_value=None), patch.object(m, 'ioreg_number', return_value=13958643712):
+                root = Path(tmp)
+                self.assertTrue(m.save_previous('BOOT', root))
+                record = json.loads((root / 'BOOT/previous.json').read_text())
+                self.assertEqual(record['fb_phys'], 13958643712)
+                for k, v in want.items():
+                    self.assertEqual(record[k], v)
+        out = '  |   "phx-fb-phys" = 13958643712\n'
+        with patch.object(m.subprocess, 'run', return_value=type('R', (), {'stdout': out})()):
+            self.assertEqual(m.ioreg_number('PhxBringup', 'phx-fb-phys'), 13958643712)
+        with patch.object(m.subprocess, 'run', side_effect=OSError):
+            self.assertIsNone(m.ioreg_number('PhxBringup', 'phx-fb-phys'))
+
     def test_missing_is_not_zero(self):
         with patch.object(m, 'sysctl_bytes', return_value=None):
             self.assertIsNone(m.counter('phx_dma_unsafe'))
