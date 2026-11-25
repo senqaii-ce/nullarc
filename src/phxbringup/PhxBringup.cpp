@@ -25,6 +25,8 @@
 
 #include "PhxNativeABI.h"
 #include "phx_late_trap.h"
+#include "phx_display_copy.h"
+#include "phx_display_copy_abi.h"
 #include "../amd/phx_smu_pm.h"
 
 #define PHX_KEXT_BUILD 63u
@@ -456,6 +458,12 @@ public:
     // B-54 late-write trap (phx_late_trap.h): a released driver-only buffer is watched before its pages go back
     bool lateTrapTake(IOMemoryDescriptor *md, uint8_t *kva, uint64_t size, int pid, uint32_t handle);
     void lateTrapSweep(bool force);
+    // B-47 display copy (orch-120, phx_display_copy.h): the GPU copies finished frames into the scan-out
+    IOReturn displayCopySetup(uint64_t scanoutPhys, uint32_t width, uint32_t height, uint32_t pitch);
+    IOReturn displayCopy(IOMemoryDescriptor *src, uint64_t srcBytes, uint32_t srcPitch, uint32_t width, uint32_t height);
+    IOReturn dcRun(uint64_t srcVa, uint32_t srcPitch, uint64_t dstVa, uint32_t dstPitch, uint32_t rowBytes, uint32_t height);
+    bool dcSelfTest();
+    IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
     IOReturn vmMap(uint32_t vmid, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size, uint32_t pageFlags);
     IOReturn vmUnmap(uint32_t vmid, uint64_t va, uint64_t size);
     IOReturn gpuSubmit(uint32_t vmid, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seq,
@@ -479,6 +487,13 @@ public:
     }
 
 private:
+    // display copy state (orch-120): its own GPU context, command buffer and scan-out mapping; dcLock serialises copies
+    uint32_t dcCtx{0};
+    IOBufferMemoryDescriptor *dcIb{nullptr};
+    IOMemoryDescriptor *dcDst{nullptr};
+    IOLock *dcLock{nullptr};
+    uint64_t dcOff{0}, dcBytes{0};
+    uint32_t dcW{0}, dcH{0}, dcPitch{0};
     IOBufferMemoryDescriptor *faultPage{nullptr};
     uint64_t faultPagePhys{0};
     uint32_t faultMode{kFaultUnverified};          // gpuLock held to change it
@@ -1461,6 +1476,220 @@ void PhxBringup::lateTrapSweep(bool force) {
     IOLockUnlock(gLateLock);
 }
 
+// ---- B-47 display copy (orch-120; phx_display_copy.h, phx_display_copy_abi.h) --------------------------------------
+// PhxAccel's display pipe hands each finished WindowServer frame here instead of storing it into the scan-out with the
+// CPU. The copy runs in a GPU context of the driver's own (vmidAlloc): the frame's pages mapped read-only for the time of
+// one copy, the registered scan-out the only writable destination, CP DMA_DATA packets in a command buffer mapped
+// uncached. A copy returns only after its fence; a fence that does not come stops GPU work and keeps the frame's pages.
+static volatile SInt64 gDcCopies, gDcFailures, gDcWaitUsMax;
+static volatile SInt32 gDcState;   // 0 not set up, 1 ready (self-test passed), 2 refused or failed: no retry this boot
+SYSCTL_QUAD(_debug, OID_AUTO, phx_dc_copies, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gDcCopies,
+            "frames the GPU copied into the scan-out (display copy, B-47)");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_dc_failures, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gDcFailures,
+            "display copies refused or failed (the caller copies with the CPU and counts it)");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_dc_wait_us_max, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gDcWaitUsMax,
+            "longest wait for a display copy's fence (us)");
+SYSCTL_INT(_debug, OID_AUTO, phx_dc_state, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gDcState, 0,
+           "display copy: 0 not set up, 1 ready (self-test passed), 2 refused or failed");
+static constexpr uint64_t kDcTimeoutNs = 100000000ull;
+static inline void dcFlush(const void *p) { __asm__ __volatile__("clflush (%0)" ::"r"(p) : "memory"); }   // 100 ms; a 1920x1200 frame takes about a millisecond
+
+// No lock held but dcLock. Builds the job, submits it in the display context and waits for its fence. kIOReturnTimeout:
+// the fence did not come (GPU work is stopped then) or DMA became unsafe while waiting: what the job touches must stay.
+IOReturn PhxBringup::dcRun(uint64_t srcVa, uint32_t srcPitch, uint64_t dstVa, uint32_t dstPitch, uint32_t rowBytes,
+                           uint32_t height) {
+    uint32_t *ib = static_cast<uint32_t *>(dcIb->getBytesNoCopy());
+    const uint32_t dw = phxdc::buildIb(ib, static_cast<uint32_t>(phxdc::kIbBytes / 4), srcVa, srcPitch, dstVa, dstPitch,
+                                       rowBytes, height);
+    if (!dw)
+        return kIOReturnBadArgument;
+    for (uint32_t o = 0; o < dw * 4; o += 64)
+        dcFlush(reinterpret_cast<uint8_t *>(ib) + o);   // the command buffer is mapped uncached for the CP
+    __asm__ __volatile__("mfence" ::: "memory");
+    const uint64_t va = phxdc::kIbVa;
+    uint64_t seq = 0;
+    const IOReturn r = gpuSubmit(dcCtx, true, &va, &dw, 1, &seq, true);
+    if (r != kIOReturnSuccess)
+        return r;
+    const uint64_t t0 = fltNs();
+    while (gpuRetired() < seq) {
+        if (!dmaSafe())
+            return kIOReturnTimeout;
+        if (fltNs() - t0 > kDcTimeoutNs) {
+            failDma(dcCtx, "display copy did not complete");
+            return kIOReturnTimeout;
+        }
+        IODelay(20);
+    }
+    const SInt64 us = static_cast<SInt64>((fltNs() - t0) / 1000);
+    if (us > gDcWaitUsMax)
+        gDcWaitUsMax = us;
+    return kIOReturnSuccess;
+}
+
+// Two copies between buffers of the driver's own (one block; rows at different pitches), checked word for word, before
+// any frame is accepted. A copy that timed out leaves both buffers mapped and allocated.
+bool PhxBringup::dcSelfTest() {
+    static constexpr uint32_t kBytes = 64u << 10;
+    IOBufferMemoryDescriptor *a = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kBytes, PAGE_SIZE);
+    IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kBytes, PAGE_SIZE);
+    if (!a || !b) {
+        if (a) a->release();
+        if (b) b->release();
+        return false;
+    }
+    uint32_t *pa = static_cast<uint32_t *>(a->getBytesNoCopy()), *pb = static_cast<uint32_t *>(b->getBytesNoCopy());
+    for (uint32_t i = 0; i < kBytes / 4; i++) {
+        pa[i] = (0x9E3779B1u * (i + 1)) ^ 0x5AA5C33Cu;
+        pb[i] = 0;
+    }
+    auto flushAll = [](const void *p, uint32_t n) {
+        for (uint32_t o = 0; o < n; o += 64) dcFlush(static_cast<const uint8_t *>(p) + o);
+        __asm__ __volatile__("mfence" ::: "memory");
+    };
+    flushAll(pa, kBytes);
+    flushAll(pb, kBytes);
+    const bool mappedA = vmMap(dcCtx, phxdc::kTestVa, a, 0, kBytes, 0) == kIOReturnSuccess;
+    const bool mappedB = mappedA && vmMap(dcCtx, phxdc::kTestVa + kBytes, b, 0, kBytes, PHX_AMDGPU_VM_PAGE_WRITEABLE) == kIOReturnSuccess;
+    bool ok = mappedB, hung = false;
+    if (ok) {                                   // 1: one block, equal pitches
+        const IOReturn r = dcRun(phxdc::kTestVa, 1024, phxdc::kTestVa + kBytes, 1024, 1024, kBytes / 1024);
+        hung = r == kIOReturnTimeout;
+        ok = r == kIOReturnSuccess;
+        flushAll(pb, kBytes);
+        ok = ok && !memcmp(pa, pb, kBytes);
+    }
+    if (ok) {                                   // 2: 64 rows of 256 B, source pitch 1024, destination pitch 512
+        bzero(pb, kBytes);
+        flushAll(pb, kBytes);
+        const IOReturn r = dcRun(phxdc::kTestVa, 1024, phxdc::kTestVa + kBytes, 512, 256, 64);
+        hung = r == kIOReturnTimeout;
+        ok = r == kIOReturnSuccess;
+        flushAll(pb, kBytes);
+        for (uint32_t y = 0; ok && y < 64; y++)
+            ok = !memcmp(pb + y * 128, pa + y * 256, 256) && !pb[y * 128 + 64] && !pb[y * 128 + 127];
+        for (uint32_t i = 64 * 128; ok && i < kBytes / 4; i++)
+            ok = !pb[i];
+    }
+    if (hung) {
+        IOLog("PhxBringup: display copy self-test: a copy did not complete; its buffers stay\n");
+        return false;
+    }
+    if (mappedB)
+        vmUnmap(dcCtx, phxdc::kTestVa + kBytes, kBytes);
+    if (mappedA)
+        vmUnmap(dcCtx, phxdc::kTestVa, kBytes);
+    a->release();
+    b->release();
+    IOLog("PhxBringup: display copy self-test %s\n", ok ? "passed" : "FAILED");
+    return ok;
+}
+
+// Once per boot: the scan-out at scanoutPhys (in the VRAM BAR) is validated, mapped writable in the display context,
+// and the self-test must pass. Anything else leaves the display copy refused for this boot (the caller copies with the
+// CPU and counts it).
+IOReturn PhxBringup::displayCopySetup(uint64_t scanoutPhys, uint32_t width, uint32_t height, uint32_t pitch) {
+    if (!gpuReady() || !dmaSafe() || !faultModeVerified() || !fbAperPhys || !fbPhys)
+        return kIOReturnNotReady;
+    if (!dcLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, reinterpret_cast<void *volatile *>(&dcLock)))
+            IOLockFree(l);
+        if (!dcLock)
+            return kIOReturnNoMemory;
+    }
+    IOLockLock(dcLock);
+    IOReturn r = kIOReturnSuccess;
+    uint64_t bytes = 0;
+    const uint64_t vram = fbSize < fbAperLen ? fbSize : fbAperLen;
+    if (gDcState == 1) {
+        r = (scanoutPhys == fbAperPhys + dcOff && width == dcW && height == dcH && pitch == dcPitch) ? kIOReturnSuccess
+                                                                                                   : kIOReturnBadArgument;
+    } else if (gDcState == 2) {
+        r = kIOReturnNotPermitted;
+    } else if (scanoutPhys < fbAperPhys ||
+               !phxdc::regionOk(scanoutPhys - fbAperPhys, width, height, pitch, vram, kFltOff, kFltSize, &bytes)) {
+        IOLog("PhxBringup: display copy: scan-out 0x%llx %ux%u pitch %u is not a valid VRAM region\n",
+              static_cast<unsigned long long>(scanoutPhys), width, height, pitch);
+        gDcState = 2;
+        r = kIOReturnBadArgument;
+    } else {
+        const uint64_t off = scanoutPhys - fbAperPhys, mapped = (bytes + 4095) & ~4095ull;
+        dcCtx = vmidAlloc();
+        dcIb = dcCtx ? IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, phxdc::kIbBytes, PAGE_SIZE)
+                     : nullptr;
+        dcDst = dcIb ? IOMemoryDescriptor::withPhysicalAddress(fbPhys + off, mapped, kIODirectionInOut) : nullptr;
+        if (dcIb)
+            bzero(dcIb->getBytesNoCopy(), phxdc::kIbBytes);
+        if (!dcDst || vmMap(dcCtx, phxdc::kIbVa, dcIb, 0, phxdc::kIbBytes, PHX_AMDGPU_VM_MTYPE_UC) != kIOReturnSuccess ||
+            vmMap(dcCtx, phxdc::kDstVa, dcDst, 0, mapped, PHX_AMDGPU_VM_PAGE_WRITEABLE) != kIOReturnSuccess) {
+            gDcState = 2;
+            r = kIOReturnNoResources;
+        } else {
+            dcOff = off;
+            dcBytes = bytes;
+            dcW = width;
+            dcH = height;
+            dcPitch = pitch;
+            if (dcSelfTest()) {
+                gDcState = 1;
+                IOLog("PhxBringup: display copy ready: scan-out VRAM +0x%llx %ux%u pitch %u\n",
+                      static_cast<unsigned long long>(off), width, height, pitch);
+            } else {
+                gDcState = 2;
+                r = kIOReturnIOError;
+            }
+        }
+    }
+    IOLockUnlock(dcLock);
+    return r;
+}
+
+// One frame: src mapped read-only for this copy, the copy waited for, src unmapped. On a timeout src stays mapped and
+// is retained and prepared for good (GPU work is stopped): the caller may drop its own hold.
+IOReturn PhxBringup::displayCopy(IOMemoryDescriptor *src, uint64_t srcBytes, uint32_t srcPitch, uint32_t width, uint32_t height) {
+    if (!dcLock || gDcState != 1)
+        return kIOReturnNotReady;
+    if (!src || width != dcW || height != dcH || srcPitch < static_cast<uint64_t>(width) * 4 || (srcPitch & 3)) {
+        OSIncrementAtomic64(&gDcFailures);
+        return kIOReturnBadArgument;
+    }
+    const uint64_t need = static_cast<uint64_t>(srcPitch) * (height - 1) + static_cast<uint64_t>(width) * 4;
+    const uint64_t mapped = (static_cast<uint64_t>(srcPitch) * height + 4095) & ~4095ull;
+    if (srcBytes < need || src->getLength() < mapped) {
+        OSIncrementAtomic64(&gDcFailures);
+        return kIOReturnBadArgument;
+    }
+    IOLockLock(dcLock);
+    IOReturn r = vmMap(dcCtx, phxdc::kSrcVa, src, 0, mapped, 0);
+    if (r == kIOReturnSuccess) {
+        r = dcRun(phxdc::kSrcVa, srcPitch, phxdc::kDstVa, dcPitch, width * 4, height);
+        if (r == kIOReturnTimeout) {
+            src->retain();
+            src->prepare();
+        } else {
+            vmUnmap(dcCtx, phxdc::kSrcVa, mapped);
+        }
+    }
+    OSIncrementAtomic64(r == kIOReturnSuccess ? &gDcCopies : &gDcFailures);
+    IOLockUnlock(dcLock);
+    return r;
+}
+
+IOReturn PhxBringup::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) {
+    if (fn && (fn->isEqualTo(PHX_DC_FN_SETUP) || fn->isEqualTo(PHX_DC_FN_COPY))) {
+        PhxDisplayCopyRequest *q = static_cast<PhxDisplayCopyRequest *>(p1);
+        if (!q || q->version != PHX_DC_ABI_VERSION)
+            return kIOReturnBadArgument;
+        const IOReturn r = fn->isEqualTo(PHX_DC_FN_SETUP)
+            ? displayCopySetup(q->scanoutPhys, q->width, q->height, q->dstPitch)
+            : displayCopy(static_cast<IOMemoryDescriptor *>(q->src), q->srcBytes, q->srcPitch, q->width, q->height);
+        q->status = static_cast<unsigned int>(r);
+        return kIOReturnSuccess;
+    }
+    return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
+}
+
 // After every bring-up (adoption of the first queue, gpuLock held): point the fault default address at a page of our own,
 // then choose redirect or stop-on-fault, and believe only what reads back (orch-109). The default address matters in
 // both modes: the contexts' *_ENABLE_DEFAULT bits (VM_CONTEXT_CNTL 0x01fffe07) send faulting accesses there too, and
@@ -1782,6 +2011,10 @@ bool PhxBringup::start(IOService *provider) {
         sysctl_register_oid(&sysctl__debug_phx_late_hits);
         sysctl_register_oid(&sysctl__debug_phx_late_held_bytes);
         sysctl_register_oid(&sysctl__debug_phx_late_last);
+        sysctl_register_oid(&sysctl__debug_phx_dc_copies);
+        sysctl_register_oid(&sysctl__debug_phx_dc_failures);
+        sysctl_register_oid(&sysctl__debug_phx_dc_wait_us_max);
+        sysctl_register_oid(&sysctl__debug_phx_dc_state);
         gVmSysctlUp = true;
     }
     gfxLock = IOLockAlloc();
@@ -1853,6 +2086,10 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phx_late_hits);
         sysctl_unregister_oid(&sysctl__debug_phx_late_held_bytes);
         sysctl_unregister_oid(&sysctl__debug_phx_late_last);
+        sysctl_unregister_oid(&sysctl__debug_phx_dc_copies);
+        sysctl_unregister_oid(&sysctl__debug_phx_dc_failures);
+        sysctl_unregister_oid(&sysctl__debug_phx_dc_wait_us_max);
+        sysctl_unregister_oid(&sysctl__debug_phx_dc_state);
         gVmSysctlUp = false;
     }
     // faultPage is kept: the GPU may still be pointed at it, and freeing it would let a late fault write into a page

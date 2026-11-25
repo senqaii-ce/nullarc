@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""orch-120 (B-47): the GPU display copy, offline.
+
+1. phx_display_copy.h: the scan-out region check and the exact DMA_DATA words (one block when pitches match, split at
+   the 26-bit byte count; one packet per row otherwise; CP_SYNC only on the last; capacity refused).
+2. The production PhxBringup bodies (dcRun, dcSelfTest, displayCopySetup, displayCopy, callPlatformFunction) against a
+   fake GPU that executes the submitted DMA_DATA packets through the context's own mappings: the self-test passes on a
+   correct GPU and fails on one that drops bytes; a frame lands on the fake scan-out pixel for pixel (equal and different
+   pitches); the frame's pages are unmapped only after the fence; a fence that never comes stops DMA and keeps the frame
+   (retained, prepared, still mapped); invalid regions, sizes and requests are refused. No kext, no GPU.
+"""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+SRC = ROOT / 'src/phxbringup'
+SOURCE = (SRC / 'PhxBringup.cpp').read_text()
+
+
+def method(signature):
+    start = SOURCE.index(signature)
+    end = SOURCE.index('{', start) + 1
+    depth = 1
+    while depth:
+        depth += (SOURCE[end] == '{') - (SOURCE[end] == '}')
+        end += 1
+    return SOURCE[start:end]
+
+
+def block(start, end):
+    i = SOURCE.index(start)
+    return SOURCE[i:SOURCE.index(end, i)]
+
+
+PRELUDE = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <vector>
+#include <functional>
+using SInt32 = int; using SInt64 = long long; using IOReturn = int; using IOByteCount = uint64_t; using addr64_t = uint64_t;
+static const IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = 0x2c2, kIOReturnNotReady = 0x2d8, kIOReturnNoMemory = 0x2bd,
+    kIOReturnNoResources = 0x2be, kIOReturnTimeout = 0x2d6, kIOReturnNotPermitted = 0x2e2, kIOReturnIOError = 0x2ca;
+enum { kIODirectionInOut = 3 };
+static void *kernel_task = nullptr;
+static const uint64_t PAGE_SIZE = 4096;
+#define PHX_AMDGPU_VM_PAGE_WRITEABLE  (1u << 2)
+#define PHX_AMDGPU_VM_MTYPE_UC        (4u << 5)
+#define SYSCTL_QUAD(...)
+#define SYSCTL_INT(...)
+#define IOLog(...) ((void)0)
+static long long OSIncrementAtomic64(volatile SInt64 *p) { return (*p)++; }
+static bool OSCompareAndSwapPtr(void *o, void *n, void *volatile *p) { if (*p != o) return false; *p = n; return true; }
+struct IOLock { int depth = 0; };
+static IOLock *IOLockAlloc() { return new IOLock; }
+static void IOLockFree(IOLock *l) { delete l; }
+static void IOLockLock(IOLock *l) { assert(l->depth == 0); l->depth++; }
+static void IOLockUnlock(IOLock *l) { assert(l->depth == 1); l->depth--; }
+static uint64_t clockNs;
+static void IODelay(unsigned us) { clockNs += us * 1000ull; }
+static uint64_t fltNs() { return clockNs; }
+static inline void bzero_(void *p, size_t n) { memset(p, 0, n); }
+#define bzero bzero_
+// fake memory: buffers own bytes; a "physical" descriptor points into the fake carve-out
+static std::vector<uint8_t> carve(64u << 20);
+static const uint64_t kCarvePhys = 0x340000000ull;
+struct IOMemoryDescriptor {
+    uint8_t *bytes = nullptr; uint64_t len = 0; bool owned = false;
+    int retains = 0, releases = 0, prepares = 0;
+    virtual ~IOMemoryDescriptor() { if (owned) delete[] bytes; }
+    uint64_t getLength() const { return len; }
+    void retain() { retains++; }
+    void release() { releases++; }
+    IOReturn prepare() { prepares++; return 0; }
+    void *getBytesNoCopy() { return bytes; }
+    static IOMemoryDescriptor *withPhysicalAddress(uint64_t phys, uint64_t n, int) {
+        assert(phys >= kCarvePhys && phys - kCarvePhys + n <= carve.size());
+        auto *m = new IOMemoryDescriptor; m->bytes = carve.data() + (phys - kCarvePhys); m->len = n; return m; }
+};
+static int buffersMade, failBuffers;
+struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
+    static IOBufferMemoryDescriptor *inTaskWithOptions(void *, int, uint64_t n, uint64_t) {
+        if (failBuffers) return nullptr;
+        auto *b = new IOBufferMemoryDescriptor; b->bytes = new uint8_t[n](); b->len = n; b->owned = true; buffersMade++; return b; }
+};
+struct OSSymbol { const char *s; bool isEqualTo(const char *o) const { return !strcmp(s, o); } };
+'''
+
+CLASS = r'''
+struct Mapping { IOMemoryDescriptor *md; uint64_t off, size; uint32_t flags; };
+struct Ev { char what; uint64_t va; };
+static std::vector<Ev> evlog;
+class PhxBringup {
+public:
+    // the fake GPU and the driver state the display copy uses
+    std::map<uint64_t, Mapping> maps;            // context VA -> mapping
+    uint64_t gSeq = 0, retired = 0, aperPhys = 0x440000000ull;
+    int retireAfterPolls = 0, polls = 0, dropBytes = 0, submitFail = 0, failed = 0, ctxs = 0;
+    bool safe = true, never = false, ready = true, fmode = true, unsafeAfterSubmit = false;
+    bool lastMemSync = false, lastGfx = false;
+    uint64_t fbAperPhys = 0x440000000ull, fbAperLen = 256ull << 20, fbSize = 4ull << 30, fbPhys = kCarvePhys;
+    bool gpuReady() const { return ready; }
+    bool dmaSafe() const { return safe; }
+    bool faultModeVerified() const { return fmode; }
+    void failDma(uint32_t, const char *) { failed++; safe = false; }
+    uint32_t vmidAlloc() { return ++ctxs; }
+    IOReturn vmMap(uint32_t h, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size, uint32_t flags) {
+        assert(h == dcCtx && !maps.count(va) && off + size <= md->getLength() && size % 4096 == 0);
+        maps[va] = Mapping{md, off, size, flags}; evlog.push_back({'M', va}); return 0; }
+    IOReturn vmUnmap(uint32_t h, uint64_t va, uint64_t size) {
+        assert(h == dcCtx && maps.count(va) && maps[va].size == size); maps.erase(va); evlog.push_back({'U', va}); return 0; }
+    uint8_t *at(uint64_t va, uint64_t n, bool write) {
+        for (auto &kv : maps) {
+            const Mapping &m = kv.second;
+            if (va >= kv.first && va + n <= kv.first + m.size) {
+                if (write) assert((m.flags & PHX_AMDGPU_VM_PAGE_WRITEABLE) && "the GPU wrote through a read-only mapping");
+                return m.md->bytes + m.off + (va - kv.first);
+            }
+        }
+        assert(!"the GPU touched an unmapped address"); return nullptr;
+    }
+    IOReturn gpuSubmit(uint32_t h, bool gfx, const uint64_t *va, const uint32_t *dw, uint32_t n, uint64_t *seq, bool memSync) {
+        assert(h == dcCtx && n == 1 && *va == phxdc::kIbVa);
+        if (submitFail) return kIOReturnNotReady;
+        lastMemSync = memSync; lastGfx = gfx;
+        assert(maps.count(phxdc::kIbVa) && maps[phxdc::kIbVa].flags == PHX_AMDGPU_VM_MTYPE_UC);
+        const uint32_t *ib = (const uint32_t *)at(*va, *dw * 4ull, false);
+        for (uint32_t i = 0; i < *dw; i += 7) {
+            assert(ib[i] == phxdc::kDmaDataHeader && (ib[i + 1] & ~phxdc::kDmaDataCpSync) == phxdc::kDmaDataControl);
+            assert(((ib[i + 1] & phxdc::kDmaDataCpSync) != 0) == (i + 7 == *dw));
+            const uint64_t s = ib[i + 2] | (uint64_t)ib[i + 3] << 32, d = ib[i + 4] | (uint64_t)ib[i + 5] << 32;
+            const uint32_t c = ib[i + 6], k = c > (uint32_t)dropBytes ? c - dropBytes : 0;
+            memcpy(at(d, c, true), at(s, c, false), k);
+        }
+        *seq = ++gSeq; evlog.push_back({'S', *seq});
+        if (unsafeAfterSubmit) safe = false;
+        return 0;
+    }
+    uint64_t gpuRetired() {
+        if (!never && ++polls > retireAfterPolls) retired = gSeq;
+        return retired; }
+    // the production state and bodies
+    uint32_t dcCtx{0};
+    IOBufferMemoryDescriptor *dcIb{nullptr};
+    IOMemoryDescriptor *dcDst{nullptr};
+    IOLock *dcLock{nullptr};
+    uint64_t dcOff{0}, dcBytes{0};
+    uint32_t dcW{0}, dcH{0}, dcPitch{0};
+    IOReturn displayCopySetup(uint64_t scanoutPhys, uint32_t width, uint32_t height, uint32_t pitch);
+    IOReturn displayCopy(IOMemoryDescriptor *src, uint64_t srcBytes, uint32_t srcPitch, uint32_t width, uint32_t height);
+    IOReturn dcRun(uint64_t srcVa, uint32_t srcPitch, uint64_t dstVa, uint32_t dstPitch, uint32_t rowBytes, uint32_t height);
+    bool dcSelfTest();
+    IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4);
+    struct Base { IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) { return 0x2c7; } };
+};
+namespace IOService { static IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) { return 0x2c7; } }
+'''
+
+TESTS = r'''
+static int cases;
+static uint32_t pix(uint32_t x, uint32_t y) { return 0xFF000000u | (x * 2654435761u ^ y * 40503u); }
+static IOMemoryDescriptor *frame(uint32_t w, uint32_t h, uint32_t pitch) {
+    auto *b = IOBufferMemoryDescriptor::inTaskWithOptions(nullptr, 0, ((uint64_t)pitch * h + 4095) & ~4095ull, 4096);
+    for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x++) ((uint32_t *)(b->bytes + (uint64_t)y * pitch))[x] = pix(x, y);
+    return b;
+}
+static bool scanoutHas(uint64_t off, uint32_t w, uint32_t h, uint32_t pitch) {
+    for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x++)
+        if (((uint32_t *)(carve.data() + off + (uint64_t)y * pitch))[x] != pix(x, y)) return false;
+    return true;
+}
+static void reset() { gDcState = 0; gDcCopies = gDcFailures = gDcWaitUsMax = 0; evlog.clear(); clockNs = 0; failBuffers = 0;
+                      std::fill(carve.begin(), carve.end(), 0); }
+int main() {
+    {   // the header: region and packets
+        uint64_t b = 0;
+        assert(phxdc::regionOk(0, 1920, 1200, 7680, 256ull << 20, 0x0F000000, 0x100000, &b) && b == 9216000);
+        assert(!phxdc::regionOk(0x0EF00000, 1920, 1200, 7680, 256ull << 20, 0x0F000000, 0x100000, &b));   // flight record
+        assert(!phxdc::regionOk(0x100, 1920, 1200, 7680, 256ull << 20, 0, 0, &b));                         // unaligned
+        assert(!phxdc::regionOk((256ull << 20) - 4096, 1920, 1200, 7680, 256ull << 20, 0, 0, &b));          // past the end
+        assert(!phxdc::regionOk(0, 1920, 1200, 7676, 256ull << 20, 0, 0, &b) && !phxdc::regionOk(0, 0, 1, 4, 1 << 20, 0, 0, &b));
+        uint32_t ib[64];
+        assert(phxdc::buildIb(ib, 64, 0x1000, 7680, 0x9000, 7680, 7680, 1200) == 7);
+        assert(ib[0] == 0xC0055000u && ib[1] == 0xE0300000u && ib[2] == 0x1000 && ib[4] == 0x9000 && ib[6] == 9216000);
+        assert(phxdc::buildIb(ib, 64, 0, 8192, 0, 8192, 8192, 16384) == 21);   // 128 MiB in three packets
+        assert(ib[6] == phxdc::kMaxPacketBytes && ib[13] == phxdc::kMaxPacketBytes && ib[20] == 8192u * 16384 - 2 * phxdc::kMaxPacketBytes);
+        assert(ib[1] == 0x60300000u && ib[8] == 0x60300000u && ib[15] == 0xE0300000u);
+        assert(ib[16] == (uint32_t)(2ull * phxdc::kMaxPacketBytes) && ib[17] == 0);
+        assert(phxdc::buildIb(ib, 64, 0x100000000ull, 8192, 0x200000000ull, 7680, 7680, 3) == 21);   // rows
+        assert(ib[3] == 1 && ib[5] == 2 && ib[9] == 8192 && ib[11] == 7680 && ib[1] == 0x60300000u && ib[15] == 0xE0300000u);
+        assert(phxdc::buildIb(ib, 20, 0, 8192, 0, 7680, 7680, 3) == 0 && phxdc::buildIb(ib, 64, 0, 4, 0, 8, 8, 1) == 0);
+        ++cases; }
+    {   // setup refused: below the BAR, the flight record, unaligned, past the aperture; then no retry and no copy
+        const uint64_t bad[4][2] = {{0x43FFFF000ull, 7680}, {0x440000000ull + 0x0EF00000, 7680}, {0x440000100ull, 7680},
+                                    {0x440000000ull + (256ull << 20) - 8192, 7680}};
+        for (auto &x : bad) { reset(); PhxBringup p; assert(p.displayCopySetup(x[0], 1920, 1200, (uint32_t)x[1]) == kIOReturnBadArgument);
+            assert(gDcState == 2 && p.displayCopySetup(0x440000000ull, 1920, 1200, 7680) == kIOReturnNotPermitted && p.ctxs == 0); }
+        reset(); { PhxBringup p; p.ready = false; assert(p.displayCopySetup(0x440000000ull, 1920, 1200, 7680) == kIOReturnNotReady && gDcState == 0); }
+        reset(); { PhxBringup p; p.fmode = false; assert(p.displayCopySetup(0x440000000ull, 1920, 1200, 7680) == kIOReturnNotReady && gDcState == 0); }
+        ++cases; }
+    {   // a correct GPU: self-test passes, its buffers unmapped and released; the IB uncached, the scan-out the writable one
+        reset(); PhxBringup p;
+        assert(p.displayCopySetup(0x440000000ull, 1920, 1200, 7680) == 0 && gDcState == 1);
+        assert(p.maps.size() == 2 && p.maps.count(phxdc::kIbVa) && p.maps.count(phxdc::kDstVa));
+        assert(p.maps[phxdc::kDstVa].flags == PHX_AMDGPU_VM_PAGE_WRITEABLE && p.maps[phxdc::kDstVa].md->bytes == carve.data());
+        assert(p.lastMemSync && p.lastGfx && p.gSeq == 2);
+        assert(p.displayCopySetup(0x440000000ull, 1920, 1200, 7680) == 0 && p.displayCopySetup(0x440000000ull, 1920, 1080, 7680) == kIOReturnBadArgument);
+        ++cases; }
+    {   // a GPU that drops bytes: the self-test fails, nothing is accepted
+        reset(); PhxBringup p; p.dropBytes = 4;
+        assert(p.displayCopySetup(0x440000000ull, 1920, 1200, 7680) == kIOReturnIOError && gDcState == 2);
+        IOMemoryDescriptor *f = frame(1920, 1200, 7680);
+        assert(p.displayCopy(f, 7680ull * 1200, 7680, 1920, 1200) == kIOReturnNotReady); ++cases; }
+    for (int pitchCase = 0; pitchCase < 2; pitchCase++) {   // a frame lands pixel for pixel; its pages go only after the fence
+        reset(); PhxBringup p; const uint64_t off = 0x200000;
+        assert(p.displayCopySetup(0x440000000ull + off, 1920, 1200, 7680) == 0);
+        const uint32_t sp = pitchCase ? 8192 : 7680; IOMemoryDescriptor *f = frame(1920, 1200, sp);
+        evlog.clear(); p.retireAfterPolls = 5; p.polls = 0;
+        assert(p.displayCopy(f, (uint64_t)sp * 1200, sp, 1920, 1200) == 0 && gDcCopies == 1);
+        assert(scanoutHas(off, 1920, 1200, 7680) && !p.maps.count(phxdc::kSrcVa));
+        assert(evlog.size() == 3 && evlog[0].what == 'M' && evlog[1].what == 'S' && evlog[2].what == 'U');
+        assert(p.polls > 5 && clockNs >= 5 * 20000ull && f->retains == 0); ++cases; }
+    {   // a fence that never comes: DMA stops, the frame stays mapped, retained and prepared; the call says timeout
+        reset(); PhxBringup p; assert(p.displayCopySetup(0x440000000ull, 1920, 1200, 7680) == 0);
+        IOMemoryDescriptor *f = frame(1920, 1200, 7680); p.never = true;
+        assert(p.displayCopy(f, 7680ull * 1200, 7680, 1920, 1200) == kIOReturnTimeout);
+        assert(p.failed == 1 && !p.safe && p.maps.count(phxdc::kSrcVa) && f->retains == 1 && f->prepares == 1 && gDcFailures == 1);
+        ++cases; }
+    {   // DMA turns unsafe while waiting (another stop): the same, without a second stop
+        reset(); PhxBringup p; assert(p.displayCopySetup(0x440000000ull, 1920, 1200, 7680) == 0);
+        IOMemoryDescriptor *f = frame(1920, 1200, 7680); p.never = true; p.unsafeAfterSubmit = true;
+        assert(p.displayCopy(f, 7680ull * 1200, 7680, 1920, 1200) == kIOReturnTimeout && p.failed == 0);
+        assert(p.maps.count(phxdc::kSrcVa) && f->retains == 1 && f->prepares == 1); ++cases; }
+    {   // refusals: before setup, wrong size, short source, a submit refused (its mapping removed at once)
+        reset(); PhxBringup p; IOMemoryDescriptor *f = frame(1920, 1200, 7680);
+        assert(p.displayCopy(f, 7680ull * 1200, 7680, 1920, 1200) == kIOReturnNotReady);
+        assert(p.displayCopySetup(0x440000000ull, 1920, 1200, 7680) == 0);
+        assert(p.displayCopy(f, 7680ull * 1200, 7680, 1920, 1080) == kIOReturnBadArgument);
+        assert(p.displayCopy(f, 7680ull * 1199, 7680, 1920, 1200) == kIOReturnBadArgument);
+        assert(p.displayCopy(f, 7680ull * 1200, 7676, 1920, 1200) == kIOReturnBadArgument && gDcFailures == 3);
+        p.submitFail = 1; evlog.clear();
+        assert(p.displayCopy(f, 7680ull * 1200, 7680, 1920, 1200) == kIOReturnNotReady && !p.maps.count(phxdc::kSrcVa));
+        assert(evlog.size() == 2 && evlog[0].what == 'M' && evlog[1].what == 'U' && f->retains == 0); ++cases; }
+    {   // the platform-function entry: version checked, status carried
+        reset(); PhxBringup p; OSSymbol setup{PHX_DC_FN_SETUP}, copy{PHX_DC_FN_COPY}, other{"somethingElse"};
+        PhxDisplayCopyRequest r{}; r.version = 99;
+        assert(p.callPlatformFunction(&setup, false, &r, nullptr, nullptr, nullptr) == kIOReturnBadArgument);
+        r.version = PHX_DC_ABI_VERSION; r.scanoutPhys = 0x440000000ull; r.width = 1920; r.height = 1200; r.dstPitch = 7680;
+        assert(p.callPlatformFunction(&setup, false, &r, nullptr, nullptr, nullptr) == 0 && r.status == 0 && gDcState == 1);
+        IOMemoryDescriptor *f = frame(1920, 1200, 7680);
+        PhxDisplayCopyRequest c{}; c.version = PHX_DC_ABI_VERSION; c.src = f; c.srcBytes = 7680ull * 1200; c.srcPitch = 7680; c.width = 1920; c.height = 1200;
+        assert(p.callPlatformFunction(&copy, false, &c, nullptr, nullptr, nullptr) == 0 && c.status == 0 && scanoutHas(0, 1920, 1200, 7680));
+        assert(p.callPlatformFunction(&other, false, &c, nullptr, nullptr, nullptr) == 0x2c7); ++cases; }
+    printf("PASS: %d display-copy scenarios (header, production dcRun/dcSelfTest/displayCopySetup/displayCopy on a fake GPU)\n", cases);
+    return 0;
+}
+'''
+
+
+def main():
+    consts = SOURCE[SOURCE.index('static constexpr uint64_t kFltOff'):]
+    consts = consts[:consts.index(';') + 1]
+    statics = block('static volatile SInt64 gDcCopies', '// No lock held but dcLock.')
+    bodies = [method('IOReturn PhxBringup::dcRun('), method('bool PhxBringup::dcSelfTest()'),
+              method('IOReturn PhxBringup::displayCopySetup('), method('IOReturn PhxBringup::displayCopy('),
+              method('IOReturn PhxBringup::callPlatformFunction(')]
+    src = (PRELUDE + '#include "phx_display_copy.h"\n#include "phx_display_copy_abi.h"\n' + consts + '\n' + CLASS + statics +
+           '\n'.join(bodies) + TESTS)
+    with tempfile.TemporaryDirectory() as d:
+        c, exe = Path(d) / 'dc.cpp', Path(d) / 'dc'
+        c.write_text(src)
+        r = subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unused-variable',
+                            '-Wno-unused-function', '-fsanitize=address,undefined', '-I', str(SRC), str(c), '-o', str(exe)],
+                           capture_output=True, text=True)
+        if r.returncode:
+            print(r.stderr[-4000:])
+            return 2
+        r = subprocess.run([str(exe)], capture_output=True, text=True)
+        print(r.stdout + r.stderr[-3000:], end='')
+        return r.returncode
+
+
+if __name__ == '__main__':
+    sys.exit(main())

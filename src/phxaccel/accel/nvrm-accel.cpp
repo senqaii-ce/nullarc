@@ -9,6 +9,7 @@
 // NMXAccel: this accelerator built for the AMD and Intel GPUs that NMXGPU drives (see nmx_accel_names.h)
 #include "nmx_accel_names.h"
 #include "phxflight.h"
+#include "../../phxbringup/phx_display_copy_abi.h"
 #endif
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -1165,6 +1166,15 @@ static SInt64 gIopReadUs, gIopCopyUs, gIopCopyUsMax, gIopCopyUsSum;
 extern uint64_t gPhxVblLastAbs, gPhxFrameAbs;
 static uint64_t gIopLastAbs;
 static SInt64 gCntIopGap[4], gIopPhaseUsSum;
+// B-47 (orch-120): PhxBringup's display copy puts BGRA frames on the scan-out with the GPU (phx_display_copy_abi.h). It is
+// set up once per boot with PhxAMDFB's scan-out; a refused setup is not retried. The CPU copies only when this is off or
+// refused, and every such frame is counted (nvaccel_iop_cpu_copies): a trial of the GPU path needs it to stay at 0.
+static int gIopGpu = 1;   // debug.nvaccel_iop_gpu
+static SInt64 gCntIopGpuCopies, gCntIopCpuCopies, gCntIopGpuRefused;
+static volatile SInt32 gIopGpuSetup;   // 0 not yet, 1 ready, 2 refused for this boot
+static IOService *nvAccelPhxBringup(NVAccel *a);
+static bool nvAccelGpuCopy(NVAccel *a, const struct NVRMVramRequest &q, IOMemoryDescriptor *md, unsigned w, unsigned h,
+                           unsigned pitch);
 static int gIopSse = 0;   // debug.nvaccel_iop_sse
 
 // One row of a copied frame in 64-byte steps: SSE4.1 streaming loads (movntdqa) and non-temporal stores (movntdq).
@@ -1245,6 +1255,55 @@ static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static bool nvSurfWaitReady(unsigned int id);
 static void nvAccelIopHome(IOService *fb, unsigned head);
+static IOService *nvAccelPhxBringup(NVAccel *a)
+{
+#ifdef NMX_ACCEL
+    if (!a->fNative) {
+        OSDictionary *m = IOService::serviceMatching("PhxBringup");
+        if (m) { a->fNative = IOService::waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); }
+    }
+    return a->fNative;
+#else
+    (void)a;
+    return nullptr;
+#endif
+}
+
+static IOReturn nvAccelDcCall(IOService *pb, const char *name, PhxDisplayCopyRequest *r)
+{
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy(name);
+    const IOReturn rr = sym ? pb->callPlatformFunction(sym, false, r, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+    if (sym) sym->release();
+    return rr != kIOReturnSuccess ? rr : (IOReturn)r->status;
+}
+
+// The scan-out (q, from PhxAMDFB) is registered once; "not ready" (the GPU not adopted yet) is tried again later, any
+// other refusal is final for this boot. Then one frame: true only when PhxBringup reports the copy's fence done.
+static bool nvAccelGpuCopy(NVAccel *a, const struct NVRMVramRequest &q, IOMemoryDescriptor *md, unsigned w, unsigned h,
+                           unsigned pitch)
+{
+    IOService *pb = a ? nvAccelPhxBringup(a) : nullptr;
+    if (!pb || !md || gIopGpuSetup == 2) return false;
+    PhxDisplayCopyRequest r;
+    if (gIopGpuSetup == 0) {
+        bzero(&r, sizeof r);
+        r.version = PHX_DC_ABI_VERSION; r.scanoutPhys = q.phys; r.width = q.width; r.height = q.height; r.dstPitch = q.pitch;
+        const IOReturn rr = nvAccelDcCall(pb, PHX_DC_FN_SETUP, &r);
+        if (rr == kIOReturnNotReady) return false;
+        if (rr != kIOReturnSuccess) {
+            gIopGpuSetup = 2;
+            ALOG("iop: GPU copy refused by PhxBringup (0x%x): frames are copied by the CPU this boot", (unsigned)rr);
+            return false;
+        }
+        gIopGpuSetup = 1;
+        ALOG("iop: GPU copy ready: scan-out 0x%llx %ux%u pitch %u", (unsigned long long)q.phys, q.width, q.height, q.pitch);
+    }
+    bzero(&r, sizeof r);
+    r.version = PHX_DC_ABI_VERSION; r.src = md; r.srcBytes = (unsigned long long)h * pitch; r.srcPitch = pitch;
+    r.width = w; r.height = h;
+    return nvAccelDcCall(pb, PHX_DC_FN_COPY, &r) == kIOReturnSuccess;
+}
+
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 {
     phxflt::Scope flt(phxflt::kIopCopy);
@@ -1357,6 +1416,17 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // Non-temporal stores (movnti, general registers only): the scan-out's system-RAM view (PhxFB) maps write-back
     // whatever cache mode it asks for, and plain stores left the frame in the CPU cache while the panel scanned the stale
     // DRAM under it, in stripes (2026-10-20). Through the BAR (uncached) they behave as plain stores.
+    // B-47 (orch-120): a BGRA frame from an IOSurface goes through the GPU; the CPU copy below only when that is off,
+    // refused or failed, and counted
+    bool gpuCopied = false;
+    if (gIopGpu && !fromRes && !l10r && srcHold.r && srcHold.r->md) {
+        flt.phase(phxflt::kIopCopy | 6); // GPU copy (PhxBringup display copy)
+        gpuCopied = nvAccelGpuCopy(a, q, srcHold.r->md, w, h, pitch);
+        if (!gpuCopied) OSAddAtomic64(1, &gCntIopGpuRefused);
+    }
+    if (gpuCopied) OSAddAtomic64(1, &gCntIopGpuCopies);
+    else {
+    OSAddAtomic64(1, &gCntIopCpuCopies);
     flt.phase(phxflt::kIopCopy | 4); // copying pixels
     const bool wide = ((((uintptr_t)src | (uintptr_t)d) & 7) == 0) && !(spr & 1) && !(dpr & 1);
     const bool sse = gIopSse && ((((uintptr_t)src | (uintptr_t)d) & 15) == 0) && !(spr & 3) && !(dpr & 3);
@@ -1390,6 +1460,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
             __asm__ __volatile__("movnti %1, %0" : "=m"(dw[x]) : "r"(px));
         }
     }
+    }
     __asm__ __volatile__("sfence" ::: "memory");   // the frame is in DRAM before the transaction completes
     fIopVblSeq = __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE);
     {
@@ -1418,6 +1489,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     return kIOReturnSuccess;
 }
 
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_gpu, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopGpu, 0,
+           "1 = the GPU copies BGRA frames into the scan-out (PhxBringup display copy, B-47), 0 = the CPU");
 static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS
 {
     int v = gNvIop;
@@ -1613,6 +1686,9 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_async, CTLFLAG_RW | CTLFLAG_LOCKED, &gI
 NVACCEL_CNT(nvaccel_iop_async_flips,   gCntIopAsync,        "swaps completed asynchronously");
 NVACCEL_CNT(nvaccel_iop_async_refused, gCntIopAsyncRefused, "async swaps NVKMS refused (that frame stayed off the panel)");
 NVACCEL_CNT(nvaccel_iop_async_drop,    gCntIopAsyncDrop,    "frames dropped because a flip was still in flight past a refresh period");
+NVACCEL_CNT(nvaccel_iop_gpu_copies,  gCntIopGpuCopies,  "frames the GPU copied into the scan-out");
+NVACCEL_CNT(nvaccel_iop_cpu_copies,  gCntIopCpuCopies,  "frames the CPU copied into the scan-out (a GPU-copy trial needs 0)");
+NVACCEL_CNT(nvaccel_iop_gpu_refused, gCntIopGpuRefused, "frames the GPU copy refused or failed (then copied by the CPU)");
 static SInt64 gCntIopLate;
 NVACCEL_CNT(nvaccel_iop_late,          gCntIopLate,         "frames kept on the panel because the previous flip had not reached it yet (framebuffer answered busy)");
 NVACCEL_CNT(nvaccel_iop_src_maps,      gCntIopSrcMaps,      "copied-frame sources prepared and mapped (a new cache entry)");
@@ -1654,6 +1730,8 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_skip);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_bench);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_read_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_sse);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_gpu);           sysctl_register_oid(&sysctl__debug_nvaccel_iop_gpu_copies);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_cpu_copies);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_gpu_refused);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_max);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_sum);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap1);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap2);
