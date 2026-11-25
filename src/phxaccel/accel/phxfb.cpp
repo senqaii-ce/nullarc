@@ -727,6 +727,11 @@ bool PhxAMDFB::start(IOService *provider)
         PFBLOG("console surface: BAR index %u + 0x%llx (%llu B)", bi, (unsigned long long)off, (unsigned long long)bytes);
     }
     if (!fSurfMap) { PFBLOG("the console surface at 0x%llx would not map write-combined", (unsigned long long)fBase); return false; }
+    // orch-121: the validated GOP surface, published for PhxBringup's display copy, which accepts no other destination
+    setProperty("phx-scanout-phys", (unsigned long long)base, 64);
+    setProperty("phx-scanout-width", (unsigned long long)fWidth, 32);
+    setProperty("phx-scanout-height", (unsigned long long)fHeight, 32);
+    setProperty("phx-scanout-pitch", (unsigned long long)fRowBytes, 32);
     // IOFramebuffer::start makes the framebuffer's controller only from a dependent ID that is already set
     // (IOFBController::copyController(kDepIDCreate)); without one the controller stays NULL and the first power-change
     // callout dereferences it (IOFramebuffer::powerStateWillChangeTo, panic 2026-10-20)

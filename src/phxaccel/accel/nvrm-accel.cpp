@@ -1169,12 +1169,17 @@ static SInt64 gCntIopGap[4], gIopPhaseUsSum;
 // B-47 (orch-120): PhxBringup's display copy puts BGRA frames on the scan-out with the GPU (phx_display_copy_abi.h). It is
 // set up once per boot with PhxAMDFB's scan-out; a refused setup is not retried. The CPU copies only when this is off or
 // refused, and every such frame is counted (nvaccel_iop_cpu_copies): a trial of the GPU path needs it to stay at 0.
-static int gIopGpu = 1;   // debug.nvaccel_iop_gpu
-static SInt64 gCntIopGpuCopies, gCntIopCpuCopies, gCntIopGpuRefused;
+// orch-121: off by default; turned on by hand (debug.nvaccel_iop_gpu=1) only after PhxBringup's self-test passed in the
+// same session (debug.phx_dc_selftest). A frame whose producer did not finish is skipped; a GPU copy whose fence is
+// uncertain (timeout) locks the scan-out: no CPU copy may write where the GPU might still write.
+static int gIopGpu = 0;   // debug.nvaccel_iop_gpu
+static SInt64 gCntIopGpuCopies, gCntIopCpuCopies, gCntIopGpuRefused, gCntIopNotReadySkip, gCntIopLockedSkip;
 static volatile SInt32 gIopGpuSetup;   // 0 not yet, 1 ready, 2 refused for this boot
+static volatile SInt32 gIopScanoutLocked;   // 1 after an uncertain GPU copy: every later frame is skipped
+enum { kNvGpuNotDone = 0, kNvGpuCopied = 1, kNvGpuUncertain = -1 };
 static IOService *nvAccelPhxBringup(NVAccel *a);
-static bool nvAccelGpuCopy(NVAccel *a, const struct NVRMVramRequest &q, IOMemoryDescriptor *md, unsigned w, unsigned h,
-                           unsigned pitch);
+static int nvAccelGpuCopy(NVAccel *a, const struct NVRMVramRequest &q, IOMemoryDescriptor *md, unsigned w, unsigned h,
+                          unsigned pitch);
 static int gIopSse = 0;   // debug.nvaccel_iop_sse
 
 // One row of a copied frame in 64-byte steps: SSE4.1 streaming loads (movntdqa) and non-temporal stores (movntdq).
@@ -1277,23 +1282,25 @@ static IOReturn nvAccelDcCall(IOService *pb, const char *name, PhxDisplayCopyReq
     return rr != kIOReturnSuccess ? rr : (IOReturn)r->status;
 }
 
-// The scan-out (q, from PhxAMDFB) is registered once; "not ready" (the GPU not adopted yet) is tried again later, any
-// other refusal is final for this boot. Then one frame: true only when PhxBringup reports the copy's fence done.
-static bool nvAccelGpuCopy(NVAccel *a, const struct NVRMVramRequest &q, IOMemoryDescriptor *md, unsigned w, unsigned h,
-                           unsigned pitch)
+// The scan-out (q, from PhxAMDFB) is registered once; "not ready" (the GPU not adopted, or PhxBringup's self-test not
+// run yet) is tried again later, any other refusal is final for this boot. Then one frame: kNvGpuCopied only when
+// PhxBringup reports the copy's fence and unmapping done; kNvGpuUncertain when it timed out (the GPU may still write);
+// kNvGpuNotDone when nothing was submitted (the CPU may copy).
+static int nvAccelGpuCopy(NVAccel *a, const struct NVRMVramRequest &q, IOMemoryDescriptor *md, unsigned w, unsigned h,
+                          unsigned pitch)
 {
     IOService *pb = a ? nvAccelPhxBringup(a) : nullptr;
-    if (!pb || !md || gIopGpuSetup == 2) return false;
+    if (!pb || !md || gIopGpuSetup == 2) return kNvGpuNotDone;
     PhxDisplayCopyRequest r;
     if (gIopGpuSetup == 0) {
         bzero(&r, sizeof r);
         r.version = PHX_DC_ABI_VERSION; r.scanoutPhys = q.phys; r.width = q.width; r.height = q.height; r.dstPitch = q.pitch;
         const IOReturn rr = nvAccelDcCall(pb, PHX_DC_FN_SETUP, &r);
-        if (rr == kIOReturnNotReady) return false;
+        if (rr == kIOReturnNotReady) return kNvGpuNotDone;
         if (rr != kIOReturnSuccess) {
             gIopGpuSetup = 2;
             ALOG("iop: GPU copy refused by PhxBringup (0x%x): frames are copied by the CPU this boot", (unsigned)rr);
-            return false;
+            return kNvGpuNotDone;
         }
         gIopGpuSetup = 1;
         ALOG("iop: GPU copy ready: scan-out 0x%llx %ux%u pitch %u", (unsigned long long)q.phys, q.width, q.height, q.pitch);
@@ -1301,7 +1308,8 @@ static bool nvAccelGpuCopy(NVAccel *a, const struct NVRMVramRequest &q, IOMemory
     bzero(&r, sizeof r);
     r.version = PHX_DC_ABI_VERSION; r.src = md; r.srcBytes = (unsigned long long)h * pitch; r.srcPitch = pitch;
     r.width = w; r.height = h;
-    return nvAccelDcCall(pb, PHX_DC_FN_COPY, &r) == kIOReturnSuccess;
+    const IOReturn rc = nvAccelDcCall(pb, PHX_DC_FN_COPY, &r);
+    return rc == kIOReturnSuccess ? kNvGpuCopied : rc == kIOReturnTimeout ? kNvGpuUncertain : kNvGpuNotDone;
 }
 
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
@@ -1351,7 +1359,8 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         // (1.13-1.14.1), nvaccel_iop_blank about half of every copied frame, never on machines whose frames all flip.
         // Such a frame now keeps the previous picture on the panel instead.
         flt.phase(phxflt::kIopCopy | 1); // waiting for the surface's GPU work
-        nvSurfWaitReady(s->getSurfaceID());   // a copied frame is read here, so its GPU work must be done first
+        // a copied frame is read here, so its GPU work must be done first; if it is not, the frame is skipped (orch-121)
+        if (!nvSurfWaitReady(s->getSurfaceID())) { OSAddAtomic64(1, &gCntIopNotReadySkip); return kIOReturnSuccess; }
         if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
         const unsigned fmt = s->getPixelFormat();
         // WindowServer moves the display surface to 10-bit 'l10r' (ARGB2101010) once colour management is up; the panel
@@ -1416,12 +1425,20 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // Non-temporal stores (movnti, general registers only): the scan-out's system-RAM view (PhxFB) maps write-back
     // whatever cache mode it asks for, and plain stores left the frame in the CPU cache while the panel scanned the stale
     // DRAM under it, in stripes (2026-10-20). Through the BAR (uncached) they behave as plain stores.
-    // B-47 (orch-120): a BGRA frame from an IOSurface goes through the GPU; the CPU copy below only when that is off,
-    // refused or failed, and counted
+    // B-47 (orch-120/121): a BGRA frame from an IOSurface goes through the GPU; the CPU copy below only when that is off
+    // or was refused before anything was submitted, and counted. After an uncertain GPU copy nothing is written here.
+    if (gIopScanoutLocked) { OSAddAtomic64(1, &gCntIopLockedSkip); return kIOReturnSuccess; }
     bool gpuCopied = false;
     if (gIopGpu && !fromRes && !l10r && srcHold.r && srcHold.r->md) {
         flt.phase(phxflt::kIopCopy | 6); // GPU copy (PhxBringup display copy)
-        gpuCopied = nvAccelGpuCopy(a, q, srcHold.r->md, w, h, pitch);
+        const int g = nvAccelGpuCopy(a, q, srcHold.r->md, w, h, pitch);
+        if (g == kNvGpuUncertain) {
+            gIopScanoutLocked = 1;
+            ALOG("iop: GPU copy did not complete: the scan-out is locked, frames are skipped from now on");
+            OSAddAtomic64(1, &gCntIopGpuRefused);
+            return kIOReturnSuccess;
+        }
+        gpuCopied = g == kNvGpuCopied;
         if (!gpuCopied) OSAddAtomic64(1, &gCntIopGpuRefused);
     }
     if (gpuCopied) OSAddAtomic64(1, &gCntIopGpuCopies);
@@ -1689,6 +1706,8 @@ NVACCEL_CNT(nvaccel_iop_async_drop,    gCntIopAsyncDrop,    "frames dropped beca
 NVACCEL_CNT(nvaccel_iop_gpu_copies,  gCntIopGpuCopies,  "frames the GPU copied into the scan-out");
 NVACCEL_CNT(nvaccel_iop_cpu_copies,  gCntIopCpuCopies,  "frames the CPU copied into the scan-out (a GPU-copy trial needs 0)");
 NVACCEL_CNT(nvaccel_iop_gpu_refused, gCntIopGpuRefused, "frames the GPU copy refused or failed (then copied by the CPU)");
+NVACCEL_CNT(nvaccel_iop_notready_skip, gCntIopNotReadySkip, "frames skipped because their producer's GPU work did not finish in time");
+NVACCEL_CNT(nvaccel_iop_locked_skip, gCntIopLockedSkip, "frames skipped because an uncertain GPU copy locked the scan-out");
 static SInt64 gCntIopLate;
 NVACCEL_CNT(nvaccel_iop_late,          gCntIopLate,         "frames kept on the panel because the previous flip had not reached it yet (framebuffer answered busy)");
 NVACCEL_CNT(nvaccel_iop_src_maps,      gCntIopSrcMaps,      "copied-frame sources prepared and mapped (a new cache entry)");
@@ -1732,6 +1751,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_sse);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_gpu);           sysctl_register_oid(&sysctl__debug_nvaccel_iop_gpu_copies);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_cpu_copies);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_gpu_refused);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_notready_skip); sysctl_register_oid(&sysctl__debug_nvaccel_iop_locked_skip);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_max);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_sum);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap1);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap2);

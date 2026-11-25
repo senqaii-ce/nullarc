@@ -23,7 +23,7 @@ def func(sig):
 def main():
     bad = []
     pt = func('IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)')
-    gpu = pt.find('gpuCopied = nvAccelGpuCopy(a, q, srcHold.r->md, w, h, pitch);')
+    gpu = pt.find('const int g = nvAccelGpuCopy(a, q, srcHold.r->md, w, h, pitch);')
     cpu = pt.find('flt.phase(phxflt::kIopCopy | 4); // copying pixels')
     if gpu < 0 or cpu < 0 or gpu > cpu:
         bad.append('the GPU copy is not tried before the CPU copy')
@@ -37,11 +37,22 @@ def main():
         bad.append('the CPU copy block does not close before the sfence')
     if pt.find('srcHold') < 0 or pt.index('NVIopSrcHold srcHold;') > gpu:
         bad.append('the source hold does not cover the GPU copy')
-    g = func('static bool nvAccelGpuCopy(')
-    if 'gIopGpuSetup == 2' not in g or 'if (rr == kIOReturnNotReady) return false;' not in g or 'gIopGpuSetup = 2;' not in g:
+    g = func('static int nvAccelGpuCopy(')
+    if 'gIopGpuSetup == 2' not in g or 'if (rr == kIOReturnNotReady) return kNvGpuNotDone;' not in g or 'gIopGpuSetup = 2;' not in g:
         bad.append('setup: refusal not final, or "not ready" not retried')
-    if 'return nvAccelDcCall(pb, PHX_DC_FN_COPY, &r) == kIOReturnSuccess;' not in g:
-        bad.append('a frame counts as GPU-copied without PhxBringup reporting success')
+    if 'return rc == kIOReturnSuccess ? kNvGpuCopied : rc == kIOReturnTimeout ? kNvGpuUncertain : kNvGpuNotDone;' not in g:
+        bad.append('the copy result is not three-way (copied / uncertain / nothing submitted)')
+    # orch-121: off until enabled by hand after the self-test; unfinished producers skip; an uncertain copy locks
+    if 'static int gIopGpu = 0;' not in NV:
+        bad.append('the GPU copy is on by default')
+    if 'if (!nvSurfWaitReady(s->getSurfaceID())) { OSAddAtomic64(1, &gCntIopNotReadySkip); return kIOReturnSuccess; }' not in pt:
+        bad.append('a frame whose producer did not finish is still copied')
+    lock = pt.find('if (gIopScanoutLocked) { OSAddAtomic64(1, &gCntIopLockedSkip); return kIOReturnSuccess; }')
+    if lock < 0 or lock > gpu:
+        bad.append('a locked scan-out is not checked before any copy')
+    unc = pt[gpu:cpu]
+    if 'if (g == kNvGpuUncertain) {' not in unc or 'gIopScanoutLocked = 1;' not in unc or 'return kIOReturnSuccess;' not in unc:
+        bad.append('an uncertain GPU copy does not lock the scan-out and skip the CPU copy')
     call = func('static IOReturn nvAccelDcCall(')
     if 'return rr != kIOReturnSuccess ? rr : (IOReturn)r->status;' not in call:
         bad.append('the call result ignores the request status')

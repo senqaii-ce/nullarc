@@ -24,16 +24,16 @@ static constexpr uint32_t kDmaDataHeader = 0xC0055000u;            // PACKET3(DM
 static constexpr uint32_t kDmaDataControl = (3u << 29) | (3u << 20);   // SRC_SEL SRC_ADDR_TC_L2, DST_SEL DST_ADDR_TC_L2
 static constexpr uint32_t kDmaDataCpSync = 1u << 31;
 
-// The scan-out region (offset into VRAM, width x height at pitch, 32 bpp) may be registered only page-aligned, inside
-// `vramBytes` (what both the VRAM aperture and the carve-out cover) and clear of [avoidOff, avoidOff + avoidLen) (the
-// flight record). *bytes: pitch * height.
+// The scan-out region (offset into VRAM, width x height at pitch, 32 bpp) may be registered only page-aligned, its
+// page-rounded range (what gets mapped) inside `vramBytes` (what both the VRAM aperture and the carve-out cover) and
+// clear of [avoidOff, avoidOff + avoidLen) (the flight record). *bytes: pitch * height rounded up to whole pages.
 static inline bool regionOk(uint64_t off, uint32_t width, uint32_t height, uint32_t pitch, uint64_t vramBytes,
                             uint64_t avoidOff, uint64_t avoidLen, uint64_t *bytes)
 {
     if (!width || !height || width > 16384 || height > 16384 || pitch < static_cast<uint64_t>(width) * 4 || (pitch & 3) ||
         (off & 4095))
         return false;
-    const uint64_t b = static_cast<uint64_t>(pitch) * height;   // < 2^32 * 2^14: no overflow
+    const uint64_t b = (static_cast<uint64_t>(pitch) * height + 4095) & ~4095ull;   // < 2^46 + 4095: no overflow
     if (off > vramBytes || b > vramBytes - off)
         return false;
     if (avoidLen && off < avoidOff + avoidLen && avoidOff < off + b)
