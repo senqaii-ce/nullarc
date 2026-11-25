@@ -23,6 +23,7 @@
 #include "nvrm_vram_abi.h"
 #include "nvrm_gpuva_abi.h"
 #include "phx_scanout_gate.h"
+#include "phx_scanout_range.h"
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
 void phxAgdcRemove();
@@ -701,8 +702,29 @@ bool PhxAMDFB::start(IOService *provider)
     base &= ~(uint64_t)PAGE_MASK;
     fBase = (IOPhysicalAddress)base;
     PFBLOG("console: %ux%u row %u depth %lu at physical 0x%llx", fWidth, fHeight, fRowBytes, v.v_depth, (unsigned long long)fBase);
-    if (IODeviceMemory *sm = IODeviceMemory::withRange(fBase, (IOPhysicalLength)fRowBytes * fHeight)) {
-        fSurfMap = sm->map(kIOMapWriteCombineCache); sm->release();
+    // orch-119: every frame is written here, so the whole surface must lie in the GPU's VRAM aperture (the largest
+    // memory BAR), never in its doorbell or register BAR or past an aperture's end; it is mapped as a sub-range of that
+    // BAR, not as a free physical range (phx_scanout_range.h)
+    {
+        PhxBarRange bars[8] = {};
+        IODeviceMemory *dms[8] = {};
+        unsigned n = 0;
+        for (uint32_t i = 0; i < fPCI->getDeviceMemoryCount() && n < 8; i++)
+            if (IODeviceMemory *dm = fPCI->getDeviceMemoryWithIndex(i)) {
+                bars[n] = PhxBarRange{(uint64_t)dm->getPhysicalAddress(), (uint64_t)dm->getLength()};
+                dms[n++] = dm;
+            }
+        unsigned bi = 0; uint64_t off = 0;
+        const uint64_t bytes = (uint64_t)fRowBytes * fHeight;
+        if (!phxScanoutInVram(base, bytes, bars, n, &bi, &off)) {
+            PFBLOG("the console surface 0x%llx + %llu B is not inside the GPU's VRAM aperture: leaving the firmware framebuffer",
+                   (unsigned long long)base, (unsigned long long)bytes);
+            return false;
+        }
+        if (IODeviceMemory *sm = IODeviceMemory::withSubRange(dms[bi], off, bytes)) {
+            fSurfMap = sm->map(kIOMapWriteCombineCache); sm->release();
+        }
+        PFBLOG("console surface: BAR index %u + 0x%llx (%llu B)", bi, (unsigned long long)off, (unsigned long long)bytes);
     }
     if (!fSurfMap) { PFBLOG("the console surface at 0x%llx would not map write-combined", (unsigned long long)fBase); return false; }
     // IOFramebuffer::start makes the framebuffer's controller only from a dependent ID that is already set
