@@ -17,6 +17,7 @@
 #include <math.h>
 #define VK_NO_PROTOTYPES 1
 #include <vulkan/vulkan.h>
+#include "nvmtl_bounds.h"
 #include "nvmtl_vk.h"
 #include "nvmtl_tex_upload.h"
 #include "nvmtl_cmd_refusal.h"
@@ -6352,8 +6353,9 @@ int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_byte
 int nvmtl_vk_image_host_xfer(nvk_queue *q, nvk_image *img, nvk_buffer *hb, size_t offset, size_t row_bytes, int to_image)
 {
     const size_t bpp = img->bpp ? img->bpp : 4;
+    size_t addressed = 0;
     if (img->bw > 1 || img->bh > 1 || row_bytes % bpp || row_bytes / bpp < img->w || offset % 4 || offset % bpp
-        || offset > hb->size || row_bytes * (img->h - 1) + (size_t)img->w * bpp > hb->size - offset) return -1;
+        || !nvmtl_linear_span(row_bytes, img->w, img->h, bpp, &addressed) || !nvmtl_range_fits(offset, addressed, hb->size)) return -1;
     if (!to_image) nvmtl_vk_image_upload_barrier(img);   // a readback must observe a pending async upload: finish it first
     nvk_cmdbuf c; if (nvmtl_vk_cmd_begin(q, &c)) return -1;
     VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
@@ -7497,7 +7499,8 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
         nvlog("buffer texture: bytesPerRow %zu cannot hold %u texels of %u B", row_pitch, w, bpp); return -1; }
     if (g_linmod && row_pitch % 32) {
         nvlog("buffer texture: bytesPerRow %zu is not a multiple of 32 B (the texture header's linear pitch unit)", row_pitch); return -1; }
-    if (offset > b->size || (size_t)row_pitch * (h - 1) + (size_t)w * bpp > b->size - offset) {
+    size_t addressed = 0;
+    if (!nvmtl_linear_span(row_pitch, w, h, bpp, &addressed) || !nvmtl_range_fits(offset, addressed, b->size)) {
         nvlog("buffer texture: %ux%u at offset %zu pitch %zu overruns the %zu-byte buffer", w, h, offset, row_pitch, b->size); return -1; }
     PFN_vkGetPhysicalDeviceFormatProperties gfp = (PFN_vkGetPhysicalDeviceFormatProperties)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFormatProperties");
     VkFormatProperties fp; memset(&fp, 0, sizeof fp);
@@ -7562,9 +7565,15 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
         nvlog("buffer texture: refused on %s - image types 0x%x of 0x%x, bind at %zu (buffer %zu + %zu) vs alignment %llu",
               why, mr.memoryTypeBits, all, at, b->moff, offset, (unsigned long long)mr.alignment);
         pvkDestroyImage(g_dev, (VkImage)out->img, NULL); memset(out, 0, sizeof *out); return -1; }
-    if (mr.size > b->size - offset)
-        nvlog("buffer texture: image size %llu runs %llu B past the buffer's %zu at offset %zu (the tail of the last row, never addressed)",
-              (unsigned long long)mr.size, (unsigned long long)(mr.size - (b->size - offset)), b->size, offset);
+    // orch-108: the image is bound for its whole size, not just up to its last texel. Bind only when that whole range
+    // lies inside the backing this buffer owns (its pool range, dedicated allocation or imported span; else its own
+    // size), which lies inside the real allocation; otherwise the caller takes its copy path. 2026-11-25 a 896x176
+    // sub-rect ending at a 9216000-byte buffer's end (pitch 7680) was bound with 4096 B of its size past the buffer.
+    const size_t part = b->alloc ? b->alloc : b->size;
+    if ((uint64_t)mr.size > SIZE_MAX || !nvmtl_range_fits(offset, (size_t)mr.size, part)) {
+        nvlog("buffer texture: image size %llu at offset %zu does not fit the %zu B of backing this buffer owns - refused (copy path)",
+              (unsigned long long)mr.size, offset, part);
+        pvkDestroyImage(g_dev, (VkImage)out->img, NULL); memset(out, 0, sizeof *out); return -1; }
     VKCK(pvkBindImageMemory(g_dev, (VkImage)out->img, (VkDeviceMemory)b->mem, at), "vkBindImageMemory(buffer texture)");
     out->mem = b->mem; out->placed = 1; out->alloc = 0;
     VkComponentMapping swz = a8 ? (VkComponentMapping){ VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R }

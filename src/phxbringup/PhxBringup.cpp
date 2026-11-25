@@ -4033,9 +4033,11 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
     const uint64_t va = v->va_address & kVaMask;
     if (((v->va_address | v->offset_in_bo | v->map_size) & 4095) || v->map_size == 0)
         return kIOReturnBadArgument;
-    if (va < 0x10000 || va + v->map_size > (1ull << 48))
+    // orch-108: overflow-checked, so a wrapped sum cannot pass for a range inside the GPU VA space or the BO
+    // (va <= 2^48 - 1 after the mask, so the subtraction cannot underflow).
+    if (va < 0x10000 || v->map_size > (1ull << 48) - va)
         return kIOReturnBadArgument;
-    if (v->offset_in_bo + v->map_size > b->size)
+    if (v->offset_in_bo > b->size || v->map_size > b->size - v->offset_in_bo)
         return kIOReturnBadArgument;
 
     if (v->operation == PHX_AMDGPU_VA_OP_MAP) {

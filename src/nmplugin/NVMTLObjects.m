@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 
+#include "nvmtl_bounds.h"
 #import <QuartzCore/QuartzCore.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -830,8 +831,9 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
         // to get a usable pitch (10-23). Such a texture gets a private image instead, which the GPU refills from the buffer
         // when the buffer's bytes have changed (nvmtlSurfaceIn) and copies back after drawing into it (nvmtlSurfaceOut).
         const BOOL writes = (d.usage & MTLTextureUsageShaderWrite) != 0;
+        size_t addressed = 0;
         if ((!writes || nvmtl_vk_format_is_storage(vkf)) && bpp && bpr % bpp == 0 && bpr >= w * bpp && offset % 4 == 0 && offset % bpp == 0
-            && offset + bpr * (h - 1) + w * bpp <= _b.size
+            && nvmtl_linear_span(bpr, (uint32_t)w, (uint32_t)h, bpp, &addressed) && nvmtl_range_fits(offset, addressed, _b.size)
             && !nvmtl_vk_image_create_typed((uint32_t)w, (uint32_t)h, vkf, bpp, a8, 1, writes, 2u, 1u, &t->_i)) {
             copied = YES; t->_bufCopy = YES;
             static unsigned nc; if (nc++ < 8 || nc % 1000 == 0)

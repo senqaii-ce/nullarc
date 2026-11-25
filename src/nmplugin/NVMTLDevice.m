@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 
+#include "nvmtl_bounds.h"
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>   // the decode service finds the GPU in the I/O registry (#175)
 #import <Metal/Metal.h>
@@ -926,10 +927,10 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     if (hostOn && surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1) {
         void *base = IOSurfaceGetBaseAddress(surf);
         const size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf), al = nvmtl_vk_host_import_align();
-        // the surface is mapped in whole pages: its allocation rounded up to the import alignment is still its own
-        const size_t alloc = IOSurfaceGetAllocSize(surf), span = al ? (alloc + al - 1) & ~(al - 1) : 0;
-        if (base && al && !((uintptr_t)base & (al - 1)) && alloc && (size_t)w * (bpp ? bpp : 4) <= row
-            && h <= sh && row % 32 == 0 && row * (h - 1) + (size_t)w * (bpp ? bpp : 4) <= alloc) {
+        // the surface is mapped in whole pages: its allocation rounded up to the import alignment is still its own.
+        // Overflow-checked (orch-108): a wrapped product must not pass for a range inside the allocation.
+        size_t span = 0;
+        if (nvmtl_surface_import_span((uintptr_t)base, al, IOSurfaceGetAllocSize(surf), w, h, bpp, row, sh, &span)) {
             nvk_buffer hb;
             if (!nvmtl_vk_buffer_import_host(base, span, &hb)) {
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &hb, 0, row, &t->_i)) {

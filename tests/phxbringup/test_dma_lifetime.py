@@ -920,6 +920,16 @@ int main() {
   }
   assert(gDmaUnsafe&&gTlbTimeouts==1&&tlbRequests==1&&"B-62 tlb_ack: failDma missing");++cases;
  }
+ {reset();PhxBringup p;IOMemoryDescriptor md;IOAccelPhxNativeClient c(&p);   // orch-108: wrapped ranges are refused
+  c.bos[1]={&md,8192,2,0,nullptr,false};
+  assert(gemVa(c,PHX_AMDGPU_VA_OP_MAP,0,0x11000,0ull-0x10000,0)==kIOReturnBadArgument);   // va + size wraps 64 bits
+  assert(gemVa(c,PHX_AMDGPU_VA_OP_MAP,0,0x11000,0ull-4096,4096)==kIOReturnBadArgument);   // offset + size wraps
+  assert(gemVa(c,PHX_AMDGPU_VA_OP_MAP,0,0x11000,4096,0ull-4096)==kIOReturnBadArgument);   // offset far past the BO
+  assert(gemVa(c,PHX_AMDGPU_VA_OP_MAP,0,0xFFFFFFFFFFFFE000ull,0x4000,0)==kIOReturnBadArgument);   // past 2^48
+  assert(gemVa(c,PHX_AMDGPU_VA_OP_MAP,0,0x11000,8192,4096)==kIOReturnBadArgument);   // one page past the BO
+  for(uint64_t e:p.ptes)assert(!e);
+  assert(gemVa(c,PHX_AMDGPU_VA_OP_MAP,0,0x11000,4096,4096)==0&&p.ptes[0x11000/4096%8]);   // the last page itself maps
+  ++cases;}
  printf("%d DMA lifetime scenarios passed (production method bodies, fake hardware).\n",cases);
 }
 '''
