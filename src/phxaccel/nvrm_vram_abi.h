@@ -11,6 +11,10 @@
 #define NVRM_VRAM_FN_FREE     "nvFreeVram"
 
 #define NVRM_VRAM_FN_SCANOUT  "nvScanoutInfo"
+/* orch-113: a caller that will store through the returned kva sets this flag; the framebuffer then counts it as a
+ * writer (refusing while it stops) and the caller ends with NVRM_VRAM_FN_SCANOUT_DONE after its last store. */
+#define NVRM_VRAM_SCANOUT_WRITE 0x1u
+#define NVRM_VRAM_FN_SCANOUT_DONE "nvScanoutDone"
 
 #define NVRM_VRAM_BAR1_BUDGET (192ull * 1024ull * 1024ull)
 

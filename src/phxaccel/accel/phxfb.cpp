@@ -22,6 +22,7 @@
 #include <sys/sysctl.h>
 #include "nvrm_vram_abi.h"
 #include "nvrm_gpuva_abi.h"
+#include "phx_scanout_gate.h"
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
 void phxAgdcRemove();
@@ -76,6 +77,7 @@ class PhxAMDFB : public IOFramebuffer {
     // whole desktop lagged, 2026-10-20). This view comes out write-back although it asks for write-combined (frames
     // copied with plain stores stayed in the CPU cache: stripes), so the display pipe writes it with non-temporal stores.
     IOMemoryMap *fAliasMap = nullptr;
+    PhxScanoutGate fScanoutGate;       // writers through fSurfMap / fAliasMap, drained by stop() (orch-113)
     IOMemoryMap *fMmio = nullptr;      // BAR5, for the backlight PWM
     IOService *fBacklight = nullptr;   // the brightness parameter handler, named "backlight"
     unsigned fAliasTries = 0;
@@ -532,13 +534,17 @@ public:
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)) {
             NVRMVramRequest *r = (NVRMVramRequest *)p1;
             if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
-            if (!fSurfMap) return kIOReturnNotReady;
+            // a writer is counted before it gets the CPU view, and refused once stop() has begun (orch-113)
+            const bool writer = (r->flags & NVRM_VRAM_SCANOUT_WRITE) != 0;
+            if (writer && !phxScanoutEnter(&fScanoutGate)) return kIOReturnNotReady;
+            if (!fSurfMap || fStopping) { if (writer) phxScanoutLeave(&fScanoutGate); return kIOReturnNotReady; }
             IOMemoryMap *alias = gAlias ? aliasMap() : nullptr;
             r->kva = (void *)(alias ? alias : fSurfMap)->getVirtualAddress();
             r->phys = fBase; r->actualSize = round_page_64((uint64_t)fRowBytes * fHeight);
             r->width = fWidth; r->height = fHeight; r->pitch = fRowBytes;
             return kIOReturnSuccess;
         }
+        if (fn && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT_DONE)) { phxScanoutLeave(&fScanoutGate); return kIOReturnSuccess; }
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_ALLOC)) return vramAlloc((NVRMVramRequest *)p1);
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_FREE)) return vramFree((NVRMVramRequest *)p1);
         if (fn && (fn->isEqualTo(NVRM_GPUVA_FN_HANDLES) || fn->isEqualTo(NVRM_GPUVA_FN_ALLOC) || fn->isEqualTo(NVRM_GPUVA_FN_MAP) ||
@@ -779,8 +785,16 @@ void PhxAMDFB::stop(IOService *provider)
     gPhxFrameAbs = 0;
     if (fBacklight) { fBacklight->terminate(); OSSafeReleaseNULL(fBacklight); }
     OSSafeReleaseNULL(fMmio);
-    OSSafeReleaseNULL(fAliasMap);
-    OSSafeReleaseNULL(fSurfMap);
+    // orch-113: no new scan-out writer from here on; the CPU views go only after the last one has left. A writer that
+    // never leaves keeps them (a leaked mapping is safe; a released one could be reused under its stores).
+    phxScanoutClose(&fScanoutGate);
+    for (int i = 0; i < 2000 && !phxScanoutIdle(&fScanoutGate); i++) IOSleep(1);
+    if (phxScanoutIdle(&fScanoutGate)) {
+        OSSafeReleaseNULL(fAliasMap);
+        OSSafeReleaseNULL(fSurfMap);
+    } else {
+        PFBLOG("stop: %d scan-out writer(s) still active after 2 s: the scan-out mappings are kept", fScanoutGate.writers);
+    }
     OSSafeReleaseNULL(fVa);
     poolFree();
     IOFramebuffer::stop(provider);

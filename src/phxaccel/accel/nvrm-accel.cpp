@@ -517,6 +517,14 @@ public:
         return fb->callPlatformFunction(fSymScanout, false, r, nullptr, nullptr, nullptr);
     }
     const OSSymbol *fSymScanout = nullptr;
+    // orch-113: a writer that asked with NVRM_VRAM_SCANOUT_WRITE ends here after its last store into the scan-out
+    void doneFramebufferScanout(IOService *fb = nullptr) {
+        if (!fb) fb = fFB;
+        if (!fb) return;
+        if (!fSymScanoutDone) fSymScanoutDone = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_SCANOUT_DONE);
+        if (fSymScanoutDone) fb->callPlatformFunction(fSymScanoutDone, false, nullptr, nullptr, nullptr, nullptr);
+    }
+    const OSSymbol *fSymScanoutDone = nullptr;
     IOService *pipeFramebuffer(const void *pipe, unsigned *idx) {
         if (!pipe) return nullptr;
         IOService *fb = *(IOService *const volatile *)((const uint8_t *)pipe + 0x98);
@@ -1123,6 +1131,18 @@ NVDisplayPipe::NVIopSrcRef *NVDisplayPipe::iopMapSurface(unsigned id, IOMemoryDe
     return r;
 }
 
+// orch-113: a scan-out writer's hold on the framebuffer's CPU view, given back when the copy function returns (every
+// path after a successful NVRM_VRAM_SCANOUT_WRITE request), so PhxAMDFB::stop() can drain writers before unmapping.
+struct NVScanoutHold {
+    NVAccel *a = nullptr;
+    IOService *fb = nullptr;
+    bool held = false;
+    NVScanoutHold() = default;
+    NVScanoutHold(const NVScanoutHold &) = delete;
+    NVScanoutHold &operator=(const NVScanoutHold &) = delete;
+    ~NVScanoutHold() { if (held && a) a->doneFramebufferScanout(fb); }
+};
+
 // Holds a copy's source reference until performTransaction returns (after the post-copy sample reads).
 struct NVIopSrcHold {
     NVDisplayPipe::NVIopSrcRef *r = nullptr;
@@ -1301,7 +1321,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     struct NVRMVramRequest q;
     for (unsigned i = 0; i < sizeof q; i++) ((volatile unsigned char *)&q)[i] = 0;
     q.version = NVRM_VRAM_ABI_VERSION;
+    q.flags = NVRM_VRAM_SCANOUT_WRITE;   // orch-113: counted as a writer until scanHold goes out of scope
+    NVScanoutHold scanHold;
     IOReturn ret = a->askFramebufferForScanout(&q, fb);
+    if (ret == kIOReturnSuccess) { scanHold.a = a; scanHold.fb = fb; scanHold.held = true; }
     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
     if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
 
@@ -2597,11 +2620,16 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
     const unsigned h     = *(const volatile unsigned short *)(rr + 0xb2);
     const unsigned pitch = *(const volatile unsigned int   *)(rr + 0xb8);
     if (!w || !h || pitch < 4) { NVFLIPWHY("copyToScanout: source geometry %ux%u pitch %u", w, h, pitch); return false; }
+    // orch-113: the rows read must lie inside the source's memory, as performTransaction's resource path checks
+    if ((unsigned long long)h * pitch > vm->fBytes) { NVFLIPWHY("copyToScanout: source %ux%u pitch %u exceeds its %llu bytes", w, h, pitch, (unsigned long long)vm->fBytes); return false; }
 
     struct NVRMVramRequest q;
     for (unsigned i = 0; i < sizeof q; i++) ((volatile unsigned char *)&q)[i] = 0;
     q.version = NVRM_VRAM_ABI_VERSION;
+    q.flags = NVRM_VRAM_SCANOUT_WRITE;   // orch-113: counted as a writer until scanHold goes out of scope
+    NVScanoutHold scanHold;
     IOReturn ret = a->askFramebufferForScanout(&q);
+    if (ret == kIOReturnSuccess) { scanHold.a = a; scanHold.fb = a->fFB; scanHold.held = true; }
     if (ret != kIOReturnSuccess || !q.kva || !q.pitch) {
         NVFLIPWHY("copyToScanout: framebuffer would not describe its scanout (0x%x kva %p pitch %u)",
                   (unsigned)ret, q.kva, q.pitch);
