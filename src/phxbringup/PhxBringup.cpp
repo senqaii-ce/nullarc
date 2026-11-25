@@ -336,6 +336,7 @@ struct PhxZombie {
     bool host;
     uint8_t *kva;
     bool exported;
+    uint32_t handle;   // the BO's handle, for the late-write trap's record
 };
 static constexpr uint32_t kPhxMaxZombies = 1024;
 struct PhxHeldMemory {
@@ -671,7 +672,7 @@ private:
     IOReturn doBoCreate(IOExternalMethodArguments *a);
     IOReturn doBoFree(IOExternalMethodArguments *a);
     IOReturn doBoImportHost(IOExternalMethodArguments *a);
-    void boRelease(Bo &b);
+    void boRelease(Bo &b, uint32_t handle);
     bool boUnmapAll(uint32_t h);
     void reapZombies(bool all);
     bool reapDeadMaps(uint64_t done);
@@ -1434,28 +1435,30 @@ bool PhxBringup::lateTrapTake(IOMemoryDescriptor *md, uint8_t *kva, uint64_t siz
     IOLockUnlock(gLateLock);
     return held;
 }
-// From the 500 ms tick (force: at stop, release what is intact). A changed buffer is never released and GPU work stops.
+// From the 500 ms tick (force: at stop, release what is intact). A changed buffer is never released; GPU work stops at
+// the first change, before anything else is released, and while DMA is unsafe no held buffer goes back (orch-116).
 void PhxBringup::lateTrapSweep(bool force) {
     if (!gLateLock)
         return;
-    bool hit = false;
     IOLockLock(gLateLock);
     const uint64_t now = fltNs();
     phxlate::sweep(gLate, now, force, lateFlush,
         [](void *md) { static_cast<IOMemoryDescriptor *>(md)->release(); },
         [&](const phxlate::Entry &x, uint64_t off, uint32_t got) {
-            hit = true;
-            snprintf(gLateLast, sizeof(gLateLast), "pid %d buffer %llu B released %llu ms ago: offset 0x%llx reads 0x%08x, "
-                     "pattern 0x%08x", x.pid, static_cast<unsigned long long>(x.size),
-                     static_cast<unsigned long long>((now - x.freedNs) / 1000000), static_cast<unsigned long long>(off), got,
+            const uint64_t age = now - x.freedNs;
+            snprintf(gLateLast, sizeof(gLateLast), "pid %d BO %u, %llu B released %llu ms ago: offset 0x%llx reads 0x%08x, "
+                     "pattern 0x%08x", x.pid, x.handle, static_cast<unsigned long long>(x.size),
+                     static_cast<unsigned long long>(age / 1000000), static_cast<unsigned long long>(off), got,
                      phxlate::pattern(off));
+            // the flight record survives the reboot: who, where and what (late_write), then how big and how long held
             fltEvent(kFltEvHang + 12, static_cast<uint32_t>(x.pid), off, (static_cast<uint64_t>(got) << 32) | x.handle);
+            fltEvent(kFltEvHang + 13, x.handle, x.size, age);
             IOLog("PhxBringup: LATE WRITE into a released buffer: %s\n", gLateLast);
-        });
+            failDma(0, "late write into a released buffer (B-54 trap)");   // no lock taken: safe under gLateLock
+        },
+        [&]() { return dmaSafe(); });
     lateCounters();
     IOLockUnlock(gLateLock);
-    if (hit)
-        failDma(0, "late write into a released buffer (B-54 trap)");
 }
 
 // After every bring-up (adoption of the first queue, gpuLock held): point the fault default address at a page of our own,
@@ -3745,7 +3748,7 @@ void IOAccelPhxNativeClient::freeAll() {
     if (bos)
         for (uint32_t h = 1; h < PHXN_MAX_BOS; h++)
             if (bos[h].md)
-                boRelease(bos[h]);
+                boRelease(bos[h], h);
     reapZombies(true);
     // vmidFree drained and cleared the whole context: no mapping, dead or live, is left in a page table
     if (maps)
@@ -4099,12 +4102,12 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
     else
         visUsed -= b->size;
     if (inFlight) {
-        zombies[nZombies++] = Zombie{b->md, b->size, lastSeq, b->host, b->kva, b->exported};
+        zombies[nZombies++] = Zombie{b->md, b->size, lastSeq, b->host, b->kva, b->exported, h};
         OSIncrementAtomic(&gMemDeferred);
         *b = Bo{};
         return kIOReturnSuccess;
     }
-    boRelease(*b);
+    boRelease(*b, h);
     return kIOReturnSuccess;
 }
 
@@ -4171,18 +4174,18 @@ void IOAccelPhxNativeClient::reapZombies(bool all) {
         if (z.host)
             z.md->complete();
         // B-54 late-write trap: a driver-only buffer is watched before its pages go back
-        if (z.host || z.exported || !z.kva || !owner || !owner->lateTrapTake(z.md, z.kva, z.size, pid, 0))
+        if (z.host || z.exported || !z.kva || !owner || !owner->lateTrapTake(z.md, z.kva, z.size, pid, z.handle))
             z.md->release();
         memUncharge(z.size);
     }
     nZombies = keep;
 }
 
-void IOAccelPhxNativeClient::boRelease(Bo &b) {
+void IOAccelPhxNativeClient::boRelease(Bo &b, uint32_t handle) {
     if (b.host)
         b.md->complete();
     // B-54 late-write trap: a driver-only buffer is watched before its pages go back
-    if (b.host || b.exported || !b.kva || !owner || !owner->lateTrapTake(b.md, b.kva, b.size, pid, 0))
+    if (b.host || b.exported || !b.kva || !owner || !owner->lateTrapTake(b.md, b.kva, b.size, pid, handle))
         b.md->release();
     memUncharge(b.size);
     b = Bo{};

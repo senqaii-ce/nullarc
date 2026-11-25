@@ -11,7 +11,8 @@ BRINGUP_EVENTS = ['?', 'open', 'close', 'submit', 'kill', 'vmfault', 'power', 'a
                   'smu', 'bind', 'hang', 'wdt', 'cc6', 'KTEXT', 'DMA_STOP', 'CTX_HOLD', 'CTX_RECLAIM',
                   'vmfault_owner', 'vmfault_walk_a', 'vmfault_walk_b', 'fence_reject',
                   'fault_regs_lost',   # orch-109: a = default lo, b = default hi, c = CNTL of the lost setup
-                  'late_write']        # orch-115: a = owner pid, b = first changed offset, c = value << 32 | handle
+                  'late_write',        # orch-115: a = owner pid, b = first changed offset, c = value << 32 | handle
+                  'late_write_size']   # orch-116: a = BO handle, b = size, c = ns held before the change was seen
 FENCE_QUEUES = ('compute', 'gfx')
 FENCE_READERS = ('submit', 'retire', 'hangCheck')   # PhxBringup.cpp FenceReader
 # phxflight.h: kEvPower 1, kEvFbEvent 2, kEvIopFail 3, kEvResume 4, kEvAliasMap 5, kEvIopSrc 6

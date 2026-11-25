@@ -74,24 +74,34 @@ uint64_t firstChange(const Entry &x, Flush flush, uint32_t *got)
     return kNone;
 }
 
-// Checks every held buffer whose time is up (all of them with force): intact ones are released, a changed one is
-// reported once and kept for good. Returns the number released.
-template <class Flush, class Release, class Report>
-uint32_t sweep(Trap &t, uint64_t now, bool force, Flush flush, Release release, Report report)
+// Checks every held buffer whose time is up (all of them with force), in two passes: first every due buffer is
+// compared, and a changed one is reported (report() may stop DMA) and kept for good; only then are the intact ones
+// released, and only while canRelease() holds, so one late write anywhere keeps every held buffer, whatever the slot
+// order, and once DMA is unsafe (that hit or an earlier stop) nothing held goes back, force included (orch-116).
+// Returns the number released.
+template <class Flush, class Release, class Report, class CanRelease>
+uint32_t sweep(Trap &t, uint64_t now, bool force, Flush flush, Release release, Report report, CanRelease canRelease)
 {
-    uint32_t released = 0;
+    bool intact[kSlots] = {};
     for (uint32_t i = 0; i < kSlots; i++) {
         Entry &x = t.e[i];
         if (!x.used || x.hit || (!force && now - x.freedNs < kHoldNs))
             continue;
         uint32_t got = 0;
         const uint64_t off = firstChange(x, flush, &got);
-        if (off != kNone) {
-            x.hit = true;
-            t.hits++;
-            report(x, off, got);
+        if (off == kNone) {
+            intact[i] = true;
             continue;
         }
+        x.hit = true;
+        t.hits++;
+        report(x, off, got);
+    }
+    uint32_t released = 0;
+    for (uint32_t i = 0; i < kSlots; i++) {
+        if (!intact[i] || !canRelease())
+            continue;
+        Entry &x = t.e[i];
         t.checkedPages += (x.size + 4095) / 4096;
         t.bytes -= x.size;
         release(x.md);

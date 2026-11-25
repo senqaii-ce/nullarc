@@ -199,7 +199,8 @@ public:
  uint64_t done=0, ptes[8]{};
  // orch-115 late-write trap: what the client offers it (the trap itself: test_late_trap.py)
  bool trapTakes=false;unsigned trapOffers=0;uint64_t trapOfferedSize=0;
- bool lateTrapTake(IOMemoryDescriptor*,uint8_t *kva,uint64_t size,int,uint32_t){assert(kva&&!gpuDepth);++trapOffers;trapOfferedSize+=size;return trapTakes;}
+ uint32_t trapHandle=0;
+ bool lateTrapTake(IOMemoryDescriptor*,uint8_t *kva,uint64_t size,int,uint32_t handle){assert(kva&&!gpuDepth);++trapOffers;trapOfferedSize+=size;trapHandle=handle;return trapTakes;}
  bool ready=true, ack=true,isSleeping=false,suspended=false;
  enum : uint32_t {kFaultUnverified=0};uint32_t faultMode=1;
  bool pmResync=false,gfxOffAllowed=false,gfxPgOn=false;
@@ -279,7 +280,7 @@ public:
  IOReturn doBoFree(IOExternalMethodArguments*);
  bool boUnmapAll(uint32_t);
  void reapZombies(bool);
- void boRelease(Bo&);
+ void boRelease(Bo&,uint32_t);
  IOReturn doGemVa(IOExternalMethodArguments*);
  bool ensureVmid() {return vmid!=0;}
  bool reapDeadMaps(uint64_t);
@@ -946,6 +947,7 @@ int main() {
   if(zombie){assert(c.nZombies==1&&releases==0&&p.trapOffers==0);p.done=10;c.reapZombies(false);assert(c.nZombies==0);}
   const bool offered=kind==0;
   assert(p.trapOffers==(offered?1u:0u)&&"orch-115: the wrong buffers reach the late-write trap");
+  assert((!offered||p.trapHandle==1)&&"orch-116: the trap must get the BO's real handle, direct and zombie paths");
   assert(releases==((offered&&takes)?0:1)&&"orch-115: a trapped buffer was released, or an untrapped one kept");
   assert(uncharged==4096&&"orch-115: the client's accounting must drop the buffer either way");
   ++cases;}
