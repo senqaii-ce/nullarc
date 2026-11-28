@@ -2701,3 +2701,677 @@ branch, the previous boot's window 16:38:04-16:39:34 clean with its shutdown lin
 released 16:39:53, WindowServer frames on the panel, done 16:41:25, the guard confirmed the E26 profile, counters 0.
 The previous boot's last persisted kernel line was 16:39:04.570 (0.47 s after SIGTERM). Every shutdown on this Mac
 also leaves a shutdown_stall report, before the daily mode too (48 since 2026-11-2x): not from the guard.
+
+## GPU panel copy on RX16 (2026-11-26)
+
+On macOS 25G342 the first GPU-off boot loaded PhxBringup `FF517B66` and PhxAccel
+`B19F054D` at 03:16 CET. Boot `A51EDE98` had the firmware framebuffer, GPU
+state 64, kernel text checks on and zero fault, timeout, DMA and quarantine
+counters. Before installation, 14 archives containing 21,659 file entries and
+the Git bundle were verified after USB re-enumeration. The first installation
+rolled back because the caller's umask made the staged PhxAccel unreadable.
+Repeating the unchanged installation with the normal 022 mask succeeded.
+
+The single requested accelerated boot began at 03:19:54 CET (`874DDE62`).
+The guard accepted the previous boot's shutdown and reported `daily ready`.
+Daily mode was disabled for subsequent boots. Both queues were adopted, the
+copy used BAR, PM was 250 ms, CG state was 1, and async, SSE, vsync and
+surface GPU were enabled. The standalone copy self-test passed before panel
+setup. After enabling GPU panel copies, a 12-second plain moving window took
+the GPU count from 676 to 1,325 (+649), with CPU copies at 2,288 throughout.
+Those CPU copies accumulated before the switch. The boot ID and WindowServer
+PID 203 stayed the same.
+
+Local history comparison against `origin/main` at `8aba872`: the CPU alias
+display path was already present upstream (`98e9c7b`). On this branch,
+`6178400` (build 39) changed BO free to hold pages while immediately
+removing mappings. The B-49 tests and `1af6eba` identify and correct that
+ordering defect. E10 still reset on b63 with no retained VM fault, and the
+November 25 trial on `93DC2ED8` failed around 18 minutes with the GPU caught
+up and a CPU in the panel copy. These records do not identify a first bad
+commit for the hard reset. The new path changes who writes each eligible
+panel frame, allowing the CPU-copy hypothesis to be tested independently.
+
+Boot receipts, the install and rollback logs, raw panel samples, and window
+counter readings are in `~/rx16-build/out/phx-install-67eaa72-20261126/`.
+
+**Stability outcome: kernel panic at 450.804 s uptime (7 min 31 s).** The
+last panel sample was at 03:27:23.599 CET. Across 162 enabled samples spanning
+332.86 s the GPU count rose from 57 to 7,159 and the CPU count stayed at
+2,288. Both GPU copy counters agreed in the last sample. No refusal, copy
+failure, VM fault, DMA safety stop, TLB timeout, kernel text hit or late-write
+hit was sampled. WindowServer remained PID 203. Driver BO usage ranged from
+approximately 252 to 264 MiB in this interval. The system recorder still saw
+zero fault and late-write counts at 03:27:24.190, with 443,422 released pages
+checked. No video workload was part of this trial.
+
+The panic report says “Write fault on compressor map” in `kernel_task` during
+scheduler maintenance at `_compute_averages+0x26a`. It records shutdown as
+not begun, with 0% of the compressor limits used and swap space OK. The
+November 25 invalid-opcode panic hit the same function at +0x2b in the same
+kernel UUID. The installed boot collection's embedded kernel UUID matches the
+panic. At +0x26a its instruction writes to a fixed RIP-relative destination.
+Using the reported kernel collection slide gives expected page
+`0xffffff800bbf6000`; the reported fault page was `0xffffff8053bf6000`.
+The report has no instruction bytes from the faulting instant. This is a
+concrete discrepancy to investigate; which component caused it is unresolved.
+
+The retained flight's last submission was 48,222 with 48,220 observed complete.
+The last 25 submissions had a maximum gap of 3. The last active PhxAccel slot
+was phase 0x201 (surface producer wait), in a different thread from the one
+that panicked. No VM fault or kill appears in the retained event rings. The
+FCH flags were 0x00080800 with CF9=6, and no machine-check bank was valid.
+The sampler was interrupted. Recovery boot `BE604AA4` began at 03:27:52
+CET and passed the firmware-framebuffer and disarming checks with state 64.
+The full previous-flight buffer and SHA-256, panic excerpt and digest,
+matching-kernel analysis, and trial telemetry are in the package's
+`trial-loss-BE604AA4/` directory.
+
+The panel-copy acceptance check passed. Moving the observed panel copies
+onto the GPU was insufficient to prevent a system panic. The next diagnostic
+question is whether the scheduler code page or its translation changed before
+the fault. Two panics in that routine and zero sampled integrity hits leave
+this open. The single authorized trial is closed.
+
+### Native client completion notifications (2026-11-26)
+
+The RX16 branch inherited one pending user-fence slot per client from
+`d9e7f22` (October 20). On the unmodified `ea9c63a` source, two valid
+submissions requested writes to different offsets in the same buffer.
+After the first job retired, a wait for it returned success while its
+destination still held zero. The regression fails at that assertion.
+The same test passes on the working tree. [Upstream fix](https://github.com/luuumi-dev/nullarc/commit/7017335da92656bf2135cdb601a5520e3493e7fe)
+
+The RX16 implementation holds each original descriptor until publication
+or client close. Each client can hold 128 pending notifications. A full
+queue returns `kIOReturnBusy` before dispatching another job that needs
+a notification. The tests cover handle reuse, partial retirement, queue
+wraparound, close and quarantine, and publication before the late-write
+guard can take the buffer. The recorder reads the five new
+`phx_user_fences_*` counters. In particular, `queued` counts accepted
+requests and `overlap` counts those accepted while an older notification
+was still pending after checking retirement.
+
+All 22 PhxBringup test files passed, including 675 DMA lifetime scenarios.
+The isolated baseline and candidate kext builds produced the same seven
+warnings. Build 63 was kept and the candidate was only built locally.
+The 03:27 panic capture predates the counters and cannot establish whether
+this path was active. B-74 tracks the notification defect separately from
+the open cause of B-47/B-54.
+
+### Scheduler panics and GPU page validation (2026-11-26)
+
+**Archived evidence.** Both panic reports name the 25G342 kernel UUID. Their
+code locations land in the same 4 KiB page, at offset `0xa0000` within
+kernel text, after independently applying the slide for each boot. On
+November 25 the saved instruction pointer is two bytes into the four-byte
+instruction at `_compute_averages+0x29` in the boot collection. On November
+26 the trap backtrace points to the store at `+0x26a`. Its expected virtual
+destination page and the one in the panic differ by `0x48000000`. The linked
+store in the Boot KC has a different displacement from the standalone kernel
+despite their matching kernel UUID. Both comparisons above use the Boot KC.
+Neither report contains the executing bytes. Eight readable archived flight
+buffers, including both panic captures, predate the scheduler observation.
+The GPU-off buffer examined from November 25 had no valid flight header.
+
+Apple's public x86 trap handler takes the page-fault address from saved CR2.
+The VM code panics on a kernel write fault in the compressor range, and the
+scheduler function does write the load averages. A change to the destination's
+physical backing by itself would leave the instruction's computed virtual
+address unchanged. The open questions include the instruction bytes, control
+flow and captured trap state. The public source tag is a reference from the
+same kernel family. The installed binary establishes the instruction layout.
+[x86 trap handler](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/i386/trap.c#L696)
+[VM fault check](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/vm/vm_fault.c#L4994)
+[Scheduler](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/kern/sched_average.c#L286)
+
+**Comparable drivers.** The TongFang 7840HS/780M project identifies its
+driver as a build from the 760M fork of nullarc. That fork's `5cc233b`
+reports a fix for startup spin in the wait loop. RX16 already uses adaptive
+waits, and the fork's general `vmMap` still ignores the segment length.
+NootRX's maintainers identify different hardware abstraction requirements
+for RDNA3. None of these reports establishes a fix for the two RX16 panics.
+[TongFang](https://github.com/kevin8717/TongFang-7840HS-Hackintosh)
+[760M fork source](https://github.com/nerux-real/nullarc-760M/blob/5cc233be9b162219bd100ece0c2d28f73888fb43/src/phxbringup/PhxBringup.cpp)
+[NootRX 780M discussion](https://github.com/ChefKissInc/NootRX/issues/86)
+
+Linux amdgpu builds GART entries from DMA addresses. Nullarc upstream also
+calls for using the held surface's device-visible addresses and retaining
+the display mapping through completion. The local `vmMap` currently uses
+CPU physical segments. B-75 checks that each segment supplies a complete,
+aligned, representable page. Device-to-CPU address equivalence remains a
+separate question. E25 already recorded corruption with the IOMMU disabled.
+[Linux GART implementation](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/amdgpu_gart.c)
+[Upstream display analysis](https://github.com/luuumi-dev/nullarc/commit/3497d87b229e4839d8d2a03ebe9127f2a30f332b)
+[Apple DMA interface](https://developer.apple.com/documentation/kernel/iodmacommand)
+
+**Working-tree results.** B-75 rejects a bad segment before creating its leaf
+entry and uses the existing rollback and TLB policy for any earlier entries.
+The GEM regression covers short, empty, misaligned and unrepresentable
+segments on the second page, then retries the same VA with a valid descriptor.
+The scheduler observer uses the existing nominal 500 ms tick and committed
+flight ring on 25G342. Event 24 records changes to the boot copy of the fixed
+page, the two instruction windows, and its software physical-page mapping.
+It also records whether the boot windows matched the reference KC, flags
+seen since initialization, the first observed change and the last fully clean
+sample. A missing or unstable mapping makes the byte sample indeterminate.
+The observer publishes no physical addresses. A clean sample describes one
+CPU-side observation. Transient changes between samples and instructions
+fetched by another core remain outside its coverage.
+
+All 22 PhxBringup test files passed, including 679 DMA lifetime scenarios.
+Both added regressions failed at their intended assertions on the previous
+working-tree source. Control and candidate produced the same seven compiler
+warnings. The local build-63 candidate has UUID
+`1B3C5800-257B-3A90-B8E6-D9E1CB74E2E8`. The read-only check of boot
+`80B25ECF` found GPU state 64, the existing text guard active and the
+candidate counters absent. The boot history records shutdown at 03:33 and
+the next boot at 11:57. No new hardware trial was run.
+
+**Decision order**
+
+1. **Completed offline.** Reconcile both reports with the linked kernel,
+   run the mapping and observer regressions, build the candidate and resolve
+   its two mapping-lookup symbols against the installed boot collection.
+   The evidence package is `~/rx16-build/out/rx16-scheduler-audit-20261126/`.
+2. **Before a hardware comparison**, verify that the chosen candidate and
+   recorder are active on a firmware-framebuffer boot. Check that the named
+   `debug.phx_ktext_sched_clean_ns` reading advances across intervals. This
+   requires the boot reference, page contents and software mapping to match.
+   At the next normal boot, compare those times with committed flight events.
+   The November 26 accelerated trial remains closed.
+3. **If another incident is captured**, compare the newest sample time with
+   the trap uptime and retained heartbeat. A site or mapping change gives
+   an interval to correlate with buffer maps and display copies. A clean
+   last sample with a gap leaves the cause open. A rejected GPU segment
+   identifies a real caller for B-75 without attributing the panic to it.
+4. **Choose the next repair from that evidence.** For a rejected segment,
+   audit the supplying descriptor and its device DMA mapping. For a code-page
+   anomaly on a GPU-off boot, prioritize platform memory and CPU-side
+   integrity. If the anomaly appears with acceleration, correlate the affected
+   page with the lifetime of GPU-writable buffers. A subsequent comparison
+   needs the same workload, a matched baseline and repeated observation
+   before assigning a stability improvement.
+
+**Firmware validation preparation.** On boot `80B25ECF` the existing signed
+driver `FF517B66` and PhxAccel `B19F054D` passed their firmware-framebuffer
+and disarming checks. GPU state was 64 and the VM-fault, DMA-unsafe, hang-kill
+and TLB-timeout counters were zero. The observer timestamp was unavailable on
+this build. The package at `~/rx16-build/out/rx16-scheduler-gpuoff-20261126/`
+contains the signed candidate `1B3C5800`, the previous signed driver and
+recorder, and a boot-specific observation script. Signing preserved the UUID
+and all eight file-backed Mach-O sections. Fifteen install/rollback tests and
+four observation tests passed. The observer declined the preparation boot.
+The on-device acceptance measurement is pending.
+
+**Candidate installation.** On boot `80B25ECF` the approved firmware-only
+installation passed the read-only ESP preflight, staged signature and file
+checks, and installed the candidate and recorder. The installer preserved
+the prior signed driver and checked the boot configuration hash. The
+independent copy of the installed predecessor matched the expected files,
+the new recorder matched its package hash and ownership, and the ESP was
+unmounted. The loaded driver on this boot was still `FF517B66`. The new
+driver's observation belongs to the subsequent boot.
+
+### Firmware observation on 25G342 (2026-11-26)
+
+The requested restart was recorded at 16:08 CET. Boot `4905429C` began at
+16:08:44 and its postboot receipt passed at 16:08:54. The last panic report
+predated this restart. PhxBringup `1B3C5800` (build 63) and PhxAccel
+`B19F054D` loaded. IONDRVFramebuffer drove the display, GPU state was 64,
+and the GPU startup switches were off.
+
+The first reader used a process-relative Python 3.9 monotonic clock. It placed
+its seven reads near zero while the kernel timestamp exceeded 602 seconds,
+so it selected zero recorder rows. The package preserves that inconclusive
+result. A separate reader used the recorder's Mach absolute clock and timebase
+conversion. Its four validation tests passed, and a fresh Python process
+returned a timestamp inside the parent recorder clock's before/after bounds.
+
+At 16:21 CET the corrected reader and recorder PID 333 each captured seven
+samples. Both saw the last clean scheduler-page timestamp advance by 6.518 s.
+Six timestamps matched exactly between the two sources. The oldest clean
+reading was 0.437 s old in the direct reads and 0.472 s old in the recorder.
+The kernel text guard stayed active. Text hits, GPUVM faults, unsafe DMA
+events, hang kills, TLB timeouts and rejected physical segments stayed at
+zero. These observations validate the page monitor in firmware mode. The
+accelerated scheduler panic remains open. Both observations are in
+`~/rx16-build/out/rx16-scheduler-gpuoff-20261126/`.
+
+At the next ordinary boot, compare committed bringup event 24 from this boot
+with recorder rows in the **same uptime interval**. The finite ring may have
+already overwritten the 16:21 window. Use the last overlapping recorder rows
+and report any gap or invalid flight header explicitly.
+
+**Upstream review, November 26.** PR #18 addresses buffer lifetime. RX16
+already defers page and mapping retirement. E10 reset with that fix installed.
+PR #32 emits a cache acquire before every compute submission. RX16 emits the
+same acquire when the first indirect buffer requests it, on either queue.
+The RX16 panel-copy call explicitly selects the graphics queue and requests
+the acquire on every submission. PR #32 would leave that call unchanged.
+The upstream author reports incorrect results on reuse of a compute command
+buffer. An incorrect compute result with that flag clear would make #32
+worth testing independently. The archived RX16 scheduler panics contain
+no such observation. [PR #18](https://github.com/luuumi-dev/nullarc/pull/18)
+[PR #32](https://github.com/luuumi-dev/nullarc/pull/32)
+
+PR #43 restores Metal files lost in an OS update, a failure previously
+recorded in B-52. The November 26 accelerated boot had already submitted
+and completed GPU panel copies. PR #45 gates the Firebat fan-controller
+writes. The RX16 branch's PhxAccel source lacks that fan worker and register
+write. PR #14 reports a measured RX16 idle-power improvement. These three
+PRs address distinct observed symptoms. [PR #43](https://github.com/luuumi-dev/nullarc/pull/43)
+[PR #45](https://github.com/luuumi-dev/nullarc/pull/45)
+[PR #14](https://github.com/luuumi-dev/nullarc/pull/14)
+
+### Timing of the two scheduler panics (2026-11-26)
+
+The archived panic reports and flight snapshots matched the hashes in the
+earlier audit. The intervals below use the uptime printed in each panic
+report as their endpoint. Trap-entry time is unavailable.
+
+| Report | Last committed driver event | Gap to report uptime | Gap from driver heartbeat |
+| --- | --- | ---: | ---: |
+| November 25 | PhxAccel recorded a panel-copy source (`iop_src`) | 256 ms | 617 ms |
+| November 26 | PhxBringup recorded a queue submission (`submit`) | 296 ms | 764 ms |
+
+Both drivers still produced events within the final second covered by their
+respective reports. On November 26 the system recorder sampled zero general
+text hits 694 ms before the report uptime. Neither driver build measured
+the scheduler page in that interval. The last event identifies what the
+driver recorded. It cannot identify the writer of a corrupted page or
+establish that the submitted work completed.
+
+On firmware boot `4905429C`, the recorder captured 1,129 samples from
+16:08:52 to 16:28:34 CET. The clean timestamp advanced on every sample.
+Its maximum age was 504 ms and the largest interval between recorder rows
+was 1.248 s. All 1,129 text-hit and GPUVM-fault readings were zero. One
+startup row lacked GPU state and several safety counters. Each of the
+remaining 1,128 rows showed GPU state 64 and zero safety counters.
+
+The previous firmware boot (`80B25ECF`, older driver) left a valid v2
+snapshot across the planned restart. Its last 4,096 bringup events overlap
+969 recorder samples. Matching by Mach uptime revealed that the recorder's
+wall time ran 1.591–1.610 s ahead of the flight header's estimate in that
+window. The discrepancy exceeds both subsecond event gaps above. Use
+boot identity and Mach uptime for the next event-24 comparison.
+The evidence is in
+`~/rx16-build/out/rx16-scheduler-gpuoff-20261126/retention-and-panic-timing.json`.
+
+### Reset during accelerated startup on 25G342 (2026-11-26)
+
+The guard accepted one request at the planned 18:12 shutdown of firmware
+boot `4905429C`. On trial boot `B311FDA2`, PhxAMDFB took the panel, both
+compute and graphics queues were adopted, and phxboot selected BAR, PM 250,
+async, SSE, vsync and surface GPU. It released the accelerated display at
+18:13:46 CET. The system recorder saw GPU state 67 in 48 samples spanning
+49.19 s. WindowServer was PID 203 at 18:13:57 and 18:14:28. Its last sampled
+panel count reached 900. At 18:14:55 boot `F353AE02` started on the firmware
+framebuffer. The guard recorded no shutdown for the trial. The recovery
+boot passed its checks and subsequent accelerated boots were disarmed.
+
+The interruption occurred during phxboot's 90-second startup observation,
+before its completion marker, the manual display-copy self-test, the switch
+to GPU panel copies, or the moving-window workload. The 15-minute panel-copy
+comparison therefore has no result. The reset register reported
+`fch_s5=0x00800800 cpu-shutdown`; no machine-check bank was valid. No new
+kernel panic or WindowServer diagnostic report was found at recovery.
+
+The recovery receipt's SHA-256 matched the retained 1 MiB trial snapshot.
+All 88 committed scheduler-page events from uptime 30.204 to 73.881 s
+had clear current and cumulative flags. Both boot instruction windows
+matched. All 41 overlapping system-recorder samples matched exact clean
+timestamps from the ring. The final GPU progress sample at 73.884899 s had
+3,960 submissions and graphics fence 3,960 complete. The latest clean
+page check preceded it by 4.055 ms. The hardware reset time is unknown.
+No VM fault or kill occurred in the retained ring. All 48 accelerated
+telemetry rows recorded zero VM faults, unsafe DMA, hang kills, TLB
+timeouts, rejected physical segments and kernel text hits. Empty active
+slots have limited diagnostic value because both writers recorded slot
+claim drops. BO usage peaked at 319.1 MiB during the captured boot.
+
+The last system sample counted 3,867 user fences queued and 3,867
+published, including 1,191 overlapping requests and zero discarded fences.
+This verifies use of the B-74 path on hardware. The counters cannot verify
+the value at each destination. The earlier firmware boot also yielded a
+valid snapshot. All 646 overlapping recorder rows matched clean timestamps
+among 1,366 committed page observations.
+
+The permanent recorder on the trial lacked separate CPU and GPU panel-copy
+counters. Its total frame count cannot reconstruct that split. The local
+recorder now includes the copy-mode switch, CPU and GPU counts, refusals,
+the display-copy self-test and state, completed copies and failures, and the
+async and surface-GPU flags from its first sample. The new regression
+failed on all ten missing keys and passed after the change. All eight
+recorder tests and eight flight-decoder tests passed. The recovery boot
+continues to run the previously installed recorder.
+
+The two matched snapshots, telemetry, reset source and disarming receipt
+are in `~/rx16-build/out/rx16-scheduler-accelerated-20261126/`. This
+incident narrows the conditions needed to reproduce a reset to the
+accelerated startup path, before the optional GPU panel-copy test. The
+component that initiated the reset remains unknown.
+
+### Panel source and producer waits (2026-11-26)
+
+A SHA-256 check against the archived receipts preceded decoding. Five
+captures contained 9,112 committed panel-source observations. B53 steps,
+B54 daily, trial 2, and the 03:27 loss retained 2,048, 2,048, 2,047 and
+2,048 cached-source events respectively. B311FDA2 retained five new and
+916 cached-source events. The busy-eviction counter was zero throughout
+these records. Four earlier valid captures had no committed source events.
+Those four provide no coverage for this comparison.
+
+The system recorder also captured the producer wait in GPU state 67. On
+B311FDA2 its per-boot maximum rose from zero to 53,807 µs across 48
+samples. On 874DDE62 it rose from zero to 61,805 µs across 414 samples.
+These values establish that the waits actually ran. They do not identify
+which surface waited or whether that surface was marked again before the
+copy. The selected telemetry rows and hashes of the source flights are in
+`~/rx16-build/out/rx16-panel-source-audit-20261126/source-and-wait.json`.
+
+Commit `9479f69` added the initial producer-ready check. Commit
+`f5613c6` rechecked the WindowServer generation when granting the panel
+writer. A second command buffer from the same WindowServer can mark the
+same IOSurface pending between those checks without changing generation.
+The host regression exercised that ordering with the previous grant and
+accepted the pending source. The working-tree candidate checks generation,
+pending source ID and lost tracking together under the marks lock. It
+skips the frame before the optional benchmark, CPU copy or GPU copy.
+The checks add no producer wait under the panel writer lock. A mark that
+arrives after the grant remains outside this check.
+
+The same-source regression and the overflow case pass, as do all seven
+PhxAccel test files and the eight recorder tests. The baseline and candidate
+kexts both built with zero warnings and passed signature verification.
+The recorder candidate includes `nvaccel_iop_producer_skip`, producer
+mark and overflow counts, and the initial-wait and drain skip counts.
+The new counter counts grant refusals, including a loss of tracking.
+Neither candidate was installed. Recovery boot F353AE02 remained in state
+64. B-76 has an offline reproducer. The hardware reset in B-47 is open.
+
+### Unconfirmed Metal writes and panel copy timing (2026-11-26)
+
+The E9 sampler recorded 15,939 panel frames at 20:36:20. At 20:36:25 it
+recorded 15,986 frames, one VM fault and one hang kill. At 20:36:30 the
+counts reached three faults and two kills. Frames stayed at 15,986
+through the final 20:36:56 sample. WindowServer's fence wait expired at
+20:36:45. Fixing how the plugin handles that timeout cannot explain E9's
+initial fault. On B311FDA2 the final graphics fence was already at 3,960
+of 3,960 issued. Neither archive recorded individual producer marks.
+
+The Metal plugin imported in `2ed72d4` released a command buffer's
+remaining surface marks even after an uncertain submission result.
+Its error path could quarantine the part and still tell the panel the
+same IOSurface was ready. Cleanup also skipped an uncertain submit-ahead
+failure if the part had no fence handle. The candidate stops new
+submit-ahead work on that command buffer before it examines the outstanding
+parts. It transfers the affected surfaces' counted holds to quarantine
+before ordinary completion releases the other surfaces. Another command
+buffer finishing on the same surface cannot clear the retained mark.
+That mark lasts for the disabled backend's process lifetime. The existing
+kernel drain handles a successor WindowServer. The plugin continues
+reporting submission failure to the caller.
+
+For normal frames the PhxAccel candidate records the first pending mark
+for the granted IOSurface before the panel writer releases its lock.
+`nvaccel_iop_producer_skip` counts refusals at the grant. The new
+`nvaccel_iop_producer_overlap` counts affected copy attempts after a
+grant. Committed PhxAccel flight event 7 identifies the surface and
+WindowServer PID. It records a producer's intent. It cannot establish
+that GPU stores reached the pixels during the transfer. Both a completed
+copy and an uncertain GPU return close the observation. Mark delivery and
+GPU scheduling continue without waiting for the panel writer.
+
+Offline validation exercised overlapping ownership, split submissions
+with the same surface, uncertain fence and submit-ahead results, ordinary
+rejection, and successful retirement. The old code failed when another
+holder released the uncertain surface. The recorder and decoder distinguish
+a missing counter or uncommitted event from an observed overlap. The
+review binaries, checksums and test results are in
+`~/rx16-build/out/rx16-panel-fence-candidate-20261126/verification.json`.
+The native plugin build emitted 336 warnings on both baseline and candidate.
+PhxAccel built with zero warnings and its signature verified. The candidate
+is staged for review. B-47 remains open.
+
+### Panel fence candidate stopped before GPU initialization (2026-11-27)
+
+The first installer rolled back after `watch-now` removed the readiness file
+of a guard already running on F353AE02. Launchd left that process running.
+It had already written its file and did not write it again. The corrected
+installation restored the bundle permissions from the original signed
+bundles. The installed PhxAccel and the auxiliary kernel collection both
+contained FE9E660A. The B9AF4206 Metal executable was readable by a
+regular user and its bundle passed signature verification.
+
+D8B290A6 booted at 10:45:40 CET on 25G342 after a recorded normal shutdown.
+PhxBringup 1B3C5800 and PhxAccel FE9E660A were loaded, IONDRVFramebuffer
+owned the panel, GPU state was 64 and the kernel code check was on. The
+firmware guard reported ready at 10:48:49. Its shutdown record showed a
+healthy session, an explicit request and a confirmed arming.
+
+On 7A8813F8 at 10:49:44 phxboot accepted that request. It then found
+`/var/db/phxboot.pending` and logged “previous attempt did not finish”.
+The intervening firmware branch returns before the pending-marker check.
+The install and arming preflights had checked the next-boot tokens but
+had missed this independent marker. Its contents did not identify the
+boot that created it. Phxboot consumed it, blocked automatic re-arming
+and kept the firmware framebuffer. GPU state stayed at 64, with zero
+kernel integrity hits, VM faults, DMA unsafe events, hang kills, TLB
+timeouts and late hits at inspection. No graphics queue adoption, Metal
+desktop or animated-window measurement was observed. The previous-flight
+SHA-256 matched the postboot receipt and the header matched the preceding
+firmware session. There is no accelerated runtime from this attempt to
+compare with B311FDA2.
+
+Evidence is in `~/rx16-build/out/rx16-panel-fence-trial-20261126/`,
+including the corrected install receipt, the intermediate firmware check
+and `startup-7A8813F8-A348-4D0B-A4E0-41B24FED4148/startup.json`.
+
+The operator preflight now checks the pending marker before touching the
+guard. The request button reports it before writing a request, and the
+guard checks it again at shutdown. A second `watch-now` preserves an
+existing ready file. It checks the service state, boot, mode and guard
+journal before accepting an existing receipt. The old source reproduced
+the lost receipt and accepted a pending startup at both preflight and
+shutdown. The five affected and adjacent test suites passed 136 tests.
+These changes are in the working tree. The boot scripts installed for the
+trial are still the versions recorded by its installation receipt.
+
+At 11:09 CET the same WindowServer PID 203 was still running on the
+firmware panel. The kill switch was present, daily and one-shot request
+files were absent, and NVRAM reported the graphics boot variable absent.
+The final `trial-result.json` records zero seconds of accelerated workload.
+B-47 remains open.
+
+### Accelerated startup interrupted before the window test (2026-11-27)
+
+The guard accepted one request at the ordinary shutdown of firmware boot
+`1F83DABB`. On macOS 25G342, boot `66F3B3D1` reached daily ready, attached
+PhxAMDFB to the panel, adopted the compute and graphics queues, and released
+the display at 12:44:18 CET. At 12:44:52 the disable operation had succeeded.
+Its targeted file query found WindowServer PID 203 mapping the candidate
+Metal executable as text, device `0x1000009`, inode 3417201. Two independent
+process samples also identified PID 203. After recovery the executable
+matched the installation SHA-256, UUID B9AF4206, path and inode. The recovery
+device number was `0x100000b`. A same-boot stat and a post-M2 PID check
+were unavailable. The trial's unified log independently recorded 445
+messages from sender UUID B9AF4206 in PID 203. At 12:44:19.748 that
+image reported the AMD Radeon 780M (RADV PHOENIX) active in WindowServer.
+
+| Startup evidence | Observation |
+| --- | --- |
+| GPU-active interval | 60 system-recorder samples spanned 61.28 s of Mach uptime in state 67. The complete BAR, PM 250, CG 1, async, SSE, vsync and surface-GPU profile covered 57 samples across 58.16 s. |
+| Panel and timing | CPU panel copies reached 985. GPU panel copies and refusals stayed at zero. Across the complete profile, all-head panel transactions averaged 16.94/s. Synthetic VBL averaged 60.01 Hz with mean timer lateness of 85.26 µs. This was ordinary startup with variable screen activity. |
+| GPU memory and fences | BO usage peaked at 201.45 MiB and ended at 178.56 MiB. The last sample recorded 4,110 user fences queued, 4,110 published and zero discarded. |
+| Safety and surface ownership | Each accelerated sample reported kernel text checking enabled. VM faults, unsafe DMA, hang kills, TLB timeouts, text hits and producer grant skips and overlaps stayed at zero. The retained PhxAccel ring covered all 1,007 reserved events, including 1,006 source selections and no overlap event. |
+| Planned workload and power | The M2 completion line and moving-window samples were absent. Verified workload duration was 0 s. The permanent startup recorder lacked the SMU update counter, so fresh package-power coverage was 0 s. |
+
+The last regular telemetry row was at 12:45:17.190 CET. The independently
+matched flight snapshot continued for another 0.87 s of Mach uptime past
+that row. At uptime 84.382 s the periodic GPU progress counter showed
+4,148 jobs issued and graphics fence 4,148 complete. At 84.856 s the
+last submit issued fence 4,206 and observed 4,205 complete. The last
+sequence-consistent panel source selection followed 81 µs later.
+Completion of 4,206 is unknown. There was no active slot in the snapshot.
+Both writers reported nested slot drops.
+
+In this trial, B311FDA2 and 874DDE62, every retained submit was on the
+graphics queue. Together the snapshots contained 11,571 submits. Each
+range was contiguous and each recorded a maximum observed fence lag of
+three in the final three seconds of submissions. Both startup losses
+included submissions from two context handles. These observations narrow
+the queue investigation to graphics for the captured intervals.
+
+The trial's kernel log identified the panel destination as BAR 0 at
+offset zero, 9,216,000 bytes. The logged BGRA IOSurfaces used 7,680 bytes
+per row for 1,920 × 1,200 pixels. For that geometry the driver's last
+row ends exactly at the end of the mapped range. Thirteen offline
+scanout-range cases passed. This checks the byte bounds for the observed
+geometry. Device address translation and page ownership are separate
+questions.
+
+The oldest retained bringup slot (sequence 681) had a matching commit
+number but a timestamp of 84.883 s. Its successor was stamped at 33.362 s.
+We excluded that slot from final-event ordering. The remaining 102
+scheduler-page observations had clear current and cumulative flags. The
+latest of these preceded the last panel source selection by 475 ms.
+
+Recovery boot `09AF295C` began at 12:45:39 and passed the firmware
+startup checks. The retained 1 MiB snapshot matched the recovery receipt
+(SHA-256 `c21a2f1b…`) and the trial recorder's Mach and wall clocks.
+The reset register returned `fch_s5=0x00080800 cf9=6` with no valid
+machine-check bank. The guard journal and system shutdown history contained
+no shutdown entry for the trial. The persisted system log for the queried
+processes ended at 12:44:51, before the final telemetry. At inspection,
+the public diagnostic directories held no new matching panic or
+WindowServer report. The source of the reset is unknown.
+
+This run establishes that the new surface-ownership checks, CPU panel
+copies and a mapped candidate Metal driver can coexist with another
+startup loss. The optional GPU panel copy and the planned moving window
+were never needed to reach that failure. The next investigation can use
+the startup path shared with B311FDA2, including GPU submissions and
+the panel's CPU source and destination mappings. The normal-use, video,
+power and sleep/wake comparisons remain outstanding.
+
+Raw and derived evidence is in
+`~/rx16-build/out/rx16-panel-desktop-20261127/trial-loss-09AF295C/`.
+The package's `measurement-performance.json` records the empty workload
+sample set. The previous 49.19 s on B311FDA2 also measured startup only.
+The working-tree system recorder now collects head-0 presents, SMU
+running state and the SMU update count from startup. The three missing
+fields failed the recorder regression before the change. All eight
+recorder tests and nine flight-decoder tests passed afterward. The
+recovery boot continues to use the installed recorder.
+
+### AMD IOSurface image binding on the interrupted startup (B-78)
+
+On boot `66F3B3D1`, WindowServer PID 203 logged eight direct image imports for
+seven distinct 1920×1200 surfaces with a 7,680-byte pitch (IDs 1–6 and 13).
+The messages came from Metal image `B9AF4206` on the Radeon 780M.
+The same process selected GPU buffer transfers for surfaces 68, 69 and 22,
+and the CPU path for both logged planes of surface 17. The time-ordered
+records are in `rx16-panel-desktop-20261127/host-import-review/surface-routes.json`.
+
+Commit `554b2ae` introduced the direct IOSurface path on 21 October.
+It imported populated host pages, bound that allocation to an image created
+without the external handle type, and treated the pixels as synchronized.
+Vulkan requires that handle type on the image at creation. Declaring it
+also requires the image to start in the undefined layout. The previous
+preinitialized layout cannot preserve existing IOSurface pixels under that
+contract. [Vulkan image memory binding](https://docs.vulkan.org/refpages/latest/refpages/source/vkBindImageMemory.html#VUID-vkBindImageMemory-memory-02989)
+and [image creation](https://docs.vulkan.org/refpages/latest/refpages/source/VkImageCreateInfo.html#VUID-VkImageCreateInfo-pNext-01443).
+
+The candidate keeps those pages in an external transfer buffer and renders
+into a private image. The existing surface synchronization copies pixels in
+on first use or a seed change and publishes writes back. WindowServer's
+display submission waits for worker completion when it writes a private
+surface. A transfer whose fence cannot be confirmed retains its texture and
+backing for the process lifetime. A WindowServer write retains a pending
+surface mark when kernel marks are available. An unsupported external buffer
+uses the CPU staging path.
+
+The old factory failed the 1920×1200 regression. The new factory passed all
+five cases. A native test exercised the production synchronization methods
+on real 1920×1200 and padded 44×30 IOSurfaces using an in-memory queue.
+It verified the initial pixels, row padding, seed changes, duplicate upload
+suppression, fallback and the lost-fence outcome. Sixteen combinations checked
+the WindowServer wait decision and error result. The bounds suite passed
+712,882 cases. The x86_64 plugin built with the same warning count as its
+local baseline (336). The before/after builds, test results and installed
+identity are in `host-import-review/`.
+
+The API defect is established. Its contribution to B-47 remains unknown.
+E19 and E20 each completed a 31-minute workload with opposite host-import
+settings. Neither the October commit date nor the API violation dates the
+onset of the more frequent resets. Boot `66F3B3D1` ended before M2 completed
+and before the planned moving window started. Its zero workload samples
+leave head-0 presents/s, synthetic VBL, timer lateness and updated-SMU
+power coverage unmeasured for that workload.
+
+The current package has consumed its single accelerated request. A separate
+hardware comparison would keep the kexts and display profile fixed, change
+the Metal candidate, and verify its loaded UUID, M2 completion and surface
+route first. The moving-window stage should measure frame pacing, BO growth
+and package power from fresh SMU updates. The private image requires additional
+backing and can add full-surface transfers. Video/input, sleep/wake and
+longer daily use are later stages.
+
+Two x86_64 SwiftShader libraries with different file hashes subsequently
+executed the candidate's transfer routine on a Vulkan 1.3 CPU device.
+Both report that `VK_EXT_external_memory_host` is unavailable. The complete
+plugin also requires 64-bit shader addresses and declined initialization on
+both drivers. The standalone fixture used the unchanged transfer routine,
+a Vulkan-allocated coherent buffer, a private image and real queue fences.
+Each driver completed 18 transfers and verified 28,346,400 bytes including
+row padding and guards. The cases covered 1920×1200, 44×30 and 1876×30.
+Unaligned or out-of-range requests issued zero submissions. These measurements
+cover copy commands and layouts. AMD host import and display timing still
+require hardware.
+
+The staged bundle `CB03EF47` passed deep, strict signature verification and
+loaded in a user process. Its only changed bundle file is the Metal executable.
+The eight companion files and the linked libraries match the installation.
+All 32 file-backed Mach-O sections of the local before-build match the
+corresponding sections of installed `B9AF4206`. The companion readiness check
+matches the WindowServer PID and a positive panel-frame count from the same
+completed M2 section, then compares the mapped file's device and inode against
+the candidate on that boot. Seven archived completed M2 sections passed the
+parser and the interrupted trial was rejected. Receipts are in
+`host-import-review/software-vulkan-verification.json` and
+`host-import-review/staged-metal/receipt.json`.
+
+### 28 November follow-up on the interrupted panel trial
+
+The accelerated request from `1F83DABB` was consumed on `66F3B3D1`.
+The guard reached daily ready in that boot. Its last matching PhxBoot
+section ends after the release at 12:44:18 CET, before M2 completion.
+The panel workload recorded zero seconds. The later sections, in order,
+belong to firmware boots `09AF295C`, `071AE974` and `C168E1AC`.
+The shutdown history records shutdowns at 17:05 and 17:08 CET on
+27 November, on either side of the 17:06 firmware boot. The next boot
+started on 28 November at 12:02:12 CET. These entries establish
+distinct shutdowns and do not identify who requested them.
+
+The postboot receipt at 12:02:21 CET matched `C168E1AC`. Its previous
+flight area contained 1,048,576 zero bytes with SHA-256 `30e14955…`.
+The preserved flight from the accelerated trial still hashes to
+`c21a2f1b…`. The live system reported GPU state 64, kernel text checking
+enabled, and zero VM faults, hang kills, unsafe DMA, TLB timeouts, late
+hits and kernel text hits. The one-shot and daily markers were clear.
+The installed Metal executable was `B9AF4206`; the loaded kexts were
+`FE9E660A` and `1B3C5800`.
+
+The package performance reader previously raised a file error when called
+on this confirmed pre-workload interruption. It also counted the interval
+between the launch baseline and the first visible window in a regression
+fixture. The reader now reproduces the empty report from the interruption
+record, requires a visible unlocked workload window at both ends of each
+measured interval, and integrates package power only when each endpoint
+has an observed SMU update. The fixture covers changes of boot, compositor,
+polling period, missing window, stale counters and a truncated final sample.
+Running the reader against this trial returned zero seconds of head-0, VBL
+and fresh-power coverage. The startup-only VBL and timer values above remain
+the only timing measurements for this boot. The machine-readable attribution
+is in `rx16-panel-desktop-20261127/postboot-review-C168E1AC.json`.
