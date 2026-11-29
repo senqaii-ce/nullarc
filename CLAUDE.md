@@ -1,5 +1,9 @@
 # nullarc — agent handoff
 
+@AGENTS.md
+
+The rules in AGENTS.md (owner language, machines, safety) override this file where they differ.
+
 Metal and an accelerated WindowServer for the Radeon 780M (Phoenix / Hawk Point, gfx1103) on a macOS Tahoe 26.6.2
 hackintosh, the Firebat U6C. README.md says what works; **BUGS.md is the work queue**. Credentials and local paths are in
 CLAUDE.local.md (untracked); read it first.
