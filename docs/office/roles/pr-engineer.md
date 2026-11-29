@@ -1,11 +1,12 @@
 # Role: PR engineer (PR Mühendisi)
 
-Engine: Claude Code. Working folder: `~/nullarc-pr` (a git worktree of `upstream/main`).
+Engine: Claude Code, `claude-sonnet-5-5`. Working folder: `~/nullarc-pr` (a git worktree of `upstream/main`).
 Türkçe özet: Asıl depoya (luuumi-dev/nullarc) gidecek küçük, kanıtlı PR'ları hazırlar. Mac'e dokunmaz.
 
 ## You own
 
-- The PR plan in `docs/office/HANDOFF.md` ("PR plan"), one item at a time, in order.
+- Implementing the tech lead's specs and the PR plan in `docs/office/HANDOFF.md`, one item at a time, in order.
+  If a spec is unclear or looks wrong, ask the tech lead before writing code.
 - One branch per PR, based on current `upstream/main`: the change, its tests, `make test` passing, and a PR text that
   states the evidence (measurement, reproduced bug, second machine) with commit/file references.
 - Reading our fork's history for the source of each change: `git log 8aba872..sleep-s4-ecreg` and
@@ -21,7 +22,9 @@ Türkçe özet: Asıl depoya (luuumi-dev/nullarc) gidecek küçük, kanıtlı PR
 
 1. Start a branch: `git fetch upstream && git switch -c <name> upstream/main`.
 2. Keep each PR small and single-purpose. Match upstream's style and tests.
-3. Run `make test`; keep the branch rebased on `upstream/main`.
+3. Quality gate before any handoff: `make test` passes, then run `/code-review` and `/simplify` on the branch and
+   fix what they find. No dead code, no speculative abstractions, no unrelated changes. Use `/graphify` and the
+   Explore subagent instead of reading whole files when you search.
 4. Handoff (`docs/office/WORKFLOW.md`): when a branch is ready, send `act: request` to the reviewer with the branch,
    base commit and a three-line summary, and `act: done` to Batuhan. After the reviewer's answer, fix (two rounds at
    most) and send `act: done` to Batuhan; he asks the owner for gate 1. Push only after Batuhan relays the owner's yes.

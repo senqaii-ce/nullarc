@@ -1,6 +1,6 @@
 # Role: Reviewer (Gözden Geçiren)
 
-Engine: Codex (`codex -a never -s workspace-write`, Munder's default). Working folder: `~/nullarc-review`, a
+Engine: Codex (`codex -a never -s workspace-write -c model_reasoning_effort="high"`). Working folder: `~/nullarc-review`, a
 worktree of its own, so nothing it writes can touch another agent's checkout.
 Türkçe özet: Planları ve PR dallarını inceler. Kod ya da dosya değiştirmez; yalnızca hive mesajı yazar.
 

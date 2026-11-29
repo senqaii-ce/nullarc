@@ -12,8 +12,8 @@ plan) and `docs/office/ROLES.md` (who does what). Where this file and CLAUDE.md 
 
 ## Machines
 
-- **Office PC** (CachyOS, user `senqaii`): runs Munder Difflin, the clones, the git checkouts. Agents do not install
-  system packages here.
+- **Office PC** (CachyOS, user `senqaii`): runs Munder Difflin, the clones, the git checkouts. Agents may install
+  user-level tools (uv, pipx, npm in the user's home); system packages (pacman, sudo) are the owner's to install.
 - **RX16 Mac** (ACEMAGIC RX16, Ryzen 7 255 / Radeon 780M, macOS 26.7.3 25G342): `batuhankaraca@Batuhans-MacBook-Pro.local`
   (now 192.168.1.9), key login from the PC. The shell there is zsh: use `/usr/bin/log`, never the builtin `log`.
   Repo copy on the Mac: `~/nullarc` (branch `sleep-s4-ecreg`); build tree `~/gpu`; installed tools `/Users/Shared/gpu`.

@@ -1,61 +1,54 @@
 # Munder Difflin ofis kurulumu (PC, adım adım)
 
-Ofiste yönetici klon **Batuhan** (Munder'ın orkestratörü) ve 3 kalıcı ajan olacak. Her ajanın tek işi var:
+Ofis: yönetici **Batuhan** + 4 kalıcı ajan. Kim, hangi model, neden: `COMPANY.md`.
 
-| Ajan | Motor | Çalışma klasörü | İşi |
-|---|---|---|---|
-| Mac Operatörü | Claude Code | `~/nullarc` | RX16'ya SSH ile bağlanan tek ajan: derler, kurar, kayıt okur, test yürütür |
-| PR Mühendisi | Claude Code | `~/nullarc-pr` | Asıl depoya gidecek PR'ları hazırlar; Mac'e dokunmaz |
-| Gözden Geçiren | Codex | `~/nullarc-review` | İnceler; kod değiştirmez, yalnızca hive mesajı yazar |
-
-## 1. Hazırlık (PC terminali)
+## 1. PC hazırlığı (terminal, bir kez)
 
 ```
+sudo pacman -S --needed jq clang
 cd ~/nullarc && git pull
-git worktree add ~/nullarc-pr -b rx16-mesboot-layout upstream/main
+git worktree add ~/nullarc-lead   --detach HEAD
 git worktree add ~/nullarc-review --detach HEAD
+[ -d ~/nullarc-pr ] || git worktree add ~/nullarc-pr -b rx16-mesboot-layout upstream/main
+bash ~/nullarc/docs/office/pc/apply-settings.sh
+graphify install
+graphify install --platform codex
 ```
 
-Önemli: `~/.codex/config.toml` içinde `sandbox_mode = "read-only"` satırı varsa **sil**. O satır Codex'in hive mesajı
-yazmasını, yani işi devretmesini engelliyor.
+- `apply-settings.sh`: Claude sandbox'ını kapatır, clangd eklentisini açar, tehlikeli komutlar için yasak listesi
+  ekler. Eski ayar dosyasının yedeğini alır.
+- `~/.codex/config.toml` içinde `sandbox_mode = "read-only"` satırı varsa sil.
 
-Komutlar: Munder'ın varsayılan komutlarını kullan (Claude: `--permission-mode bypassPermissions`, Codex:
-`-a never -s workspace-write`). Ajanlar işi devretmek için kendi klasörlerinin dışındaki hive klasörüne yazıyor;
-`auto` modu bunu engelleyebiliyor. Asıl koruma: Mac'te sudo senin şifrene bağlı ve her riskli adım Ask me'ye düşüyor.
+## 2. Yönetici: Batuhan (Configuration ekranı)
 
-## 2. Yönetici klonun (Batuhan) ayarları (Munder > Settings)
+- Role: `Ofisi yönetir, akışı yürütür, kritik kararları sahibine sorar. Kurallar: ~/nullarc/docs/office/roles/orchestrator.md ve ~/nullarc/AGENTS.md`
+- Restart command: `claude --model claude-opus-5-5 --permission-mode bypassPermissions`
+- Can start temps on its own: **kapalı** · Can add lasting agents on its own: **kapalı**
+- **Restart Batuhan**.
 
-- **Orkestratör yeni ajan / temp açabilir** seçeneklerini kapat.
-- **Triggers (Automations)**: zamanlanmış görev olmasın. Context kuralları (clear/compact) açık kalabilir.
-- Batuhan'a (yönetici klon) ilk mesaj olarak şunu gönder:
-  > `~/nullarc/docs/office/roles/orchestrator.md` dosyasını oku ve bu ofisin kuralı olarak uygula.
+## 3. Ajanlar (her biri için **Add an agent**; Isolation işaretli **olmasın**)
 
-## 3. Ajanları ekle (her biri için **Add an agent**)
+| Ad | Avatar | Command | Folder |
+|---|---|---|---|
+| Teknik Lider | Michael | `claude --model claude-fable-5-2 --permission-mode bypassPermissions` (Fable listede yoksa `claude-opus-5-5`) | `~/nullarc-lead` |
+| PR Mühendisi | Jim | `claude --model claude-sonnet-5-5 --permission-mode bypassPermissions` | `~/nullarc-pr` |
+| Gözden Geçiren | Oscar | `codex -a never -s workspace-write -c model_reasoning_effort="high"` | `~/nullarc-review` |
+| Mac Operatörü | Dwight | `claude --model claude-sonnet-5-5 --permission-mode bypassPermissions` | `~/nullarc` |
 
-Her ajanda: bir yüz seç, **Name** ve **Role** alanlarına aşağıdakini yaz, **Engine**, **Model** ve **Folder** seç.
+Role alanları:
+- Teknik Lider: `Ofisin teknik kararlarını verir: B-47 kök neden, sıradaki deneme, PR tasarımı. Talimatlar: docs/office/roles/tech-lead.md`
+- PR Mühendisi: `Teknik Lider'in spesifikasyonlarını kodlar, testli PR hazırlar. Talimatlar: ~/nullarc/docs/office/roles/pr-engineer.md`
+- Gözden Geçiren: `Dalları ve planları inceler; kod değiştirmez. Talimatlar: docs/office/roles/reviewer.md`
+- Mac Operatörü: `RX16'ya SSH ile bağlanan tek ajan: derleme, kurulum, kayıt, test. Talimatlar: docs/office/roles/mac-operator.md`
 
-**Mac Operatörü**
-- Name: `Mac Operatörü`
-- Role: `RX16 Mac operatörü. Talimatlar: docs/office/roles/mac-operator.md`
-- Engine: Claude Code · Model: en güçlü model (Opus) · Folder: `~/nullarc`
+Önceden eklediğin ajanların Command ve Folder alanlarını bu tabloya göre düzelt, **Restart** et.
 
-**PR Mühendisi**
-- Name: `PR Mühendisi`
-- Role: `Asıl depoya PR hazırlar. Talimatlar: ~/nullarc/docs/office/roles/pr-engineer.md`
-- Engine: Claude Code · Model: en güçlü model (Opus) · Folder: `~/nullarc-pr`
+## 4. İlk mesajlar
 
-**Gözden Geçiren**
-- Name: `Gözden Geçiren`
-- Role: `Salt-okunur inceleme. Talimatlar: docs/office/roles/reviewer.md`
-- Engine: Codex · Model: varsayılan · Folder: `~/nullarc-review`
-
-## 4. Her ajana ilk mesaj (ajana tıkla, terminaline yaz)
-
-- Mac Operatörü: `AGENTS.md, docs/office/HANDOFF.md, docs/office/WORKFLOW.md ve docs/office/roles/mac-operator.md dosyalarını oku. Sonra Mac'e ssh ile bağlanıp sadece okuma yaparak durumu özetle (açılış, GPU modu, son guard satırları). Hiçbir şey değiştirme.`
-- PR Mühendisi: `~/nullarc/AGENTS.md, ~/nullarc/docs/office/HANDOFF.md, WORKFLOW.md ve roles/pr-engineer.md dosyalarını oku. Sonra HANDOFF'taki PR 1'e (mesboot layout) başla; bitince Gözden Geçiren'e gönder.`
-- Gözden Geçiren: `AGENTS.md ve docs/office/roles/reviewer.md dosyalarını oku ve bekle; inceleme istekleri PR Mühendisi'nden gelecek.`
+- Batuhan: `orchestrator.md, COMPANY.md ve WORKFLOW.md'yi oku. Ofiste dört kalıcı ajan var. Akışı sen yürüt: Teknik Lider'den B-47 ve PR planı için sıradaki adımı iste.`
+- Her ajana: `AGENTS.md, docs/office/COMPANY.md, docs/office/WORKFLOW.md ve kendi rol dosyanı oku; Batuhan'dan iş bekle.`
 
 ## 5. Kapanış
 
-- Mac'teki Munder'ı kapat ve Mac'in Giriş Öğeleri'nden kaldır.
-- Mac'teki eski Claude oturumunu kapat; bundan sonra Mac'e yalnızca Mac Operatörü bağlanır.
+- Mac'teki Munder'ı kapat ve Giriş Öğeleri'nden kaldır.
+- Mac'teki eski Claude oturumunu kapat; Mac'e yalnızca Mac Operatörü bağlanır.
