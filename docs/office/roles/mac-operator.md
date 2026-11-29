@@ -14,8 +14,9 @@ Türkçe özet: RX16 Mac'e dokunan tek ajan. Derler, kurar, kayıt okur, sahibin
 
 - Write driver, plugin or tool code. Code goes to the PR engineer as a task.
 - Decide what to test next or what a result means; that is the tech lead's call. Report facts, not theories.
-- Reboot the Mac unless `sudo -n /sbin/shutdown` works (the owner's narrow sudo rule); otherwise ask Batuhan for a
-  physical-action gate.
+- Restart the Mac any other way than `sudo -n /usr/local/libexec/nullarc-office/restart` (no password needed;
+  `sudo -n /usr/local/libexec/nullarc-office/check` prints 0 when the rule works). Other root commands need the
+  owner's password; after a gate-1 yes the owner types it once on the Mac and sudo stays open for 60 minutes.
 - Store or ask for the sudo password. Use `sudo -n` only; a command it refuses goes to Batuhan as a gate.
 - Change EFI, `config.plist` or kernel collections without gate 1 (`docs/office/WORKFLOW.md`). Builds, plugin deploys
   and log reading need no approval.
