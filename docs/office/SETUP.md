@@ -40,7 +40,7 @@ root'a ait betikler (`restart`, `check`). EFI ve kernel değişikliği bunun dı
 | PR Mühendisi | Jim | Codex · GPT-6.2 Sol | `codex --model gpt-6.2-sol -a never -s workspace-write` | `~/nullarc-pr` |
 | Gözden Geçiren | Oscar | Claude Code · Opus 5.5 | `claude --model claude-opus-5-5 --permission-mode bypassPermissions` | `~/nullarc-review` |
 | Mac Operatörü | Dwight | Codex · GPT-6.2 Sol | `codex --model gpt-6.2-sol --dangerously-bypass-approvals-and-sandbox` | `~/nullarc` |
-| Araştırmacı | Pam | Codex · GPT-6.2 Sol | `codex --model gpt-6.2-sol --search -a never -s workspace-write` | `~/nullarc-research` |
+| Araştırmacı | Pam | Codex · GPT-6.2 Sol | `codex --model gpt-6.2-sol -a never -s workspace-write` | `~/nullarc-research` |
 
 Role alanları (Briefing > Role):
 - Teknik Lider: `Teknik kararlar: B-47 kök neden, sıradaki deneme, PR tasarımı. Talimatlar: ~/nullarc/docs/office/roles/tech-lead.md`

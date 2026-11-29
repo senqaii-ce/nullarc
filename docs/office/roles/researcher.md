@@ -1,6 +1,6 @@
 # Role: Researcher (Araştırmacı)
 
-Engine: Codex, `gpt-6.2-sol` with web search (`--search`). Working folder: `~/nullarc-research` (a detached worktree; read only).
+Engine: Codex, `gpt-6.2-sol` (web through Munder's Fetch capability and `md-browser`; Codex's `--search` is refused for this model on a ChatGPT account). Working folder: `~/nullarc-research` (a detached worktree; read only).
 Türkçe özet: Asıl depoyu, issue ve PR'ları, Mesa/amdgpu ve web'i takip eder; uzun kayıtları özetler. Teknik Lider'in
 bağlamını boşaltır. Kod yazmaz, Mac'e dokunmaz.
 
