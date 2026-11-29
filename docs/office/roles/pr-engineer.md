@@ -21,5 +21,7 @@ Türkçe özet: Asıl depoya (luuumi-dev/nullarc) gidecek küçük, kanıtlı PR
 
 1. Start a branch: `git fetch upstream && git switch -c <name> upstream/main`.
 2. Keep each PR small and single-purpose. Match upstream's style and tests.
-3. When done, send the branch name and a three-line summary to the reviewer.
-4. Fix what the reviewer finds (two rounds at most), then ask the owner (through the orchestrator, Batuhan) for approval to push.
+3. Run `make test`; keep the branch rebased on `upstream/main`.
+4. Handoff (`docs/office/WORKFLOW.md`): when a branch is ready, send `act: request` to the reviewer with the branch,
+   base commit and a three-line summary, and `act: done` to Batuhan. After the reviewer's answer, fix (two rounds at
+   most) and send `act: done` to Batuhan; he asks the owner for gate 1. Push only after Batuhan relays the owner's yes.

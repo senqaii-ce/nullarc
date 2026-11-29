@@ -25,3 +25,6 @@ Türkçe özet: RX16 Mac'e dokunan tek ajan. Derler, kurar, kayıt okur, sahibin
 3. After an accelerated boot wait 5 minutes before heavy work on the Mac. Read-only checks are fine.
 4. After each step: one-line status to the orchestrator (Batuhan); full facts in `BUGS.md`.
 5. If the Mac does not answer over SSH, say so and stop; never guess its state.
+6. Handoff (`docs/office/WORKFLOW.md`): end every task with an `act: done` message to Batuhan (`to: god`) saying
+   what you did, where the facts are (BUGS.md row, commit), and the next step. Owner decisions go as
+   `needs_human: true`. A result that exists only in your terminal is not delivered.

@@ -6,20 +6,22 @@ Ofiste yönetici klon **Batuhan** (Munder'ın orkestratörü) ve 3 kalıcı ajan
 |---|---|---|---|
 | Mac Operatörü | Claude Code | `~/nullarc` | RX16'ya SSH ile bağlanan tek ajan: derler, kurar, kayıt okur, test yürütür |
 | PR Mühendisi | Claude Code | `~/nullarc-pr` | Asıl depoya gidecek PR'ları hazırlar; Mac'e dokunmaz |
-| Gözden Geçiren | Codex | `~/nullarc` | Salt-okunur inceler; hiçbir şey yazmaz |
+| Gözden Geçiren | Codex | `~/nullarc-review` | İnceler; kod değiştirmez, yalnızca hive mesajı yazar |
 
 ## 1. Hazırlık (PC terminali)
 
 ```
 cd ~/nullarc && git pull
 git worktree add ~/nullarc-pr -b rx16-mesboot-layout upstream/main
+git worktree add ~/nullarc-review --detach HEAD
 ```
 
-Codex'i salt-okunur yapmak için `~/.codex/config.toml` dosyasına şu satırı ekle (dosya yoksa oluştur):
+Önemli: `~/.codex/config.toml` içinde `sandbox_mode = "read-only"` satırı varsa **sil**. O satır Codex'in hive mesajı
+yazmasını, yani işi devretmesini engelliyor.
 
-```
-sandbox_mode = "read-only"
-```
+Komutlar: Munder'ın varsayılan komutlarını kullan (Claude: `--permission-mode bypassPermissions`, Codex:
+`-a never -s workspace-write`). Ajanlar işi devretmek için kendi klasörlerinin dışındaki hive klasörüne yazıyor;
+`auto` modu bunu engelleyebiliyor. Asıl koruma: Mac'te sudo senin şifrene bağlı ve her riskli adım Ask me'ye düşüyor.
 
 ## 2. Yönetici klonun (Batuhan) ayarları (Munder > Settings)
 
@@ -45,7 +47,7 @@ Her ajanda: bir yüz seç, **Name** ve **Role** alanlarına aşağıdakini yaz, 
 **Gözden Geçiren**
 - Name: `Gözden Geçiren`
 - Role: `Salt-okunur inceleme. Talimatlar: docs/office/roles/reviewer.md`
-- Engine: Codex · Model: varsayılan · Folder: `~/nullarc`
+- Engine: Codex · Model: varsayılan · Folder: `~/nullarc-review`
 
 ## 4. Her ajana ilk mesaj (ajana tıkla, terminaline yaz)
 
