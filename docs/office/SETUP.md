@@ -1,6 +1,6 @@
 # Munder Difflin ofis kurulumu (PC, adım adım)
 
-Ofiste Michael (otomatik gelen yönetici) ve 3 kalıcı ajan olacak. Her ajanın tek işi var:
+Ofiste yönetici klon **Batuhan** (Munder'ın orkestratörü) ve 3 kalıcı ajan olacak. Her ajanın tek işi var:
 
 | Ajan | Motor | Çalışma klasörü | İşi |
 |---|---|---|---|
@@ -21,12 +21,12 @@ Codex'i salt-okunur yapmak için `~/.codex/config.toml` dosyasına şu satırı 
 sandbox_mode = "read-only"
 ```
 
-## 2. Michael'ın ayarları (Munder > Settings)
+## 2. Yönetici klonun (Batuhan) ayarları (Munder > Settings)
 
 - **Orkestratör yeni ajan / temp açabilir** seçeneklerini kapat.
 - **Triggers (Automations)**: zamanlanmış görev olmasın. Context kuralları (clear/compact) açık kalabilir.
-- Michael'a ilk mesaj olarak şunu gönder:
-  > `~/nullarc/docs/office/roles/michael.md` dosyasını oku ve bu ofisin kuralı olarak uygula.
+- Batuhan'a (yönetici klon) ilk mesaj olarak şunu gönder:
+  > `~/nullarc/docs/office/roles/orchestrator.md` dosyasını oku ve bu ofisin kuralı olarak uygula.
 
 ## 3. Ajanları ekle (her biri için **Add an agent**)
 

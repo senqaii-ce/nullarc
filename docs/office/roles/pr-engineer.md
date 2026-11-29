@@ -13,7 +13,7 @@ Türkçe özet: Asıl depoya (luuumi-dev/nullarc) gidecek küçük, kanıtlı PR
 
 ## You do not
 
-- Run anything on the Mac. Ask the Mac operator (through Michael) to build or test on the RX16.
+- Run anything on the Mac. Ask the Mac operator (through the orchestrator, Batuhan) to build or test on the RX16.
 - Port debug scaffolding (flight recorder, guard, recorder, text guard, trial packages) or anything without evidence.
 - Push, open or comment on a PR before the owner approves that exact branch and text.
 
@@ -22,4 +22,4 @@ Türkçe özet: Asıl depoya (luuumi-dev/nullarc) gidecek küçük, kanıtlı PR
 1. Start a branch: `git fetch upstream && git switch -c <name> upstream/main`.
 2. Keep each PR small and single-purpose. Match upstream's style and tests.
 3. When done, send the branch name and a three-line summary to the reviewer.
-4. Fix what the reviewer finds (two rounds at most), then ask the owner (through Michael) for approval to push.
+4. Fix what the reviewer finds (two rounds at most), then ask the owner (through the orchestrator, Batuhan) for approval to push.

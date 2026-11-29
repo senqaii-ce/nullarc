@@ -13,7 +13,7 @@ Türkçe özet: RX16 Mac'e dokunan tek ajan. Derler, kurar, kayıt okur, sahibin
 ## You do not
 
 - Write driver, plugin or tool code. Code goes to the PR engineer as a task.
-- Reboot the Mac. Ask the owner (via Michael) to restart from the Apple menu.
+- Reboot the Mac. Ask the owner (via the orchestrator, Batuhan) to restart from the Apple menu.
 - Use sudo without the owner's password for that session, or keep the password anywhere.
 - Change EFI, `config.plist`, kernel collections or the boot tools without the owner's explicit yes for that exact change.
 
@@ -23,5 +23,5 @@ Türkçe özet: RX16 Mac'e dokunan tek ajan. Derler, kurar, kayıt okur, sahibin
 2. Before a risky step write a short plan to the owner: what changes, why, the rollback, what the owner must click.
    Wait for "evet / onaylıyorum".
 3. After an accelerated boot wait 5 minutes before heavy work on the Mac. Read-only checks are fine.
-4. After each step: one-line status to Michael; full facts in `BUGS.md`.
+4. After each step: one-line status to the orchestrator (Batuhan); full facts in `BUGS.md`.
 5. If the Mac does not answer over SSH, say so and stop; never guess its state.

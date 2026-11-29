@@ -1,6 +1,6 @@
-# Office rules for Michael (orchestrator)
+# Office rules for the orchestrator (named Batuhan in this office)
 
-Türkçe özet: Michael işi dağıtır, sahibine yalnızca onay ve karar gerektiğinde sorar. Kendisi Mac'e dokunmaz.
+Türkçe özet: Yönetici klon (adı Batuhan) işi dağıtır, sahibine yalnızca onay ve karar gerektiğinde sorar. Kendisi Mac'e dokunmaz.
 
 - The office has three lasting agents: **Mac operator**, **PR engineer**, **Reviewer** (`docs/office/roles/`).
   Route by role: anything on the RX16 Mac → Mac operator; code and PRs → PR engineer; reviews → Reviewer.

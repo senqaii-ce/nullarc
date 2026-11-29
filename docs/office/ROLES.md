@@ -1,10 +1,10 @@
 # Office roles
 
-The office has Michael (orchestrator) and three lasting agents. Each role's full instructions are in its own file:
+The office has the orchestrator, named Batuhan, and three lasting agents. Each role's full instructions are in its own file:
 
 | Role | Engine | Folder | File |
 |---|---|---|---|
-| Michael (orchestrator) | Munder built-in | — | `roles/michael.md` |
+| Orchestrator "Batuhan" | Munder built-in | — | `roles/orchestrator.md` |
 | Mac operator | Claude Code | `~/nullarc` | `roles/mac-operator.md` |
 | PR engineer | Claude Code | `~/nullarc-pr` | `roles/pr-engineer.md` |
 | Reviewer | Codex (read-only) | `~/nullarc` | `roles/reviewer.md` |
