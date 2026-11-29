@@ -10,4 +10,4 @@ Setup: `SETUP.md` (Turkish).
 | PR engineer | Codex · GPT-6.2 Sol | `~/nullarc-pr` | `roles/pr-engineer.md` |
 | Reviewer | Claude Code · Opus 5.5 | `~/nullarc-review` | `roles/reviewer.md` |
 | Mac operator | Codex · GPT-6.2 Sol | `~/nullarc` | `roles/mac-operator.md` |
-| Researcher | Gemini CLI · Gemini 4 Hydrogen | `~/nullarc-research` | `roles/researcher.md` |
+| Researcher | Codex · GPT-6.2 Sol | `~/nullarc-research` | `roles/researcher.md` |

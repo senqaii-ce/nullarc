@@ -18,7 +18,6 @@ Graphify (üç motor), GitHub girişi.
   kök/ev silme, PC'de sudo). Eski ayarı yedekler.
 - `setup-engines.sh`: Codex sandbox'ında ağı açar (git, gh, ssh), Gemini'ye `AGENTS.md`'yi okutur.
 - `gh auth login`: ajanlar fork'a push edebilsin diye GitHub girişi (senin hesabın).
-- Gemini'yi bir kez `gemini` yazarak aç, Google hesabınla giriş yap, çık.
 
 ## 2. Mac'te sudo kuralı — kuruldu (30 Kasım)
 
@@ -41,7 +40,7 @@ root'a ait betikler (`restart`, `check`). EFI ve kernel değişikliği bunun dı
 | PR Mühendisi | Jim | Codex · GPT-6.2 Sol | `codex --model gpt-6.2-sol -a never -s workspace-write` | `~/nullarc-pr` |
 | Gözden Geçiren | Oscar | Claude Code · Opus 5.5 | `claude --model claude-opus-5-5 --permission-mode bypassPermissions` | `~/nullarc-review` |
 | Mac Operatörü | Dwight | Codex · GPT-6.2 Sol | `codex --model gpt-6.2-sol --dangerously-bypass-approvals-and-sandbox` | `~/nullarc` |
-| Araştırmacı | Pam | Gemini CLI · Gemini 4 Hydrogen | Munder'ın önerdiği komut, model Gemini 4 Hydrogen | `~/nullarc-research` |
+| Araştırmacı | Pam | Codex · GPT-6.2 Sol | `codex --model gpt-6.2-sol --search -a never -s workspace-write` | `~/nullarc-research` |
 
 Role alanları (Briefing > Role):
 - Teknik Lider: `Teknik kararlar: B-47 kök neden, sıradaki deneme, PR tasarımı. Talimatlar: ~/nullarc/docs/office/roles/tech-lead.md`

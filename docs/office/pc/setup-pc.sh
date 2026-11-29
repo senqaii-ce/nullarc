@@ -20,7 +20,7 @@ bash "$HOME/nullarc/docs/office/pc/setup-engines.sh"
 step "Graphify"
 uv tool install graphifyy >/dev/null 2>&1 || true
 G=$(command -v graphify || echo "$HOME/.local/bin/graphify")
-"$G" install && "$G" install --platform codex && "$G" install --platform gemini || echo "UYARI: graphify kurulumu"
+"$G" install && "$G" install --platform codex || echo "UYARI: graphify kurulumu"
 step "GitHub girişi"
 gh auth status >/dev/null 2>&1 && echo "gh: giriş yapılmış" || gh auth login
 step "bitti"
