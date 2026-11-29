@@ -1,6 +1,7 @@
 // mesboot: Phoenix (GC 11.0.1) GART + MES bring-up experiments, driven through PhxBringup debug selectors.
 // build: clang -O2 -o mesboot mesboot.c -framework IOKit -framework CoreFoundation ; run as root (phxdebug=1)
 #include <IOKit/IOKitLib.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,23 @@
 
 static io_connect_t conn;
 static int failed;
+static uint64_t vram_mc, fb_pa, fb_size;   // this machine's carve-out, as PhxBringup reads it from the memory controller
+
+#define GART_N 32768                        // GART pages: the first 128 MiB of the carve-out
+// MC base and physical address come in 16 MiB units (MMMC_VM_FB_LOCATION_BASE, MMMC_VM_FB_OFFSET); the GART maps
+// the first 128 MiB of the carve-out, and the PTE / page-directory address fields end at bit 47.
+static bool valid_layout(uint64_t mc, uint64_t pa, uint64_t size)
+{
+   return mc && pa && !((mc | pa | size) & 0xffffffull) && size >= (uint64_t)GART_N * 4096 &&
+      size <= (1ull << 40) && mc <= (1ull << 48) - size && pa <= (1ull << 48) - size;
+}
+static bool layout_number(io_service_t svc, CFStringRef key, uint64_t *out)
+{
+   CFTypeRef v = IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
+   bool ok = v && CFGetTypeID(v) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, out);
+   if (v) CFRelease(v);
+   return ok;
+}
 
 static kern_return_t check_io(kern_return_t kr, const char *what)
 {
@@ -37,6 +55,12 @@ static int open_kext(void)
 {
    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PhxBringup"));
    if (!svc) { fprintf(stderr, "no PhxBringup\n"); return -1; }
+   if (!layout_number(svc, CFSTR("phx-fb-mc-base"), &vram_mc) || !layout_number(svc, CFSTR("phx-fb-phys"), &fb_pa) ||
+       !layout_number(svc, CFSTR("phx-fb-size"), &fb_size) || !valid_layout(vram_mc, fb_pa, fb_size)) {
+      fprintf(stderr, "missing or invalid PhxBringup VRAM layout (phx-fb-mc-base/phys/size); refusing GPU setup\n");
+      IOObjectRelease(svc);
+      return -1;
+   }
    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), UC_TYPE, &conn);
    IOObjectRelease(svc);
    uint64_t hin[2] = {1, 0}, hout[4]; uint32_t hn = 4;
@@ -82,11 +106,11 @@ static uint32_t vr(uint64_t off)
 }
 
 
-#define VRAM_MC 0x8000000000ull          // MC address of VRAM offset 0
+#define VRAM_MC vram_mc                  // MC address of VRAM offset 0 (phx-fb-mc-base)
 #define GART_VA 0x7FFF00000000ull            // VA = GART_VA + vram offset (first 128 MiB)
-#define GART_PT 0x2400000ull             // flat PTE table (VRAM offset)
-#define GART_N 32768
-#define FB_PA 0x6A0000000ull             // GCMC_VM_FB_OFFSET << 24
+#define GART_PT 0x2400000ull             // flat PTE table (VRAM offset), GART_N * 8 bytes: ends at 0x2440000
+#define FB_PA fb_pa                      // system physical address of VRAM offset 0 (phx-fb-phys)
+#define DEFAULT_PAGE 0x2440000ull        // 4 KiB zeroed page this tool owns, between the PTE table and KIQ_RING
 
 #define SEG0(o) (0x1260u + (o))
 #define SEG1(o) (0xA000u + (o))
@@ -116,11 +140,16 @@ static void gart(void)
    wr(SEG0(0x1713), (uint32_t)(GART_VA >> 12)); wr(SEG0(0x1714), (uint32_t)(GART_VA >> 44));
    wr(SEG0(0x1733), (uint32_t)((GART_VA + (uint64_t)GART_N * 4096 - 1) >> 12)); wr(SEG0(0x1734), (uint32_t)((GART_VA + (uint64_t)GART_N * 4096 - 1) >> 44));
    wr(SEG0(0x16f3), (uint32_t)((FB_PA + GART_PT) | 1)); wr(SEG0(0x16f4), (uint32_t)((FB_PA + GART_PT) >> 32));   // PDB base = physical (FB_PA + vram offset), as the Linux trace
-   // system aperture / AGP / defaults exactly as the Linux trace (gfxhub_v3_0_init_system_aperture_regs)
+   // system aperture / AGP / defaults in the units of gfxhub_v3_0_init_system_aperture_regs, with this machine's
+   // addresses: the Linux trace's values (0x00200000/0x00205fff, 0x006a0f9f, 0x0000a23c) belong to another carve-out,
+   // and its L2 fault default 0xa23c000 was an arbitrary system RAM page. Both defaults point to DEFAULT_PAGE.
+   for (uint64_t o = 0; o < 4096; o += 4) vw(DEFAULT_PAGE + o, 0);
+   const uint64_t default_page = (FB_PA + DEFAULT_PAGE) >> 12;
    wr(SEG0(0x167c), 0); wr(SEG0(0x167b), 0x00ffffff); wr(SEG0(0x167a), 0);      // AGP_BASE/BOT/TOP (AGP off)
-   wr(SEG0(0x167d), 0x00200000); wr(SEG0(0x167e), 0x00205fff);                  // SYSTEM_APERTURE LOW/HIGH = VRAM MC range
-   wr(SEG0(0x15a8), 0x006a0f9f); wr(SEG0(0x15a9), 0);                           // SYSTEM_APERTURE_DEFAULT_ADDR LSB/MSB
-   wr(SEG0(0x15cb), 0x0000a23c); wr(SEG0(0x15cc), 0);                           // L2 protection fault default addr
+   wr(SEG0(0x167d), (uint32_t)(VRAM_MC >> 18));                                 // SYSTEM_APERTURE LOW/HIGH = VRAM MC range
+   wr(SEG0(0x167e), (uint32_t)((VRAM_MC + fb_size - 1) >> 18));
+   wr(SEG0(0x15a8), (uint32_t)default_page); wr(SEG0(0x15a9), (uint32_t)(default_page >> 32));   // SYSTEM_APERTURE_DEFAULT_ADDR
+   wr(SEG0(0x15cb), (uint32_t)default_page); wr(SEG0(0x15cc), (uint32_t)(default_page >> 32));   // L2 protection fault default addr
    wr(SEG0(0x15c5), 0x00060000);                                                // L2_PROTECTION_FAULT_CNTL2
    wr(SEG0(0x15c4), env_on("FAULT_DEFAULT") ? 0x3ffffffc : 0x00000002);   // debug: no default-page redirect so faults are recorded                                                // L2_PROTECTION_FAULT_CNTL (fault handling on; was missing -> silent drops)
    wr(SEG0(0x15ce), 0xffffffff); wr(SEG0(0x15cf), 0x0000000f); wr(SEG0(0x15d0), 0);  // identity aperture LOW/HIGH (disabled)
@@ -149,8 +178,14 @@ static void gart(void)
    wr(SEG1(0x900), 0);
    wr(SEG0(0x1e1f), rd(SEG0(0x1e1f)) | 0x8000);   // CP_DEBUG.CPG_UTCL1_ERROR_HALT_DISABLE (linux sets it with the gfxhub)
    wr(SEG0(0x16ab + 17), 0x00F80001);          // GCVM_INVALIDATE_ENG17_REQ (the engine amdgpu uses for gmc flushes)
-   usleep(2000);
-   printf("gart: ack17=0x%x ctx0=0x%x\n", rd(SEG0(0x16bd + 17)), rd(SEG0(0x1688)));
+   uint32_t ack = 0;
+   for (unsigned attempt = 0; attempt < 50; attempt++) {
+      usleep(2000);
+      ack = rd(SEG0(0x16bd + 17));
+      if (ack & 1) break;
+   }
+   printf("gart: ack17=0x%x ctx0=0x%x\n", ack, rd(SEG0(0x1688)));
+   if (!(ack & 1)) { fprintf(stderr, "GART invalidation not acknowledged; stopping bring-up\n"); IOServiceClose(conn); exit(EXIT_FAILURE); }
 }
 static void grbm_select(uint32_t me, uint32_t pipe, uint32_t queue, uint32_t vmid)
 {
@@ -758,7 +793,14 @@ static void sdma_sys_test(void)
 int main(int argc, char **argv)
 {
    if (open_kext()) return 1;
-   if (argc < 2) { fprintf(stderr, "mesboot gart|mes|kiq|all\n"); return 2; }
+   if (argc < 2) { fprintf(stderr, "mesboot layout|gart|mes|kiq|all\n"); return 2; }
+   if (!strcmp(argv[1], "layout")) {
+      printf("VRAM MC=0x%llx physical=0x%llx size=0x%llx GART-root=0x%llx default-page=0x%llx\n",
+             (unsigned long long)VRAM_MC, (unsigned long long)FB_PA, (unsigned long long)fb_size,
+             (unsigned long long)(FB_PA + GART_PT), (unsigned long long)(FB_PA + DEFAULT_PAGE));
+      IOServiceClose(conn);
+      return 0;
+   }
    int all = !strcmp(argv[1], "all");
    if (getenv("MESBOOT_MC") && *getenv("MESBOOT_MC") == '1') use_mc = 1;
    if (!strcmp(argv[1], "db") && argc >= 4) { printf("db +0x%llx <- %llu kr=0x%x\n", strtoull(argv[2], NULL, 0), strtoull(argv[3], NULL, 0), db(strtoull(argv[2], NULL, 0), strtoull(argv[3], NULL, 0))); IOServiceClose(conn); return failed; }

@@ -5,11 +5,13 @@
 set -eo pipefail
 SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
 bash ~/gpu/bringup5.sh >/dev/null 2>&1
-WATCHDOG_PID=$($SUDO bash -c 'nohup shutdown -r +4 </dev/null >/dev/null 2>&1 & echo $!')
+# macOS shutdown +N forks. Delay in one process so this PID owns the reboot.
+WATCHDOG_PID=$($SUDO bash -c 'nohup "$@" </dev/null >/dev/null 2>&1 & echo $!' watchdog \
+    /usr/bin/perl -e 'sleep shift; exec @ARGV or die $!;' 240 /sbin/shutdown -r now)
+trap '$SUDO /bin/kill "$WATCHDOG_PID" 2>/dev/null || true' EXIT
 $SUDO ~/gpu/phxctl/phxctl wreg 0xDE0 1 | tail -1
 $SUDO ~/gpu/phxctl/phxctl wreg 0xA802 0 | tail -1
 $SUDO ~/gpu/phxctl/phxctl wreg 0xA803 0x01000000 | tail -1
 $SUDO ~/gpu/phxctl/mesboot gart
 $SUDO ~/gpu/phxctl/mesboot mes
 $SUDO env MESBOOT_MC=$MC MESBOOT_CS=$CS MESBOOT_VMT=$VMT PTE_SYS=$PS PTE_NOFB=$NF FAULT_DEFAULT=$FD PT_SYS=$PTS VARONLY=$VAR PTE_EXTRA=$PX ROOT_FL=$RF AGPTEST=$AGP CTX0_OFF=$C0 VM8=$V8 VM8_MT=$VMT8 IB0=$IB0 VM8_FLAT=$FLAT VM8_SYS=$VSYS ADOPT=$ADOPT MESBOOT_GFX=$GFX ADOPT_GFX=$AG VM8_IBSYS=$IBSYS VM8_HI=$VHI ~/gpu/phxctl/mesboot "$1" 2>&1 | tail -12
-$SUDO /bin/kill "$WATCHDOG_PID" 2>/dev/null || true

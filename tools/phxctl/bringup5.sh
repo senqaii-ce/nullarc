@@ -2,7 +2,7 @@
 # Phoenix GFX power-up in the Linux driver's order: PSP ring, TOC and TMR, the firmware of every engine through
 # LOAD_IP_FW, RLC autoload, then the SMU messages that switch GFX on (EnableGfxImu with 1). Firmware from ~/gpu/fw at
 # the offsets and sizes of linux-firmware's gc_11_0_1/psp_13_0_4 files. Run as root (phxboot) or as a user with sudo.
-# A reboot is armed for 3 minutes in case the PSP hangs and cancelled at the end.
+# A reboot is armed for 3 minutes in case the PSP hangs and cancelled on script exit.
 set -euo pipefail
 SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
 P(){ $SUDO ~/gpu/phxctl/phxctl "$@"; }
@@ -27,7 +27,10 @@ TOC_MC=$((FB_MC + 0x4000000))
 TMR_MC=$((FB_MC + 0x8000000))
 TMR_PHYS=$((FB_PHYS + 0x8000000))
 echo "== watchdog: reboot in 3 min unless cancelled =="
-WATCHDOG_PID=$($SUDO bash -c 'nohup shutdown -r +3 </dev/null >/dev/null 2>&1 & echo $!')
+# macOS shutdown +N forks. Delay in one process so this PID owns the reboot.
+WATCHDOG_PID=$($SUDO bash -c 'nohup "$@" </dev/null >/dev/null 2>&1 & echo $!' watchdog \
+    /usr/bin/perl -e 'sleep shift; exec @ARGV or die $!;' 180 /sbin/shutdown -r now)
+trap '$SUDO /bin/kill "$WATCHDOG_PID" 2>/dev/null || true' EXIT
 P psp destroy >/dev/null 2>&1 || true
 P psp create 0x1100000 >/dev/null
 P stage ~/gpu/fw/psp_13_0_4_toc.bin 256 2304 0x0 >/dev/null
@@ -62,5 +65,3 @@ P smu 0x2 0 | tail -1
 P smu 0x16 1 | tail -1
 sleep 2
 P regs 0xee7e 0x21a0 0x2004 0x263e
-$SUDO /bin/kill "$WATCHDOG_PID" 2>/dev/null || true
-echo "watchdog cancelled"

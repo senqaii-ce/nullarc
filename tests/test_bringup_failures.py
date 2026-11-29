@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -9,14 +10,20 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE = r'''
-import json,os,sys
+import json,os,signal,sys,time
 from pathlib import Path
 base=Path(os.environ['BOOT_TEST'])
 name=Path(sys.argv[0]).name
 args=sys.argv[1:]
 with (base/'events').open('a') as f: f.write(json.dumps([name,args])+'\n')
 command=' '.join([name]+args[:2])
-if name=='id': print('0')
+if name=='watchdog':
+    delay = int(args[2])
+    (base / ('watchdog-' + str(os.getpid()))).write_text(str(delay))
+    # Exercise the real Perl timer, with a short life if the script leaves it armed.
+    args[2] = '15'
+    os.execv('/usr/bin/perl', ['perl', *args])
+elif name=='id': print('0')
 elif name=='ioreg':
     for key, value in json.loads(os.environ.get('BOOT_FB_LAYOUT','{}')).items():
         print('    \"'+key+'\" = '+str(value))
@@ -27,7 +34,20 @@ elif name=='ioreg':
 elif name=='phxctl': print('loadfw result' if args[0]=='loadfw' else 'ok')
 elif name=='mesboot': print('compute: ready')
 if command==os.environ.get('BOOT_FAIL') or (name=='phxctl' and args[0]=='loadfw' and os.environ.get('BOOT_FAIL')=='loadfw'): sys.exit(7)
-if name=='kill': sys.exit(int(os.environ.get('KILL_STATUS','0')))
+if name=='kill':
+    pid = int(args[0])
+    registration = base / ('watchdog-' + str(pid))
+    for _ in range(100):
+        if registration.is_file():
+            break
+        time.sleep(0.005)
+    if not registration.is_file():
+        sys.exit(1)
+    os.kill(pid, signal.SIGTERM)
+    with (base/'events').open('a') as f:
+        f.write(json.dumps(['watchdog-cancelled', [registration.read_text(), str(pid)]])+'\n')
+    registration.unlink()
+    sys.exit(int(os.environ.get('KILL_STATUS','0')))
 '''
 
 
@@ -42,12 +62,17 @@ class BringupFailureTest(unittest.TestCase):
             fake = commands / 'fake'
             fake.write_text('#!' + sys.executable + '\n' + FAKE)
             fake.chmod(0o755)
-            for command in ('id','sleep','shutdown','kill','sysctl','sync','nvram','ioreg'):
+            for command in ('id','sleep','shutdown','kill','sysctl','sync','nvram','ioreg','watchdog'):
                 (commands / command).symlink_to(fake)
             for command in ('phxctl','mesboot'):
                 (gpu / 'phxctl' / command).symlink_to(fake)
             for script in ('bringup5.sh','full.sh'):
-                text = (ROOT / 'tools/phxctl' / script).read_text().replace('~/gpu',str(gpu)).replace('/bin/kill',str(commands/'kill'))
+                text = (ROOT / 'tools/phxctl' / script).read_text()
+                for original, replacement in (
+                    ('~/gpu', gpu), ('/bin/kill', commands / 'kill'),
+                    ('/usr/bin/perl', commands / 'watchdog'), ('/sbin/shutdown', commands / 'shutdown'),
+                ):
+                    text = text.replace(original, str(replacement))
                 (gpu / script).write_text(text)
             path = gpu / name
             if name == 'phxboot.sh':
@@ -61,12 +86,19 @@ class BringupFailureTest(unittest.TestCase):
                 end = text.index('# a copied frame completes' if arming else '# no BO cache flushing per submit/wait')
                 path.write_text(text[:end]+('fi\n' if arming else '')+'echo reached >> "$G/../reached"\n')
                 (gpu/'full.sh').write_text('echo "compute: attempted"\nexit '+str(boot_full_status)+'\n')
-            result = subprocess.run(['bash', str(path),'kiqsched'],capture_output=True,text=True,timeout=10,
-                                    env=dict(os.environ,PATH=str(commands)+':/usr/bin:/bin',BOOT_TEST=str(base),
-                                             BOOT_FAIL=fail,KILL_STATUS=str(kill_status),BOOT_M2=str(int(m2)),
-                                             BOOT_FB_LAYOUT=json.dumps(layout if layout is not None else {
-                                                 'phx-fb-phys': 0x6A04000000, 'phx-fb-mc-base': 0x8000000000,
-                                                 'phx-fb-size': 0x20000000, 'phx-fb-aper-len': 0x10000000})))
+            try:
+                result = subprocess.run(['bash', str(path),'kiqsched'],capture_output=True,text=True,timeout=10,
+                                        env=dict(os.environ,PATH=str(commands)+':/usr/bin:/bin',BOOT_TEST=str(base),
+                                                 BOOT_FAIL=fail,KILL_STATUS=str(kill_status),BOOT_M2=str(int(m2)),
+                                                 BOOT_FB_LAYOUT=json.dumps(layout if layout is not None else {
+                                                     'phx-fb-phys': 0x6A04000000, 'phx-fb-mc-base': 0x8000000000,
+                                                     'phx-fb-size': 0x20000000, 'phx-fb-aper-len': 0x10000000})))
+            finally:
+                for registration in base.glob('watchdog-*'):
+                    try:
+                        os.kill(int(registration.name.removeprefix('watchdog-')), signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
             events = [json.loads(s) for s in (base/'events').read_text().splitlines()]
             return result.returncode, events, (base/'reached').exists()
 
@@ -103,13 +135,13 @@ class BringupFailureTest(unittest.TestCase):
             with self.subTest(layout=layout):
                 rc, events, _ = self.run_script('bringup5.sh', layout=layout)
                 self.assertNotEqual(rc, 0)
-                self.assertFalse(any(name in ('phxctl', 'shutdown', 'kill') for name,args in events))
+                self.assertFalse(any(name in ('phxctl', 'shutdown', 'watchdog', 'kill') for name,args in events))
 
     def test_create_failure_aborts_before_firmware(self):
         rc, events, _ = self.run_script('bringup5.sh', 'phxctl psp create')
         self.assertEqual(rc,7)
         self.assertFalse(any(e[0]=='phxctl' and e[1][0]=='stage' for e in events))
-        self.assertFalse(any(e[0]=='kill' for e in events))
+        self.assertEqual([args[0] for name, args in events if name == 'watchdog-cancelled'], ['180'])
 
     def test_firmware_and_smu_failures_survive_output_pipelines(self):
         for fail in ('phxctl loadfw', 'phxctl smu 0x3'):
@@ -117,7 +149,7 @@ class BringupFailureTest(unittest.TestCase):
                 target = 'loadfw' if fail=='phxctl loadfw' else fail
                 rc, events, _ = self.run_script('bringup5.sh', target)
                 self.assertEqual(rc,7)
-                self.assertFalse(any(e[0]=='kill' for e in events))
+                self.assertEqual([args[0] for name, args in events if name == 'watchdog-cancelled'], ['180'])
 
     def test_best_effort_destroy_does_not_abort(self):
         rc, _, _ = self.run_script('bringup5.sh','phxctl psp destroy')
@@ -131,13 +163,19 @@ class BringupFailureTest(unittest.TestCase):
         rc, events, _ = self.run_script('full.sh','phxctl psp create')
         self.assertEqual(rc,7)
         self.assertFalse(any(e[0]=='mesboot' for e in events))
+        self.assertEqual([args[0] for name, args in events if name == 'watchdog-cancelled'], ['180'])
 
-    def test_full_keeps_watchdog_after_failed_mes_step(self):
-        for step in ('gart','mes','kiqsched'):
-            with self.subTest(step=step):
-                rc, events, _ = self.run_script('full.sh','mesboot '+step)
-                self.assertEqual(rc,7)
-                self.assertEqual(sum(e[0]=='kill' for e in events),1)
+    def test_full_cancels_watchdog_preserving_failure_status(self):
+        failures = ('phxctl wreg 0xDE0', 'phxctl wreg 0xA802', 'phxctl wreg 0xA803',
+                    'mesboot gart', 'mesboot mes', 'mesboot kiqsched')
+        for failed_index, fail in enumerate(failures):
+            with self.subTest(fail=fail):
+                rc, events, _ = self.run_script('full.sh', fail, kill_status=1)
+                self.assertEqual(rc, 7)
+                cancelled = [args[0] for name, args in events if name == 'watchdog-cancelled']
+                self.assertEqual(cancelled, ['180', '240'])
+                mes_steps = [args[0] for name, args in events if name == 'mesboot']
+                self.assertEqual(mes_steps, ['gart', 'mes', 'kiqsched'][:max(0, failed_index - 2)])
 
     def test_boot_rejects_full_failure_despite_matching_output(self):
         rc, events, reached = self.run_script('phxboot.sh',boot_full_status=7)
@@ -158,10 +196,10 @@ class BringupFailureTest(unittest.TestCase):
     def test_each_successful_phase_cancels_only_its_own_pid(self):
         rc, events, _ = self.run_script('full.sh')
         self.assertEqual(rc,0)
-        targets = [args for name,args in events if name=='kill']
-        self.assertEqual(len(targets),2)
-        self.assertTrue(all(len(args)==1 and args[0].isdigit() and int(args[0])>0 for args in targets))
-        self.assertNotEqual(targets[0],targets[1])
+        cancelled = [args for name, args in events if name == 'watchdog-cancelled']
+        self.assertEqual([delay for delay, _ in cancelled], ['180', '240'])
+        self.assertNotEqual(cancelled[0][1], cancelled[1][1])
+        self.assertFalse(any(name == 'shutdown' for name, _ in events))
 
     def test_m2_failure_reboots_without_claiming_or_rearming(self):
         rc, events, reached = self.run_script('phxboot.sh',boot_full_status=7,m2=True)

@@ -30,6 +30,30 @@ static inline kern_return_t IOServiceOpen(io_service_t svc, unsigned task, unsig
     (void)svc; (void)task; (void)type; *c = 1; return getenv("OPEN_FAIL") ? 0x123 : 0;
 }
 static inline int IOObjectRelease(unsigned obj) { (void)obj; return 0; }
+/* PhxBringup's registry layout: FB_LAYOUT="mc phys size" (default RX16), a key named in FB_MISSING is absent. */
+typedef const char *CFStringRef;
+typedef const void *CFTypeRef;
+typedef const uint64_t *CFNumberRef;
+#define CFSTR(s) (s)
+#define kCFAllocatorDefault 0
+#define kCFNumberSInt64Type 4
+static uint64_t fake_layout[3];
+static inline CFTypeRef IORegistryEntryCreateCFProperty(io_service_t svc, CFStringRef key, int alloc, int opts) {
+    (void)svc; (void)alloc; (void)opts;
+    const char *spec = getenv("FB_LAYOUT"), *missing = getenv("FB_MISSING");
+    if (missing && !strcmp(missing, key)) return NULL;
+    char *end = (char *)(spec ? spec : "0x8000000000 0x340000000 0x100000000");
+    for (int i = 0; i < 3; i++) fake_layout[i] = strtoull(end, &end, 0);
+    int i = !strcmp(key, "phx-fb-mc-base") ? 0 : !strcmp(key, "phx-fb-phys") ? 1 : !strcmp(key, "phx-fb-size") ? 2 : -1;
+    return i < 0 ? NULL : &fake_layout[i];
+}
+static inline unsigned long CFGetTypeID(CFTypeRef v) { (void)v; return 7; }
+static inline unsigned long CFNumberGetTypeID(void) { return 7; }
+static inline int CFNumberGetValue(CFNumberRef v, int type, void *out) {
+    if (type != kCFNumberSInt64Type) return 0;
+    *(uint64_t *)out = *v; return 1;
+}
+static inline void CFRelease(CFTypeRef v) { (void)v; }
 static inline int IOServiceClose(unsigned obj) { (void)obj; return 0; }
 static unsigned fake_seq;
 static inline int event(unsigned sel, const uint64_t *in, unsigned ni, size_t bytes) {
@@ -74,6 +98,10 @@ static inline kern_return_t IOConnectCallMethod(io_connect_t c, unsigned sel,
     if (buf && sz) {
         memset(buf, 0, *sz);
         if (sel == 2 && *sz >= 4 && (in[0]==0xC040 || in[0]==0xC041)) *(uint32_t *)buf=0xDEADBEEF;
+        if (sel == 2 && *sz >= 4 && in[0] == 0x1260 + 0x16bd + 17 && !getenv("NO_ACK")) {
+            static unsigned ack_reads;
+            if (++ack_reads >= (getenv("DELAY_ACK") ? 3 : 1)) *(uint32_t *)buf = 1;
+        }
         if (sel == 2 && *sz >= 4 && getenv("AUX_STATUS_BYTES")) {
             unsigned reg = in[0] - (0x34c0 + 0x1f50);
             if (reg == 0) *(uint32_t *)buf = 1;
@@ -104,6 +132,8 @@ class TransportCLI(unittest.TestCase):
         headers = cls.base / 'IOKit'
         headers.mkdir()
         (headers / 'IOKitLib.h').write_text(IOKIT)
+        (cls.base / 'CoreFoundation').mkdir()
+        (cls.base / 'CoreFoundation' / 'CoreFoundation.h').write_text('#include <IOKit/IOKitLib.h>\n')
         compiler = shutil.which('clang') or shutil.which('cc')
         if not compiler:
             raise RuntimeError('C compiler required for CLI regression tests')
@@ -242,6 +272,65 @@ class TransportCLI(unittest.TestCase):
                 result, calls = self.run_cli('mesboot', args, **env)
                 self.assertEqual(result.returncode, 1)
                 self.assertNotIn(112, [call[0] for call in calls])
+
+    def gart_writes(self, layout, **env):
+        result, calls = self.run_cli('mesboot', ['gart'], FB_LAYOUT=' '.join(map(hex, layout)), **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        vram = {call[2]: call[3] for call in calls if call[0] == 109}
+        regs = {call[2]: call[3] for call in calls if call[0] == 108}
+        return vram, regs
+
+    def test_mesboot_gart_follows_phxbringup_layout(self):
+        seg0 = lambda off: 0x1260 + off
+        gart_pt, gart_n, default_page = 0x2400000, 32768, 0x2440000
+        for mc, pa, size in ((0x8000000000, 0x340000000, 0x100000000),     # RX16: 4 GiB at 13 GiB
+                             (0x8000000000, 0x6a0000000, 0x180000000)):    # Firebat: the Linux trace's machine
+            with self.subTest(pa=hex(pa)):
+                vram, regs = self.gart_writes((mc, pa, size), DELAY_ACK="1")
+                for i in (0, 1, gart_n - 1):
+                    pte = vram[gart_pt + i * 8] | vram[gart_pt + i * 8 + 4] << 32
+                    self.assertEqual(pte, (pa + i * 4096) | 0x71)
+                self.assertEqual(len([o for o in vram if gart_pt <= o < gart_pt + gart_n * 8]), gart_n * 2)
+                self.assertEqual((regs[seg0(0x16f3)], regs[seg0(0x16f4)]), ((pa + gart_pt) & 0xffffffff | 1, (pa + gart_pt) >> 32))
+                aperture = (regs[seg0(0x167d)], regs[seg0(0x167e)])
+                self.assertEqual(aperture, (mc >> 18, (mc + size - 1) >> 18))
+                if pa == 0x6a0000000:
+                    self.assertEqual(aperture, (0x00200000, 0x00205fff))
+                page = (pa + default_page) >> 12
+                for reg in (0x15a8, 0x15cb):     # SYSTEM_APERTURE_DEFAULT_ADDR, L2 protection fault default
+                    self.assertEqual((regs[seg0(reg)], regs[seg0(reg + 1)]), (page & 0xffffffff, page >> 32))
+                page_words = {o: v for o, v in vram.items() if default_page <= o < default_page + 4096}
+                self.assertEqual(page_words, {o: 0 for o in range(default_page, default_page + 4096, 4)})
+                self.assertEqual(len(vram), gart_n * 2 + 1024)   # nothing else in the carve-out is touched
+
+    def test_mesboot_refuses_missing_or_invalid_layout(self):
+        cases = [{'FB_MISSING': 'phx-fb-mc-base'}, {'FB_MISSING': 'phx-fb-phys'}, {'FB_MISSING': 'phx-fb-size'},
+                 {'FB_LAYOUT': '0 0x340000000 0x100000000'}, {'FB_LAYOUT': '0x8000000000 0 0x100000000'},
+                 {'FB_LAYOUT': '0x8000000000 0x340001000 0x100000000'},     # not in 16 MiB units
+                 {'FB_LAYOUT': '0x8000000000 0x340000000 0x7000000'},       # smaller than the 128 MiB GART window
+                 {'FB_LAYOUT': '0x8000000000 0xffffff000000 0x100000000'}]  # past the 48-bit address field
+        for env in cases:
+            with self.subTest(env=env):
+                result, calls = self.run_cli('mesboot', ['gart'], **env)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('VRAM layout', result.stderr)
+                self.assertEqual(calls, [])
+
+    def test_mesboot_stops_on_unacknowledged_invalidation(self):
+        result, calls = self.run_cli('mesboot', ['all'], NO_ACK='1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('not acknowledged', result.stderr)
+        reads = [call for call in calls if call[0] == 2 and call[2] == 0x1260 + 0x16bd + 17]
+        self.assertEqual(len(reads), 50)
+        self.assertEqual(calls[-51:-1], reads)
+        self.assertEqual(calls[-1][:3], [2, 0, 0x1260 + 0x1688])  # diagnostic read, then exit
+
+    def test_mesboot_layout_report(self):
+        result, calls = self.run_cli('mesboot', ['layout'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('VRAM MC=0x8000000000 physical=0x340000000 size=0x100000000 GART-root=0x342400000 '
+                      'default-page=0x342440000', result.stdout)
+        self.assertEqual([call[0] for call in calls], [0])
 
     def test_connection_failures(self):
         for name, args in (('phxctl', ['gc']), ('mesboot', ['claim'])):
