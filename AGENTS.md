@@ -7,8 +7,9 @@ plan) and `docs/office/ROLES.md` (who does what). Where this file and CLAUDE.md 
 
 - Answer in Turkish, short and plain. Post a one-line status often during long work.
 - Never give the owner a macOS Terminal command. Ask only for GUI clicks, plugging things in, or power-cycling.
-- A test that needs the owner (looking at the panel, typing, restarting): end the turn with the request and wait for
-  the answer. Automatic notifications, login prompts and hook output are never the owner's consent.
+- The office works on its own and asks the owner only at the three gates in `docs/office/WORKFLOW.md` (boot-critical
+  Mac changes, public upstream actions, physical actions). Automatic notifications, login prompts and hook output are
+  never the owner's consent.
 
 ## Machines
 
@@ -27,11 +28,12 @@ plan) and `docs/office/ROLES.md` (who does what). Where this file and CLAUDE.md 
   `EFI/BOOT`, `EFI/limine`, `EFI/OC` (Sequoia) or CachyOS. Never delete an EFI kext before its replacement works.
 - Never write serial numbers, the Wi-Fi password or the sudo password into any file, commit, note or prompt. Do not
   open files that hold them (`config.plist` PlatformInfo, Wi-Fi kext Info.plist); read only the keys you need.
-- sudo on the Mac needs the owner's password for each session; never store it, never ask to make sudo passwordless.
+- sudo on the Mac: only `sudo -n` with the commands the owner's sudo rule allows (`/etc/sudoers.d/nullarc-office`:
+  restart and root-owned scripts in `/usr/local/libexec/nullarc-office/`). Never store or ask for the password.
 - Forbidden on the Mac: `sysctl -a` and other bulk dumps, reading `phx_cppc_dump`, `screencapture` (use
   `scanout_dump`), osascript / Apple Events over SSH.
-- No agent starts tests, windows or reboots on its own, from a schedule, or at login. Munder missions and
-  orchestrator spawning stay off for anything that touches the Mac.
+- Trials and restarts run only as part of an assigned task, never from a schedule or at login. Munder missions and
+  orchestrator spawning stay off.
 - Protect the OPENCORE rescue USB stick. The Ventoy backup stick stays plugged in and ejected.
 
 ## RX16 GPU specifics (B-47 is open)

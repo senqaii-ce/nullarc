@@ -1,38 +1,35 @@
 # Ofis yapısı — kim, hangi model, neden
 
-Kaynak: Artificial Analysis Intelligence Index v5.0.2 (artificialanalysis.ai/leaderboards/models, 30 Kasım 2026'da
-okundu). "Görev başı maliyet" API fiyatıyla ölçülmüş; abonelikte de kullanım payını aynı oranda tüketir.
-Abonelikler: Claude, OpenAI (ChatGPT), Google AI Pro (Hindistan; Gemini 4 Neon bu planda yok).
+Kaynak: Artificial Analysis Intelligence Index v5.0.2 (artificialanalysis.ai/leaderboards/models, 30 Kasım 2026).
+Görev başı maliyet API fiyatıyla ölçülmüş; abonelikte kullanım payını aynı oranda tüketir.
 
-| Ajan | Motor | Model | Endeks | Görev başı | Süre | Neden |
-|---|---|---|---|---|---|---|
-| Batuhan (yönetici) | Claude Code | Opus 5.5 | 59 | $10.04 | 24.7 dk | Munder'ın en iyi desteklediği yönetici motoru; akış güvenilirliği |
-| Teknik Lider | Claude Code | Fable 5.2 | **65** (1.) | $26.54 | 40.6 dk | Listenin en iyisi. Az sayıda ama en kritik karar: B-47 kök nedeni, sıradaki deneme, PR tasarımı |
-| PR Mühendisi | Codex | GPT-6.2 Sol | 57 | **$1.01** | **10.8 dk** | En iyi fiyat/performans: Sonnet'ten (55, $10.02) güçlü ve ~10 kat ucuz, en hızlılardan. Zor PR'da GPT-6.2 Astra (62, $4.00) |
-| Gözden Geçiren | Gemini CLI | Gemini 4 Carbon | 60 | $7.76 | 37.6 dk | Pro planındaki en güçlü Gemini; kodu yazan (OpenAI) ve tasarlayan (Anthropic) dışında üçüncü bir göz |
-| Mac Operatörü | Claude Code | Sonnet 5.5 | 55 | $10.02 | 30.9 dk | Mac'e SSH ve ağ gerekir (Codex sandbox'ı ağı kısıtlar); Claude Code'un yasak listesi ve kuralları burada en sıkı uygulanır |
+## Eldeki modeller (abonelikler: Claude, OpenAI, Google AI Pro Hindistan; Fable kullanılmıyor)
 
-## Neden bu dağılım
+| Model | Abonelik | Endeks | Görev başı | Süre | Not |
+|---|---|---|---|---|---|
+| GPT-6.2 Astra | OpenAI | **62** | $4.00 | 17.0 dk | Eldeki en güçlü; Opus'tan iyi ve 2,5 kat ucuz |
+| Claude Opus 5.5 | Claude | 59 | $10.04 | 24.7 dk | Claude aboneliğinin en güçlüsü; Munder'ın yönetici için önerdiği motor |
+| GPT-6.2 Sol | OpenAI | 57 | **$1.01** | **10.8 dk** | En iyi fiyat/performans |
+| Claude Sonnet 5.5 | Claude | 55 | $10.02 | 30.9 dk | Sol'dan zayıf, 10 kat pahalı: **kullanılmıyor** |
+| Gemini 4 Hydrogen | Google | 54 | $3.16 | 14.5 dk | Google planındaki tek model; hızlı |
 
-- **Üç firma, üç bakış**: Anthropic tasarlar, OpenAI yazar, Google inceler. Aynı modelin kör noktası tekrar etmez.
-- **Üç abonelik yük paylaşır**: Claude (yönetici, lider, operatör), OpenAI (kod), Google (inceleme). Hiçbir plan tek
-  başına limite dayanmaz; Google planı boşta kalmaz.
-- **Pahalı model az işe**: Fable 5.2 yalnız karar verir; hacimli iş (kod yazma) en ucuz güçlü modelde.
-- Haiku ayrı ajan değil: Claude ajanları geniş aramaları Claude Code'un Explore alt ajanına yaptırır.
+## Ekip
 
-## Kalite ve bağlam araçları
+| Ajan | Model | Neden |
+|---|---|---|
+| **Batuhan** (yönetici) | Claude Opus 5.5 | Ofisi yürüten, takılanı çözen. Munder'ın hive'ı en iyi Claude ile çalışıyor; Claude aboneliğini değerlendirir |
+| **Teknik Lider** | GPT-6.2 Astra | En kritik kararlar (B-47 kök nedeni, sıradaki deneme, PR tasarımı) eldeki en güçlü modelde |
+| **PR Mühendisi** | GPT-6.2 Sol | Hacimli iş (kod) en ucuz güçlü modelde |
+| **Gözden Geçiren** | Claude Opus 5.5 | OpenAI'nin yazdığı kodu başka firmanın modeli inceler; Claude Code'un `/code-review` ve `/simplify` becerileri burada |
+| **Mac Operatörü** | GPT-6.2 Sol | RX16'da derleme, kurulum, kayıt okuma; prosedür işi, ucuz ve hızlı |
+| **Araştırmacı** | Gemini 4 Hydrogen | Asıl depo, issue/PR'lar, Mesa/amdgpu ve web takibi, uzun kayıt özetleri. Lider'in bağlamını boşaltır; Google planını değerlendirir |
 
-- **Graphify**: kod tabanının bilgi grafiği; geniş sorularda dosya dosya okumak yerine (Claude `/graphify`, Codex
-  `$graphify`). Bağlam tasarrufunun ana aracı.
-- **Kalite kapısı**: PR Mühendisi `make test` + kendi diff'ini satır satır temizler; Gözden Geçiren "slop" (ölü kod,
-  ilgisiz değişiklik, gereksiz soyutlama, kanıtsız iddia) için ayrıca bakar. Kernel/kext değişikliğinde Teknik Lider
-  spesifikasyonu onaylar.
-- **clangd LSP eklentisi** (Claude ajanları): C/C++/Objective-C'de tanım ve referans bulma.
-- **Munder context kuralları** (clear/compact): açık kalır.
+Dağılım: Claude 2 ajan (yönetici + inceleme), OpenAI 3 ajan (lider + kod + operatör), Google 1 ajan (araştırma).
 
-## Yetkiler
+## Kalite ve bağlam
 
-- Claude: `--permission-mode bypassPermissions`, sandbox kapalı (`pc/claude-settings.json`). Codex:
-  `-a never -s workspace-write` + sandbox içinde ağ açık (`pc/setup-engines.sh`). Gemini: Munder'ın varsayılanı.
-- Güvenlik ağı (Claude yasak listesi): zorla push, kök/ev dizini silme, PC'de sudo.
-- Değişmeyen kapılar: Mac'te sudo senin şifrenle; GitHub'a gönderme ve Mac'e kurulum senin onayınla (Ask me).
+- **Graphify** (Claude `/graphify`, Codex `$graphify`, Gemini): kod tabanı grafiği; geniş soruda dosya okumak yerine.
+- **Kalite kapısı**: PR Mühendisi `make test` + kendi diff'ini temizler; Gözden Geçiren `/code-review` ve `/simplify`
+  çalıştırır, ACCEPT vermeden dal ilerlemez.
+- **clangd LSP** (Claude ajanları): C/C++/Objective-C'de tanım/referans.
+- **Munder context kuralları** (clear/compact): açık.

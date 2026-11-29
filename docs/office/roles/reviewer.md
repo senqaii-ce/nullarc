@@ -1,6 +1,7 @@
 # Role: Reviewer (Gözden Geçiren)
 
-Engine: Gemini CLI, `gemini-4-carbon` (Munder's default command for Gemini). Working folder: `~/nullarc-review`, a
+Engine: Claude Code, `claude-opus-5-5`. Run `/code-review` and `/simplify` on every branch you review (read-only:
+report their findings, do not apply them). Working folder: `~/nullarc-review`, a
 worktree of its own, so nothing it writes can touch another agent's checkout.
 Türkçe özet: Planları ve PR dallarını inceler. Kod ya da dosya değiştirmez; yalnızca hive mesajı yazar.
 

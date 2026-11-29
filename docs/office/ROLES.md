@@ -1,13 +1,13 @@
 # Office roles
 
-The office has the orchestrator, named Batuhan, and four lasting agents (models and reasons: `COMPANY.md`). Each role's full instructions are in its own file:
+Batuhan (orchestrator) and five lasting agents. Models and reasons: `COMPANY.md`. Flow, gates, routing: `WORKFLOW.md`.
+Setup: `SETUP.md` (Turkish).
 
-| Role | Engine | Folder | File |
+| Role | Engine · model | Folder | File |
 |---|---|---|---|
-| Orchestrator "Batuhan" | Munder built-in | — | `roles/orchestrator.md` |
-| Tech lead | Claude Code (Fable 5.2 / Opus 5.5) | `~/nullarc-lead` | `roles/tech-lead.md` |
-| Mac operator | Claude Code (Sonnet 5.5) | `~/nullarc` | `roles/mac-operator.md` |
-| PR engineer | Codex (GPT-6.2 Sol) | `~/nullarc-pr` | `roles/pr-engineer.md` |
-| Reviewer | Gemini CLI (Gemini 4 Carbon) | `~/nullarc-review` | `roles/reviewer.md` |
-
-How tasks move between them, the handoff protocol and Batuhan's routing table: `WORKFLOW.md`. How to set it up in Munder Difflin: `SETUP.md` (Turkish).
+| Orchestrator "Batuhan" | Claude Code · Opus 5.5 | `~/MacOS` | `roles/orchestrator.md` |
+| Tech lead | Codex · GPT-6.2 Astra | `~/nullarc-lead` | `roles/tech-lead.md` |
+| PR engineer | Codex · GPT-6.2 Sol | `~/nullarc-pr` | `roles/pr-engineer.md` |
+| Reviewer | Claude Code · Opus 5.5 | `~/nullarc-review` | `roles/reviewer.md` |
+| Mac operator | Codex · GPT-6.2 Sol | `~/nullarc` | `roles/mac-operator.md` |
+| Researcher | Gemini CLI · Gemini 4 Hydrogen | `~/nullarc-research` | `roles/researcher.md` |
