@@ -4,17 +4,15 @@ Ekip ve model gerekçeleri: `COMPANY.md`. Ofis kendi çalışır; sana yalnız �
 
 ## 1. PC terminali (bir kez; tekrar çalıştırmak zararsız)
 
+Terminal fish kullanıyor; komutları tek tek yapıştırma, şu iki satırı çalıştır:
+
 ```
-sudo pacman -S --needed jq clang uv
-cd ~/nullarc && git fetch mac && git checkout sleep-s4-ecreg && git merge --ff-only mac/sleep-s4-ecreg
-git fetch upstream
-for w in lead research review; do [ -d ~/nullarc-$w ] || git worktree add ~/nullarc-$w --detach HEAD; done
-[ -d ~/nullarc-pr ] || git worktree add ~/nullarc-pr -b rx16-mesboot-layout upstream/main
-bash ~/nullarc/docs/office/pc/apply-settings.sh
-bash ~/nullarc/docs/office/pc/setup-engines.sh
-uv tool install graphifyy; graphify install; graphify install --platform codex; graphify install --platform gemini
-gh auth status || gh auth login
+cd ~/nullarc; git fetch mac; git merge --ff-only mac/sleep-s4-ecreg
+bash ~/nullarc/docs/office/pc/setup-pc.sh
 ```
+
+`setup-pc.sh` sırayla: paketler (jq, clang, uv, gh), kaynaklar, ajan klasörleri, aşağıdaki iki ayar betiği,
+Graphify (üç motor), GitHub girişi.
 
 - `apply-settings.sh`: Claude'un sandbox'ını kapatır, clangd eklentisini açar, yasak listesi ekler (zorla push,
   kök/ev silme, PC'de sudo). Eski ayarı yedekler.
