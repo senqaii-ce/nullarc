@@ -51,7 +51,7 @@ Role alanları:
 ## 4. İlk mesajlar
 
 - Batuhan: `orchestrator.md, COMPANY.md ve WORKFLOW.md'yi oku. Ofiste dört kalıcı ajan var. Akışı sen yürüt: Teknik Lider'den B-47 ve PR planı için sıradaki adımı iste.`
-- Her ajana: `AGENTS.md, docs/office/COMPANY.md, docs/office/WORKFLOW.md ve kendi rol dosyanı oku; Batuhan'dan iş bekle.`
+- Her ajana: `~/nullarc/AGENTS.md, ~/nullarc/docs/office/COMPANY.md, ~/nullarc/docs/office/WORKFLOW.md ve ~/nullarc/docs/office/roles/ altındaki kendi rol dosyanı oku; Batuhan'dan iş bekle.` (PR Mühendisi'nin klasörü asıl deponun kopyası, bu dosyalar orada yok; bu yüzden tam yol.)
 
 ## 5. Kapanış
 
