@@ -20,11 +20,10 @@ Graphify (üç motor), GitHub girişi.
 - `gh auth login`: ajanlar fork'a push edebilsin diye GitHub girişi (senin hesabın).
 - Gemini'yi bir kez `gemini` yazarak aç, Google hesabınla giriş yap, çık.
 
-## 2. Mac'te sudo kuralı (bir kez, sen istersen)
+## 2. Mac'te sudo kuralı — kuruldu (30 Kasım)
 
-Mac Operatörü'nün senin şifren olmadan Mac'i yeniden başlatabilmesi ve onaylı betikleri çalıştırabilmesi için. Mac'teki
-Claude oturumuna "sudo kuralını kur" de; `/etc/sudoers.d/nullarc-office` dosyasını kurar: yalnız `shutdown -r now` ve
-`/usr/local/libexec/nullarc-office/` altındaki root'a ait betikler. EFI ve kernel değişikliği bunun dışında kalır.
+`/etc/sudoers.d/nullarc-office`: şifresiz yalnız `shutdown -r now` ve `/usr/local/libexec/nullarc-office/` altındaki
+root'a ait betikler (`restart`, `check`). EFI ve kernel değişikliği bunun dışında.
 
 ## 3. Munder: yönetici Batuhan (Configuration)
 
