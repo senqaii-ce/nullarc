@@ -49,7 +49,9 @@ Codex's review of every change area is in `docs/office/upstream-review-2026-11-2
 
 ## Next steps (in order)
 
-1. PR clone: finish PR 1 (mesboot layout), reviewer reviews, owner approves.
+1. PR 1 (mesboot layout): a first commit exists on the PC, `525bebb` "fix: derive mesboot GART layout from
+   PhxBringup's carve-out" (made by the first PR agent, now on branch `rx16-mesboot-layout` in `~/nullarc-pr`).
+   Reviewer reviews it against this section's PR 1 description (dummy page offset, aperture, ACK check, tests).
 2. Mac operator: build upstream main + PR 1 on the Mac, prepare an install package with the current set kept as
    rollback; install on a GPU-off boot with the owner's yes; then one accelerated trial (no heavy work for 5 min).
 3. If upstream holds on the RX16: add PRs 2–6 one at a time, one accelerated trial each.
