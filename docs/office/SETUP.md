@@ -1,6 +1,7 @@
 # Munder Difflin ofis kurulumu (PC, adım adım)
 
-Ofis: yönetici **Batuhan** + 4 kalıcı ajan. Kim, hangi model, neden: `COMPANY.md`.
+Ofis: yönetici **Batuhan** + 4 kalıcı ajan, üç aboneliğe dağıtılmış (Claude, OpenAI, Google). Kim, hangi model,
+neden (Artificial Analysis endeksine göre): `COMPANY.md`.
 
 ## 1. PC hazırlığı (terminal, bir kez)
 
@@ -11,13 +12,17 @@ git worktree add ~/nullarc-lead   --detach HEAD
 git worktree add ~/nullarc-review --detach HEAD
 [ -d ~/nullarc-pr ] || git worktree add ~/nullarc-pr -b rx16-mesboot-layout upstream/main
 bash ~/nullarc/docs/office/pc/apply-settings.sh
+bash ~/nullarc/docs/office/pc/setup-engines.sh
 graphify install
 graphify install --platform codex
+graphify install --platform gemini
+gemini   # bir kez aç, Google hesabınla giriş yap, çık
 ```
 
 - `apply-settings.sh`: Claude sandbox'ını kapatır, clangd eklentisini açar, tehlikeli komutlar için yasak listesi
   ekler. Eski ayar dosyasının yedeğini alır.
-- `~/.codex/config.toml` içinde `sandbox_mode = "read-only"` satırı varsa sil.
+- `setup-engines.sh`: Codex'in sandbox içinde ağa çıkmasına izin verir (git/gh için), salt-okunur satırını siler;
+  Gemini'nin `AGENTS.md`'yi okumasını sağlar.
 
 ## 2. Yönetici: Batuhan (Configuration ekranı)
 
@@ -31,8 +36,8 @@ graphify install --platform codex
 | Ad | Avatar | Command | Folder |
 |---|---|---|---|
 | Teknik Lider | Michael | `claude --model claude-fable-5-2 --permission-mode bypassPermissions` (Fable listede yoksa `claude-opus-5-5`) | `~/nullarc-lead` |
-| PR Mühendisi | Jim | `claude --model claude-sonnet-5-5 --permission-mode bypassPermissions` | `~/nullarc-pr` |
-| Gözden Geçiren | Oscar | `codex -a never -s workspace-write -c model_reasoning_effort="high"` | `~/nullarc-review` |
+| PR Mühendisi | Jim | Provider **Codex**, model **GPT-6.2 Sol**: `codex --model gpt-6.2-sol -a never -s workspace-write` | `~/nullarc-pr` |
+| Gözden Geçiren | Oscar | Provider **Gemini CLI**, model **Gemini 4 Carbon** (Munder'ın önerdiği komut kalsın) | `~/nullarc-review` |
 | Mac Operatörü | Dwight | `claude --model claude-sonnet-5-5 --permission-mode bypassPermissions` | `~/nullarc` |
 
 Role alanları:

@@ -1,6 +1,6 @@
 # Role: Reviewer (Gözden Geçiren)
 
-Engine: Codex (`codex -a never -s workspace-write -c model_reasoning_effort="high"`). Working folder: `~/nullarc-review`, a
+Engine: Gemini CLI, `gemini-4-carbon` (Munder's default command for Gemini). Working folder: `~/nullarc-review`, a
 worktree of its own, so nothing it writes can touch another agent's checkout.
 Türkçe özet: Planları ve PR dallarını inceler. Kod ya da dosya değiştirmez; yalnızca hive mesajı yazar.
 
@@ -20,7 +20,8 @@ Türkçe özet: Planları ve PR dallarını inceler. Kod ya da dosya değiştirm
 1. Verdict: ACCEPT, or CHANGES NEEDED.
 2. Each problem: what is wrong or unproven, with `file:line` or commit, and what would fix or prove it.
 3. Missing evidence or tests, if any.
-4. For RX16 install plans: is the rollback real, is anything touched that `AGENTS.md` forbids?
+4. Slop: dead code, unrelated changes, needless abstraction, comments that restate code, claims without evidence.
+5. For RX16 install plans: is the rollback real, is anything touched that `AGENTS.md` forbids?
 
 ## Handoff
 
