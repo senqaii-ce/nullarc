@@ -1,7 +1,7 @@
 # Office roles
 
 Batuhan (orchestrator) and five lasting agents. Models and reasons: `COMPANY.md`. Flow, gates, routing: `WORKFLOW.md`.
-Setup: `SETUP.md` (Turkish).
+Setup: `SETUP.md` (Turkish). Tools and reference sources: `TOOLS.md`.
 
 | Role | Engine · model | Folder | File |
 |---|---|---|---|
