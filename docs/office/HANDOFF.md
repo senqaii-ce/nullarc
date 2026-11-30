@@ -58,5 +58,9 @@ Codex's review of every change area is in `docs/office/upstream-review-2026-11-2
 
 ## Open decisions for the owner
 
+- Remove `/etc/sudoers.d/rx16-gpu-tests` on the Mac (left from the 15 Nov test runs): it lets the user run a
+  user-writable Python script as root without a password, i.e. passwordless root. Restart is covered by the new
+  `nullarc-office` rule. Needs the owner's sudo once (gate); keep a copy before deleting.
+
 - How the Mac operator gets sudo over SSH without storing the password (the owner types it per session).
 - Whether to keep PhxSleepPolicy/hibernation during the upstream trial (upstream PhxBringup has no wake support yet).
