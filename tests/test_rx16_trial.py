@@ -28,6 +28,7 @@ class FakeHost(app.Host):
         self.sequence = 1
         self.seconds = 0
         self.nvram = False
+        self.nvram_commands = []
         self.armed_count = 0
         self.panel = False
         self.hold = False
@@ -57,10 +58,12 @@ class FakeHost(app.Host):
     def boot(self):
         return f"11111111-2222-3333-4444-{self.sequence:012d}"
 
-    def cold_boot(self):
+    def cold_boot(self, consume_arming=True):
         self.sequence += 1
-        self.panel = self.hold = self.nvram
-        self.nvram = self.timer_active = self.accelerator = False
+        self.panel = self.hold = consume_arming and self.nvram
+        if consume_arming:
+            self.nvram = False
+        self.timer_active = self.accelerator = False
         self.seconds = 0
 
     def now(self):
@@ -116,6 +119,7 @@ class FakeHost(app.Host):
             elif action != "getenv":
                 raise AssertionError(args)
         elif command == app.NVRAM:
+            self.nvram_commands.append(values)
             request = values[0]
             if request == "phxfb-boot":
                 if self.nvram is False:
@@ -124,6 +128,11 @@ class FakeHost(app.Host):
                     status, stderr = 1, "permission denied"
                 else:
                     output = "phxfb-boot\t1\n"
+            elif values == ["-d", "phxfb-boot"]:
+                if self.nvram is True:
+                    self.nvram = False
+                else:
+                    status, stderr = 1, "phxfb-boot could not be deleted"
             elif request == "phxfb-boot=1":
                 if self.interrupt_arm:
                     raise PowerCut
@@ -183,6 +192,8 @@ class FakeHost(app.Host):
                 )]
             output = "\n".join(json.dumps(record) for record in records)
         elif command == app.SHUTDOWN:
+            if self.nvram is not False:
+                raise AssertionError("reboot requested with possible NVRAM arming")
             self.restarts += 1
         elif command == str(app.BASE / "phxctl/mesboot") and values == ["layout"]:
             output = "VRAM MC=0x8000000000 physical=0x340000000 size=0x100000000 GART-root=0x342400000 default-page=0x342440000\n"
@@ -500,6 +511,77 @@ class TrialTest(unittest.TestCase):
         self.assertEqual(self.host.now(), 480)
         self.assertEqual(self.host.restarts, 1)
         self.assert_next_off()
+
+    def test_timer_returns_once_after_isolation_changes_mid_session(self):
+        for change, evidence in (("block", "required legacy safety marker missing"),
+                                 ("writer", "legacy launcher or shutdown is active")):
+            with self.subTest(change=change):
+                for path in app.STATE.iterdir():
+                    path.unlink()
+                self.host = FakeHost()
+                (app.DAILY / "phxboot-daily-block").touch()
+                self.armed()
+                instance = self.trial()
+                instance.consume()
+                self.host.accelerator = True
+                app.write_json(app.STATE / "timer.json", {"boot": self.host.boot(), "start": 0, "limit": 490})
+                app.write_json(app.STATE / "session-ready.json", {"boot": self.host.boot(), "since": 5})
+                sleep = self.host.sleep
+
+                def change_during_session(seconds):
+                    sleep(seconds)
+                    if self.host.now() == 100:
+                        if change == "block":
+                            (app.DAILY / "phxboot-daily-block").unlink()
+                        else:
+                            self.host.warden = True
+
+                with patch.object(self.host, "sleep", change_during_session):
+                    instance.timer()
+                    instance.timer()
+                self.assertEqual(self.host.now(), 490)
+                self.assertEqual(self.host.restarts, 1)
+                self.assertIn(evidence, self.log.getvalue())
+                self.host.cold_boot()
+                self.assertTrue(self.host.gpu_off())
+                self.assertEqual(self.host.armed_count, 1)
+
+    def test_unconsumed_arming_deleted_on_aborted_startup(self):
+        self.verified_off()
+        self.trial().arm(490)
+        self.host.cold_boot(consume_arming=False)
+        self.assertTrue(self.host.nvram)
+        self.failed_before_writes()
+        self.assertEqual(self.host.nvram_commands[-4:-1], [
+            ["-d", "phxfb-boot"], ["IONVRAM-FORCESYNCNOW-PROPERTY=phxfb"], ["phxfb-boot"],
+        ])
+        self.assertEqual(self.host.restarts, 0)
+        self.assert_next_off()
+
+    def test_return_deletes_remaining_arming_before_reboot(self):
+        self.armed()
+        instance = self.trial()
+        instance.consume()
+        self.host.nvram = True
+        instance.reboot_once()
+        instance.reboot_once()
+        self.assertEqual(self.host.nvram_commands[-3:], [
+            ["-d", "phxfb-boot"], ["IONVRAM-FORCESYNCNOW-PROPERTY=phxfb"], ["phxfb-boot"],
+        ])
+        self.assertEqual(self.host.restarts, 1)
+        self.assert_next_off()
+
+    def test_consumed_request_reports_unverified_gpu_off(self):
+        self.armed()
+        self.trial().consume()
+        self.trial().run()
+        self.assertIn("request already consumed; GPU-off state could not be verified", self.log.getvalue())
+        self.assertEqual(self.host.writes, [])
+
+    def test_first_stop_reason_is_preserved(self):
+        self.trial().stop("panel lost")
+        self.trial().stop("trial time limit")
+        self.assertEqual(app.read_json(app.STATE / "stop.json")["reason"], "panel lost")
 
     def test_partial_install_and_restore_preserve_original_job_states(self):
         self.host.jobs[app.LEGACY[1]] = True

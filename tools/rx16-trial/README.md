@@ -14,11 +14,12 @@ profile with that SHA. The software may fail to recover a hard hang.
 | `/Library/LaunchDaemons/local.nullarc.pr1-trial.timer.plist` | New root-owned independent timer job, started on demand and KeepAlive disabled. |
 | `/private/var/db/nullarc-pr1-trial/` | New root-only state and logs. Contains rollback, verification, request, consumed attempt, timer/session/return records, lock files, run/timer logs and firmware staging log. Retain it with the trial evidence. |
 | `/Library/GPUBundles/nvmtl-allow.txt` | Back up bytes and ownership/mode. The trial allows built-in probes and adds only `!WindowServer` after panel checks. Restore the original file or absence. |
-| `phxfb-boot` in NVRAM | Arm once from the verified GPU-off boot. PhxAMDFB consumes it at attach. Launcher forces a sync and confirms absence before GPU access and reboot. |
+| `phxfb-boot` in NVRAM | Arm once from the verified GPU-off boot. PhxAMDFB consumes it at attach. Launcher deletes any remaining arming, forces a sync and confirms absence before GPU access and reboot. |
 | launchd system domain | Persistently disable and then boot out `local.phxboot`, `local.phxguard`, and `local.phxwake`. The fork's wake helper can write NVRAM. Record the original disabled and loaded states, then enable and bootstrap the two new jobs. Disable and boot out both trial jobs for rollback. Restore the old jobs' recorded states. |
 
-Preserve `/Users/Shared/gpu/phxboot-daily`, `phxboot-off` and
-`phxboot-daily-block`, and the original daemon plists and scripts. Refuse
+Both `/Users/Shared/gpu/phxboot-off` and `phxboot-daily-block` must exist
+before installation and trial startup. Preserve both markers,
+`phxboot-daily`, and the original daemon plists and scripts. Refuse
 stale launch tokens, guard arming and running launchers or shutdown. Inventory
 any site-specific recorder or helper that can arm the GPU before installing.
 Isolate an applicable writer and record its original state as part of gate 1.
@@ -62,16 +63,18 @@ It does not copy or validate the contents of the EFI backup.
    Restart separately. The trial records current boot UUID, checked
    scan-out/VRAM ranges, GART acknowledgement, WindowServer process and
    increasing panel frames. Count from the recorded first acceleration.
-   Keep the Mac on AC with the lid open and avoid heavy work in the first
-   five minutes.
+   Keep the Mac on AC with the lid open and prevent sleep. The macOS
+   monotonic clock used by the timer pauses during sleep. Avoid heavy work
+   in the first five minutes.
 5. After controlled return or an interrupted run, verify GPU-off and absent
    arming. Use `deactivate` to disable and unload both trial jobs before
    restoring the old EFI, kernel collection and Metal set using the verified
    backup. Boot the restored set GPU-off, verify loaded identities and run
    `restore` to recover the allow-list and original launchd states. This
    action is retryable after interruption. Keep both new job plists and the
-   manifest available through restore. Archive the trial state and remove
-   only the new files after verification.
+   manifest available through restore. After verification, archive and
+   remove `/private/var/db/nullarc-pr1-trial/` before reinstalling. The
+   completed rollback state blocks a new installation.
 
 The profile depends on current-boot structured log entries with readable
 console geometry and boot UUID. A missing or redacted address closes the

@@ -179,6 +179,8 @@ class Host:
         return result.returncode != 0 and "data was not found" in result.stderr and "phxfb-boot" in result.stderr
 
     def isolated_nvram(self):
+        # Deleting an already-absent variable may fail. The readback decides.
+        self.command(NVRAM, "-d", "phxfb-boot", check=False)
         self.command(NVRAM, "IONVRAM-FORCESYNCNOW-PROPERTY=phxfb")
         require(self.nvram_absent(), "cannot confirm phxfb-boot is absent")
 
@@ -556,14 +558,19 @@ class Trial:
                 self.isolated()
                 atomic_write(ALLOW, CLOSED, 0o644)
                 self.evidence("GPU-off boot; no runnable request")
+            elif (STATE / "attempt.json").exists():
+                self.evidence("request already consumed; GPU-off state could not be verified")
             return
         try:
             atomic_write(ALLOW, CLOSED, 0o644)
             reports = self.host.reports()
             self.isolated()
             start = self.host.now()
-            self.wait_for_panel(start + 60)
-            self.host.isolated_nvram()
+            try:
+                self.wait_for_panel(start + 60)
+            finally:
+                # Give the kernel its chance to use the arming before clearing it.
+                self.host.isolated_nvram()
             require(type(ticket["limit"]) is int and ticket["limit"] >= READY_LIMIT, "invalid time limit")
             write_json(STATE / "timer.json", {"boot": self.boot, "start": start, "limit": ticket["limit"]})
             self.host.timer_start()
@@ -578,30 +585,54 @@ class Trial:
             self.compute()
             self.arm_panel()
             self.monitor(reports, start, ticket["limit"])
-            self.stop("trial time limit")
+            if not (STATE / "stop.json").exists():
+                self.stop("trial time limit")
         except (ValueError, KeyError, OSError, subprocess.SubprocessError, TrialError) as exc:
             self.stop(str(exc))
             raise
 
+    def record_stop(self, reason):
+        path = STATE / "stop.json"
+        if not path.exists():
+            write_json(path, {"boot": self.boot, "reason": reason})
+
+    def close_allow_on_return(self):
+        try:
+            atomic_write(ALLOW, CLOSED, 0o644)
+        except OSError as error:
+            self.evidence(f"could not close Metal allow-list on return: {error}")
+
     def stop(self, reason):
         self.evidence(reason)
-        write_json(STATE / "stop.json", {"boot": self.boot, "reason": reason})
-        atomic_write(ALLOW, CLOSED, 0o644)
+        with self.lock("reboot.lock", wait=True):
+            self.record_stop(reason)
+            self.close_allow_on_return()
         # If the timer failed to start or exited, claim the return here.
         # The same lock and marker prevent a second restart request.
-        if (not (STATE / "timer-live.json").exists() or not self.host.timer_running()) and not self.host.gpu_off():
-            self.reboot_once()
+        try:
+            if (STATE / "timer-live.json").exists() and self.host.timer_running():
+                return
+        except (TrialError, OSError, subprocess.SubprocessError) as error:
+            self.evidence(f"could not verify return timer: {error}")
+        try:
+            if self.host.gpu_off():
+                return
+        except (TrialError, OSError, subprocess.SubprocessError) as error:
+            self.evidence(f"could not verify current GPU state: {error}")
+        self.reboot_once()
 
     def reboot_once(self):
         with self.lock("reboot.lock", wait=True):
             marker = STATE / "reboot.json"
             if marker.exists():
                 return
-            self.isolated()
+            try:
+                self.isolated()
+            except (TrialError, OSError, subprocess.SubprocessError) as error:
+                self.evidence(f"isolation changed on return: {error}")
+            self.close_allow_on_return()
             self.host.isolated_nvram()
-            atomic_write(ALLOW, CLOSED, 0o644)
-            if not (STATE / "stop.json").exists():
-                write_json(STATE / "stop.json", {"boot": self.boot, "reason": "controlled GPU-off return"})
+            self.record_stop("controlled GPU-off return")
             write_json(marker, {"boot": self.boot})
             self.host.reboot()
 
@@ -612,8 +643,6 @@ class Trial:
         state = read_json(ticket)
         if state["boot"] != self.boot or not (STATE / "attempt.json").exists():
             return
-        self.isolated()
-        require(self.host.nvram_absent(), "timer found live NVRAM arming")
         write_json(STATE / "timer-live.json", {"boot": self.boot})
         while True:
             stop = STATE / "stop.json"
