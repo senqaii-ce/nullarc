@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
-from unittest.mock import patch
+from unittest.mock import call, patch
 import plistlib
 import shutil
 import subprocess
@@ -30,7 +30,9 @@ class FakeHost(app.Host):
         self.reported_mountpoint = None
         self.report_after_mount = None
         self.omit_mountpoint = False
-        self.stale_after_unmount = False
+        self.stale_after_unmount = 0
+        self.keep_private_mount = False
+        self.private_mount_after_unmount = None
         self.table_read_only = True
         self.panel = False
         self.armed = False
@@ -72,6 +74,10 @@ class FakeHost(app.Host):
                 if not self.omit_mountpoint:
                     reported = str(self.mountpoint or "") if self.reported_mountpoint is None else self.reported_mountpoint
                     esp_info["MountPoint"] = reported
+                    if terms[-1] == app.ESP and self.mountpoint is None and self.stale_after_unmount > 0 and reported:
+                        self.stale_after_unmount -= 1
+                        if self.stale_after_unmount == 0:
+                            self.reported_mountpoint = None
                 output = plistlib.dumps({
                     "/": {"MountPoint": "/", "APFSContainerReference": "disk3"},
                     app.STORE: {"DeviceIdentifier": app.STORE, "ParentWholeDisk": app.WHOLE,
@@ -110,6 +116,8 @@ class FakeHost(app.Host):
                 shutil.rmtree(self.mountpoint / "EFI")
                 if self.stale_after_unmount:
                     self.reported_mountpoint = str(self.mountpoint)
+                if self.keep_private_mount:
+                    self.private_mount_after_unmount = self.mountpoint
                 self.mountpoint = None
         elif program == "/bin/cp":
             result = super().command(*args, check=check, timeout=timeout)
@@ -129,6 +137,9 @@ class FakeHost(app.Host):
             raise app.BackupError(f"{Path(program).name} returned {status}")
         return subprocess.CompletedProcess(args, status, output, error)
 
+    def ismount(self, point):
+        return point in (self.mountpoint, self.private_mount_after_unmount)
+
     def readonly(self, point):
         return self.read_only
 
@@ -138,6 +149,9 @@ class FakeHost(app.Host):
 
 class BackupTest(unittest.TestCase):
     def setUp(self):
+        waiting = patch.object(app, "sleep")
+        self.wait_for_mount_refresh = waiting.start()
+        self.addCleanup(waiting.stop)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
@@ -320,11 +334,31 @@ class BackupTest(unittest.TestCase):
         self.assertIn("EFI bölümünün ayrıldığını doğrulayamadık", app.screen(record, None))
 
     def test_stale_mountpoint_after_unmount_prevents_verified_backup(self):
-        self.host.stale_after_unmount = True
+        self.host.stale_after_unmount = -1
         record = self.failure(detached=False)
         self.assertIsNone(self.host.mountpoint)
         self.assertIn("disagrees", record["error"])
         self.assertEqual(sum(call[0] == app.UMOUNT for call in self.host.commands), 1)
+
+    def test_delayed_mountpoint_clear_allows_verified_backup(self):
+        self.host.stale_after_unmount = 5
+        record, digest = self.backup.collect(BOOT)
+        self.assertTrue(record["verified"])
+        self.assertTrue(record["esp_detached"])
+        self.assertIsNotNone(digest)
+        self.assertEqual(self.wait_for_mount_refresh.call_args_list, [call(1)] * 5)
+        self.assertEqual(sum(args[0] == app.UMOUNT for args in self.host.commands), 1)
+
+    def test_private_mountpoint_still_mounted_prevents_verified_backup(self):
+        self.host.keep_private_mount = True
+        record = self.failure(detached=False)
+        self.assertIn("EFI bölümünün ayrıldığını doğrulayamadık", app.screen(record, None))
+        self.assertEqual(sum(args[0] == app.UMOUNT for args in self.host.commands), 1)
+
+    def test_private_mountpoint_must_be_a_mount_before_copy(self):
+        with patch.object(self.host, "ismount", return_value=False):
+            self.failure()
+        self.assertFalse(any(args[0] == "/bin/cp" for args in self.host.commands))
 
     def test_efi_scope_cannot_be_redirected_through_a_symlink(self):
         shutil.rmtree(self.efi)

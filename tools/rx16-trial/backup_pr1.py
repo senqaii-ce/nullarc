@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from time import sleep
 import uuid
 
 ROLLBACK = Path("/private/var/root/nullarc-rollback")
@@ -46,6 +47,7 @@ RESTORE_ORDER = [
 ]
 ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/private/var/root", "LC_ALL": "C"}
 INVENTORY = "verified-inventory.json"
+MOUNT_REFRESH_RETRIES = 5
 
 
 class BackupError(RuntimeError):
@@ -211,23 +213,32 @@ class Host:
         require(identity is None or disk_uuid == identity, "EFI partition changed")
         return disk_uuid
 
-    def esp_mount_state(self, identity):
-        info = self.disk_info(ESP)
-        self.check_esp(info, identity)
-        reported = info.get("MountPoint", "")
-        require(isinstance(reported, str), "invalid EFI MountPoint in Disk Utility")
+    def esp_mount_state(self, identity, private_point):
         device = f"/dev/{ESP}"
-        rows = [line for line in os.fsdecode(self.command(MOUNT).stdout).splitlines()
-                if line.split(None, 1)[:1] == [device]]
-        require(len(rows) <= 1, "multiple EFI mount table entries")
-        if not rows:
-            require(not reported, "EFI MountPoint disagrees with the mount table")
-            return None
+        for attempt in range(MOUNT_REFRESH_RETRIES + 1):
+            info = self.disk_info(ESP)
+            self.check_esp(info, identity)
+            reported = info.get("MountPoint", "")
+            require(isinstance(reported, str), "invalid EFI MountPoint in Disk Utility")
+            rows = [line for line in os.fsdecode(self.command(MOUNT).stdout).splitlines()
+                    if line.split(None, 1)[:1] == [device]]
+            require(len(rows) <= 1, "multiple EFI mount table entries")
+            if rows:
+                break
+            if not reported:
+                require(not self.ismount(private_point), "private EFI mountpoint is still mounted")
+                return None
+            # Disk Arbitration can retain MountPoint briefly after a kernel unmount.
+            require(attempt < MOUNT_REFRESH_RETRIES, "EFI MountPoint disagrees with the mount table")
+            sleep(1)
         match = re.fullmatch(re.escape(device) + r" on (/.+) \(([^()]*)\)", rows[0])
         require(match, "unrecognized EFI mount table entry")
         point, flags = match.groups()
         require(not reported or reported == point, "EFI MountPoint disagrees with the mount table")
         return point, "read-only" in {flag.strip() for flag in flags.split(",")}
+
+    def ismount(self, point):
+        return os.path.ismount(point)
 
     def readonly(self, point):
         return bool(os.statvfs(point).f_flag & os.ST_RDONLY)
@@ -239,12 +250,13 @@ class Host:
 
     def mount_esp(self, point, identity):
         self.command(MOUNT, "-t", "msdos", "-o", "rdonly,nobrowse", f"/dev/{ESP}", point, timeout=90)
-        require(self.esp_mount_state(identity) == (str(point), True) and self.readonly(point),
+        require(self.esp_mount_state(identity, point) == (str(point), True)
+                and self.ismount(point) and self.readonly(point),
                 "read-only EFI mount could not be verified")
 
     def detach_esp(self, point, identity):
         for force in ((), ("-f",), None):
-            entry = self.esp_mount_state(identity)
+            entry = self.esp_mount_state(identity, point)
             if entry is None:
                 return True
             if force is None or entry[0] != str(point):
@@ -367,13 +379,13 @@ class Backup:
             record["esp_disk_uuid"] = identity
             record["karakutu"] = self.host.recorder()
             record["esp_detached"] = False
-            record["esp_detached"] = self.host.esp_mount_state(identity) is None
+            record["esp_detached"] = self.host.esp_mount_state(identity, point) is None
             require(record["esp_detached"], "EFI partition already mounted")
             self.host.check_esp_clean()
             # Recheck both sources before attempting the mount. Only clean up
             # the private mountpoint after this process has attempted to mount.
             record["esp_detached"] = False
-            require(self.host.esp_mount_state(identity) is None, "EFI partition appeared while checking")
+            require(self.host.esp_mount_state(identity, point) is None, "EFI partition appeared while checking")
             try:
                 self.host.mount_esp(point, identity)
                 source = point / "EFI/OCT-SLEEP"

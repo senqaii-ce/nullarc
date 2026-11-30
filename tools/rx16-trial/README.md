@@ -113,8 +113,11 @@ The helper checks the FAT clean-unmount flag with `fsck_msdos -q`.
 If the check fails, it stops without mounting. A passing check is followed
 by a direct read-only, non-browsable FAT mount. The helper checks both
 Disk Utility's `MountPoint` and the kernel's mount table before mounting and
-after unmounting. Before opening files it requires the exact private mount
-point and read-only status in the kernel table and `statvfs`. It retains permissions,
+after unmounting. If the EFI entry is missing from the kernel table and Disk Utility still
+reports a mount point, the helper rechecks up to five times at one-second
+intervals. It also verifies the private path is a mount point after mounting
+and is no longer one before declaring detach. Before reading files it
+requires read-only status in the kernel table and `statvfs`. It retains permissions,
 ownership, access control lists and extended attributes through macOS
 `cp -p`. The comparison checks names, types, SHA-256, owners, modes and link
 targets. It hashes EFI configuration and kext plists as opaque bytes.
