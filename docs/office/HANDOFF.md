@@ -10,6 +10,10 @@
   - 01117F53: polling off, kernel panic at 93 s (`_compute_averages` page fault, same kernel text page as 874DDE62).
   - 60AA4BB1: polling off, no agent in Terminal for the first 5 min: ~50 min clean incl. a Geekbench CPU run.
   - 911F135D: daily mode, froze ~10.5 min after boot (no panic report).
+- **14–15 Nov reboot audit.** No recorded restart can be attributed to the old four-minute `full.sh` timer. The 12:08 and
+  13:38 CET shutdowns on 14 Nov lack a record of which process requested them. Test B used a separate helper. Three panic
+  reports show shutdown had not started, and a hardware watchdog reset recurred on b61 after timer removal. B-47 stays S1
+  and open. The PR 1 trial can proceed through its existing checks without further historical log collection. [RX16 trial records](../rx16-dma-safety-2026-11-15.md)
 - **Strongest untested suspect**: GFX clock gating (`debug.phx_pm_cg`, default on since PhxBringup build 44, 13 Nov).
   The RX16 ran hours clean on 13 Nov; resets began 14 Nov. Clock gating was on in every trial since. Upstream main has
   no clock gating, so running upstream builds tests it too.
