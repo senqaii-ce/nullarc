@@ -986,14 +986,31 @@ static char nvmtl_surface_cache_key, nvmtl_surface_keep_key;
 // image uploaded from the surface's memory rather than the image the previous pass wrote. CoreAnimation's flatten cache
 // does the same every frame, and each new wrapper imported 0.5-4 MB again (wired, GPU-mapped, unmapped, freed: ~2.5 per
 // frame, a sixth of WindowServer's frame time, 2026-10-21). The backing holds the surface, so its ID cannot be reused
-// while the entry stands; entries whose surface only the backing still holds are dropped at the next insert.
+// while the entry stands; entries whose surface only the kept backings still hold are dropped at the next insert.
 // Called under @synchronized(device).
 static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
     NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
     if (!keep) { keep = [NSMutableDictionary new]; objc_setAssociatedObject(dev, &nvmtl_surface_keep_key, keep, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    // Group by the exact CF object: different references to the same IOSurface ID can have separate retain counts.
+    NSMutableDictionary<NSValue *, NSMutableArray<NSString *> *> *keysBySurface = [NSMutableDictionary new];
+    NSMutableDictionary<NSValue *, NSMutableSet<NSValue *> *> *ownersBySurface = [NSMutableDictionary new];
     for (NSString *k in keep.allKeys) {
         NVMTLTexture *b = keep[k];
-        if (!b->_surf || CFGetRetainCount(b->_surf) <= 1) [keep removeObjectForKey:k];
+        if (!b->_surf) { [keep removeObjectForKey:k]; continue; }
+        NSValue *surface = [NSValue valueWithPointer:b->_surf];
+        NSMutableArray<NSString *> *keys = keysBySurface[surface];
+        if (!keys) keysBySurface[surface] = keys = [NSMutableArray new];
+        [keys addObject:k];
+        if (b->_surfOwned) {
+            NSMutableSet<NSValue *> *owners = ownersBySurface[surface];
+            if (!owners) ownersBySurface[surface] = owners = [NSMutableSet new];
+            [owners addObject:[NSValue valueWithPointer:(__bridge const void *)b]];
+        }
+    }
+    for (NSValue *surface in keysBySurface) {
+        NSUInteger owners = ownersBySurface[surface].count;
+        if (owners && (NSUInteger)CFGetRetainCount((IOSurfaceRef)surface.pointerValue) == owners)
+            [keep removeObjectsForKeys:keysBySurface[surface]];
     }
     keep[key] = t;
 }
