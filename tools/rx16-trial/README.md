@@ -95,6 +95,10 @@ before staging. If the approved boot changes, update the launcher UUID and
 review that build before sending it. The checked payload is passed to Apple's
 local administrator dialog. The administrator password is entered only there.
 
+The launcher displays the result and saves it as
+`~/Desktop/Yedekle-PR1-sonuc.txt` under the owner's account. The result file
+contains the status, the inventory SHA-256 when verified, and the UTC time.
+
 The inventory is published at
 `/private/var/root/nullarc-rollback/PR1-<bootuuid8>/verified-inventory.json`
 after the copies match, Disk Utility confirms detach and the helper rechecks
@@ -107,9 +111,10 @@ partition is unmounted before proceeding.
 
 The helper checks the FAT clean-unmount flag with `fsck_msdos -q`.
 If the check fails, it stops without mounting. A passing check is followed
-by a direct read-only, non-browsable FAT mount. The helper verifies the
-partition identity, mountpoint and read-only flag before opening files.
-It retains permissions,
+by a direct read-only, non-browsable FAT mount. The helper checks both
+Disk Utility's `MountPoint` and the kernel's mount table before mounting and
+after unmounting. Before opening files it requires the exact private mount
+point and read-only status in the kernel table and `statvfs`. It retains permissions,
 ownership, access control lists and extended attributes through macOS
 `cp -p`. The comparison checks names, types, SHA-256, owners, modes and link
 targets. It hashes EFI configuration and kext plists as opaque bytes.

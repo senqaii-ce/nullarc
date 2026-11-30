@@ -3,16 +3,35 @@
 set -eu
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 readonly BOOT_UUID='ADA99E49-4CE1-447C-B65A-B6A3F3F66F4C'
-readonly PAYLOAD_SHA256='9480c4e65a8894efaa7405b51d650e4fc749c889a4bb938cec24f8621b31599b'
+readonly PAYLOAD_SHA256='cbce2ec0524c228415e5ae577aa63ec0b8c39d3d7932cbfd825c23cf34366349'
+
+publish_result() {
+    printf '%s\n' "$1"
+    if ! (
+        umask 077
+        target="$HOME/Desktop/Yedekle-PR1-sonuc.txt"
+        if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+            exit 1
+        fi
+        pending=$(/usr/bin/mktemp "$HOME/Desktop/.Yedekle-PR1-sonuc.XXXXXX") || exit 1
+        trap '/bin/rm -f "$pending"' EXIT
+        timestamp=$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ') || exit 1
+        printf '%s\nTarih (UTC): %s\n' "$1" "$timestamp" > "$pending" || exit 1
+        /bin/mv -f "$pending" "$target"
+    ); then
+        printf '%s\n' 'Sonuç dosyası yazılamadı.' >&2
+        return 1
+    fi
+}
 
 base=$(CDPATH= cd -P -- "$(/usr/bin/dirname -- "$0")" && /bin/pwd -P)
 if ! payload=$(/bin/cat "$base/backup_pr1.py" 2>/dev/null); then
-    printf '%s\n' 'Yedek başlatılmadı. Yardımcı dosya bulunamadı.'
+    publish_result 'Yedek başlatılmadı. Yardımcı dosya bulunamadı.'
     exit 1
 fi
 hash=$(printf '%s' "$payload" | /usr/bin/shasum -a 256)
 if [ "${hash%% *}" != "$PAYLOAD_SHA256" ]; then
-    printf '%s\n' 'Yedek başlatılmadı. Yardımcı dosyanın özeti eşleşmedi.'
+    publish_result 'Yedek başlatılmadı. Yardımcı dosyanın özeti eşleşmedi.'
     exit 1
 fi
 
@@ -25,7 +44,7 @@ on run argv
 end run
 APPLESCRIPT
 ); then
-    printf '%s\n' 'Yedek sonucu doğrulanamadı. Onay tamamlanmadıysa yedek başlamadı. Batuhan’a bildirin.'
+    publish_result 'Yedek sonucu doğrulanamadı. Onay tamamlanmadıysa yedek başlamadı. Batuhan’a bildirin.'
     exit 1
 fi
-printf '%s\n' "$result"
+publish_result "$result"
