@@ -23,8 +23,10 @@ ve sahip kapı 3 kapsamında yürütür.
    Düğmenin yazdırdığı SHA-256 ile `revert_pr1.py` ve `backup_pr1.py`
    özetlerini hazırlanan pakette ve Mac'te karşılaştır. Düğmeyi ve bu iki
    Python dosyasını aynı kullanıcı klasörüne yerleştir. Paket şablonu
-   mühürlenmeden yetkili eylem açılmaz. Düğme sabitlenen Command Line Tools
-   Python ikilisini ve paket sürümünü başlamadan önce denetler.
+   mühürlenmeden yetkili eylem açılmaz. Düğme Command Line Tools Python 3.9
+   ikilisinin gerçek yolunu, SHA-256 özetini ve paket sürümünü denetler.
+   Özet yalnız çalıştırılabilir dosyayı kapsar. Framework dylib'i ve
+   standart kütüphane, kurulu Command Line Tools paketine dayanır.
 3. Boot kaynağına ait kanıt gözlemleri kesinleşirse, aynı incelemeli aracı
    aşağıda belirtilen küçük kanıt kaydıyla mühürle. Yalnız gözlenen,
    **bu açılışa bağlı** yolları ekle. Eksik alanlar sonuçta belirsiz görünür.
@@ -46,7 +48,9 @@ ve sahip kapı 3 kapsamında yürütür.
    kaynak kopyaları yeniden doğrulanır. Mevcut Data dosyaları yedekle
    karşılaştırılır. Eş EFI zaten salt okunur bağlıysa canlı kext ve
    yapılandırma da karşılaştırılır. Diğer durumda sonuç canlı EFI
-   karşılaştırmasının beklediğini gösterir.
+   karşılaştırmasının beklediğini gösterir. Aynı ESP'de iki ayrı yolun
+   bağımsız sayılması için her iki yol salt okunur görünmelidir. EFI
+   ayrıkken ayrı adlar tek başına yeterli olmaz.
 4. `~/Desktop/Geri-Al-PR1-sonuc.txt` dosyasından sonucu kaydet. **Ortak
    bileşen var** veya **kaynak belirsiz** sonucu önyükleme-kritik kurulumu
    bekletir. Farklı bir EFI yapılandırması, ortak Data grubu veya ortak Aux KC

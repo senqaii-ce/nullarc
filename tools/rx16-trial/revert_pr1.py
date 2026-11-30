@@ -10,6 +10,7 @@ import re
 import shlex
 import stat
 import sys
+from xml.parsers.expat import ExpatError
 
 import backup_pr1 as backup
 
@@ -139,7 +140,8 @@ def read_provenance(raw, approved_sha, running):
 class Host(backup.Host):
     def verify_clt(self):
         resolved = CLT_ENTRY.resolve(strict=True)
-        require(resolved == CLT_REAL, "Command Line Tools Python target differs")
+        require(resolved == CLT_REAL and Path(sys.executable).resolve(strict=True) == CLT_REAL,
+                "Command Line Tools Python target differs")
         info = resolved.lstat()
         require(stat.S_ISREG(info.st_mode) and (info.st_uid, info.st_gid) == (0, 0)
                 and stat.S_IMODE(info.st_mode) == 0o755 and backup.hash_file(resolved) == CLT_SHA,
@@ -223,10 +225,18 @@ class Host(backup.Host):
         return result
 
     def gpu_boot_args(self):
-        result = self.command(backup.IOREG, "-a", "-p", "IODeviceTree", "-n", "chosen", "-d", "1", check=False)
+        result = self.command(backup.IOREG, "-a", "-r", "-p", "IODeviceTree", "-n", "chosen", "-d", "1",
+                              check=False)
         if result.returncode:
             return "belirlenemedi"
-        nodes = plistlib.loads(result.stdout)
+        try:
+            nodes = plistlib.loads(result.stdout)
+        except (plistlib.InvalidFileException, ExpatError):
+            return "belirlenemedi"
+        if isinstance(nodes, dict):
+            nodes = [nodes]
+        if not isinstance(nodes, list):
+            return "belirlenemedi"
         values = [node["boot-args"] for node in nodes if isinstance(node, dict) and "boot-args" in node]
         if len(values) != 1:
             return "belirlenemedi"
@@ -344,7 +354,9 @@ class Recovery:
                                    or efi["bringup"].casefold() == BRINGUP.casefold())
             if shared:
                 relationships["efi"] = "ortak"
-            elif same_esp and efi_point is not None:
+            elif not same_esp:
+                relationships["efi"] = "ayrı"
+            elif efi_point is not None:
                 config = efi_point / efi["config"]
                 kext = efi_point / efi["bringup"]
                 if (config.is_file() and kext.is_dir() and not config.is_symlink() and not kext.is_symlink()
@@ -352,8 +364,6 @@ class Recovery:
                     aliased = (file_identity(config) == file_identity(efi_point / CONFIG)
                                or file_identity(kext) == file_identity(efi_point / BRINGUP))
                     relationships["efi"] = "ortak" if aliased else "ayrı"
-            else:
-                relationships["efi"] = "ayrı"
         kc = evidence.get("kc")
         if kc:
             if kc["volume_uuid"] == target["uuid"] and kc["path"].casefold() == KC.casefold():
@@ -397,6 +407,10 @@ class Recovery:
                 result["state"] = "yalnız doğrulandı"
                 result["step"] = "tamamlandı"
         except Exception as error:
+            result["state"] = "doğrulanamadı"
+            result["classification"] = "belirsiz"
+            result.pop("relationships", None)
+            result.pop("evidence", None)
             result["error"] = str(error) if isinstance(error, backup.BackupError) else type(error).__name__
         return result
 
