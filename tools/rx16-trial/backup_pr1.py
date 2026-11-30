@@ -15,6 +15,8 @@ import uuid
 
 ROLLBACK = Path("/private/var/root/nullarc-rollback")
 DISKUTIL = "/usr/sbin/diskutil"
+FSCK_MSDOS = "/sbin/fsck_msdos"
+MOUNT = "/sbin/mount"
 SYSCTL = "/usr/sbin/sysctl"
 NV = "/usr/sbin/nvram"
 IOREG = "/usr/sbin/ioreg"
@@ -46,6 +48,10 @@ INVENTORY = "verified-inventory.json"
 
 
 class BackupError(RuntimeError):
+    pass
+
+
+class UncleanESP(BackupError):
     pass
 
 
@@ -211,7 +217,11 @@ class Host:
         info = self.disk_info(ESP)
         self.check_esp(info, identity)
         require(info.get("Mounted") is False and not info.get("MountPoint"), "EFI partition already mounted")
-        self.command(DISKUTIL, "mount", "readOnly", "nobrowse", "-mountPoint", point, ESP, timeout=90)
+        device = f"/dev/{ESP}"
+        status = self.command(FSCK_MSDOS, "-q", device, timeout=75, check=False)
+        if status.returncode:
+            raise UncleanESP("EFI clean-unmount check did not pass")
+        self.command(MOUNT, "-t", "msdos", "-o", "rdonly,nobrowse", device, point, timeout=90)
         info = self.disk_info(ESP)
         self.check_esp(info, identity)
         require(info.get("Mounted") is True and info.get("MountPoint") == str(point)
@@ -338,7 +348,6 @@ class Backup:
         write_inventory(working, record)
         point = working / ".esp"
         point.mkdir(mode=0o700)
-        run_error = None
         try:
             identity = self.host.esp_identity()
             record["esp_disk_uuid"] = identity
@@ -352,16 +361,17 @@ class Backup:
                 record["files"]["EFI/OCT-SLEEP"] = entries
                 self.copy_sources(working, record)
             finally:
+                record["esp_detached"] = False
                 record["esp_detached"] = self.host.detach_esp(point, identity)
             require(record["esp_detached"], "EFI detach could not be verified")
             point.rmdir()
             self.host.boot(expected)
             self.host.sync()
-        except (BackupError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-            run_error = error
-        if run_error is not None:
+        except Exception as error:
+            if isinstance(error, UncleanESP):
+                record["esp_clean"] = False
             # Record only an error category. No command output or file contents.
-            record["error"] = str(run_error) if isinstance(run_error, BackupError) else type(run_error).__name__
+            record["error"] = str(error) if isinstance(error, BackupError) else type(error).__name__
             write_inventory(working, record)
             return record, None
         os.rename(working, final)
@@ -374,8 +384,12 @@ class Backup:
 def screen(record, digest):
     if record["verified"] and digest:
         return f"Yedek doğrulandı. EFI bölümü ayrıldı.\nSHA-256: {digest}"
-    if record["esp_detached"]:
+    if record.get("esp_clean") is False:
+        return "Yedek alınmadı: EFI bölümü temiz kapatılmamış. Batuhan’a bildirin."
+    if record["esp_detached"] is True:
         return "Yedek doğrulanamadı. EFI bölümü ayrıldı."
+    if record["esp_detached"] is None:
+        return "Yedek doğrulanamadı. EFI bölümü bağlanmadı."
     return "Yedek doğrulanamadı. EFI bölümünün ayrıldığını doğrulayamadık. Batuhan’a bildirin."
 
 

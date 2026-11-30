@@ -3,7 +3,7 @@
 set -eu
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 readonly BOOT_UUID='ADA99E49-4CE1-447C-B65A-B6A3F3F66F4C'
-readonly PAYLOAD_SHA256='3d53bb9e8a2f72c60334e7fd0bd956db43c3a8a0d8adf0fea5d33bca9325ee28'
+readonly PAYLOAD_SHA256='9480c4e65a8894efaa7405b51d650e4fc749c889a4bb938cec24f8621b31599b'
 
 base=$(CDPATH= cd -P -- "$(/usr/bin/dirname -- "$0")" && /bin/pwd -P)
 if ! payload=$(/bin/cat "$base/backup_pr1.py" 2>/dev/null); then

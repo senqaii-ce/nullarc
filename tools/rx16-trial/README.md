@@ -105,8 +105,16 @@ under a `.PR1-<bootuuid8>.pending-*` directory with `verified: false`.
 If the display reports unverified detach, the operator must verify the EFI
 partition is unmounted before proceeding.
 
-The helper uses Disk Utility's read-only mount option and validates the
-mountpoint and read-only flag before opening files. It retains permissions,
+The helper checks the FAT clean-unmount flag with `fsck_msdos -q`.
+If the check fails, it stops without mounting. A passing check is followed
+by a direct read-only, non-browsable FAT mount. The helper verifies the
+partition identity, mountpoint and read-only flag before opening files.
+It retains permissions,
 ownership, access control lists and extended attributes through macOS
 `cp -p`. The comparison checks names, types, SHA-256, owners, modes and link
 targets. It hashes EFI configuration and kext plists as opaque bytes.
+
+Keep failed `.pending-*` directories in the root-only (0700) backup area.
+They can contain copies of sensitive EFI and kext property lists. An active
+log or socket in `/Users/Shared/gpu` can cause the first backup attempt to
+fail verification.

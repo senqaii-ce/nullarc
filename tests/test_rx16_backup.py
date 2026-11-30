@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 import plistlib
 import shutil
 import subprocess
@@ -32,6 +33,7 @@ class FakeHost(app.Host):
         self.boot_uuid = BOOT
         self.unmount_failures = set()
         self.mount_error = False
+        self.fsck_status = 0
         self.corrupt = None
 
     def command(self, *args, check=True, timeout=30):
@@ -70,12 +72,6 @@ class FakeHost(app.Host):
             elif terms == ["apfs", "list", "-plist", "disk3"]:
                 output = plistlib.dumps({"Containers": [{"ContainerReference": "disk3", "PhysicalStores": [
                     {"DeviceIdentifier": self.physical_store, "DiskUUID": STORE_UUID}]}]})
-            elif action == "mount":
-                if terms[1:4] != ["readOnly", "nobrowse", "-mountPoint"] or terms[-1] != app.ESP:
-                    raise AssertionError("mount must be read-only, isolated and restricted to the ESP")
-                self.mountpoint = Path(terms[-2])
-                shutil.copytree(self.root / "esp-fixture", self.mountpoint, dirs_exist_ok=True, symlinks=True)
-                status = int(self.mount_error)
             elif action == "unmount":
                 if Path(terms[-1]) != self.mountpoint:
                     raise AssertionError("unmount outside helper's private mountpoint")
@@ -87,6 +83,16 @@ class FakeHost(app.Host):
                     self.mountpoint = None
             else:
                 raise AssertionError("unapproved disk operation")
+        elif program == app.FSCK_MSDOS:
+            if terms != ["-q", "/dev/disk0s1"]:
+                raise AssertionError("only the quick ESP check is allowed")
+            status = self.fsck_status
+        elif program == app.MOUNT:
+            if terms[:-1] != ["-t", "msdos", "-o", "rdonly,nobrowse", "/dev/disk0s1"]:
+                raise AssertionError("mount must be read-only, isolated and restricted to the ESP")
+            self.mountpoint = Path(terms[-1])
+            shutil.copytree(self.root / "esp-fixture", self.mountpoint, dirs_exist_ok=True, symlinks=True)
+            status = int(self.mount_error)
         elif program == "/bin/cp":
             result = super().command(*args, check=check, timeout=timeout)
             if self.corrupt and args[-2].endswith("/OCT-SLEEP"):
@@ -194,13 +200,42 @@ class BackupTest(unittest.TestCase):
 
     def test_wrong_physical_store_refuses_mount(self):
         self.host.physical_store = "disk1s2"
-        self.failure(detached=None)
-        self.assertFalse(any(call[1] == "mount" for call in self.host.commands))
+        record = self.failure(detached=None)
+        self.assertEqual(app.screen(record, None), "Yedek doğrulanamadı. EFI bölümü bağlanmadı.")
+        self.assertFalse(any(call[0] in (app.MOUNT, app.FSCK_MSDOS) for call in self.host.commands))
 
     def test_already_mounted_esp_is_neither_copied_nor_unmounted(self):
         self.host.mountpoint = self.root / "foreign-mount"
         self.failure(detached=False)
-        self.assertFalse(any(call[1] in ("mount", "unmount", "readOnly") for call in self.host.commands))
+        self.assertFalse(any(call[0] in (app.MOUNT, app.FSCK_MSDOS)
+                             or call[:2] == (app.DISKUTIL, "unmount") for call in self.host.commands))
+
+    def test_dirty_esp_aborts_without_mount_or_repair(self):
+        self.host.fsck_status = 8
+        record = self.failure()
+        disk_actions = [call for call in self.host.commands if call[0] in (app.MOUNT, app.FSCK_MSDOS)]
+        self.assertEqual(disk_actions, [("/sbin/fsck_msdos", "-q", "/dev/disk0s1")])
+        self.assertFalse(any(call[:2] in ((app.DISKUTIL, "mount"), (app.DISKUTIL, "unmount"))
+                             or call[0] == "/bin/cp" for call in self.host.commands))
+        self.assertEqual(app.screen(record, None),
+                         "Yedek alınmadı: EFI bölümü temiz kapatılmamış. Batuhan’a bildirin.")
+
+    def test_clean_esp_mounts_directly_after_quick_check(self):
+        record, _ = self.backup.collect(BOOT)
+        self.assertTrue(record["verified"])
+        check, mount = [call for call in self.host.commands if call[0] in (app.MOUNT, app.FSCK_MSDOS)]
+        self.assertEqual(check, ("/sbin/fsck_msdos", "-q", "/dev/disk0s1"))
+        point = Path(mount[-1])
+        self.assertEqual(point.name, ".esp")
+        self.assertEqual(point.parent.parent, self.backup.rollback)
+        self.assertEqual(mount, ("/sbin/mount", "-t", "msdos", "-o", "rdonly,nobrowse", "/dev/disk0s1", str(point)))
+        self.assertFalse(any(call[:2] == (app.DISKUTIL, "mount") for call in self.host.commands))
+
+    def test_unexpected_copy_error_is_recorded_after_detach(self):
+        with patch.object(self.host, "copy", side_effect=TypeError(SECRET)):
+            record = self.failure()
+        self.assertEqual(record["error"], "TypeError")
+        self.assertNotIn(SECRET, json.dumps(record))
 
     def test_writable_mount_refused_and_detached(self):
         self.host.read_only = False
