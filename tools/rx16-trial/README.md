@@ -1,0 +1,84 @@
+# RX16 b34 single-boot trial for the Mac operator
+
+This local profile uses MOS-1 candidate `2e7df0d`. Use it after that SHA and this
+profile are accepted and the owner approves the verified backup, installation
+and rollback. A changed candidate SHA requires preparing and reviewing the
+profile with that SHA. The software may fail to recover a hard hang.
+
+## Exact changes for gate 1
+
+| Target | Change |
+| --- | --- |
+| `/Library/NullarcTrial/` | New root-owned package. Install `trial.py`, `layout.py`, a completed `manifest.json`, the rendered `bringup5.sh`, matched `phxctl/{phxctl,mesboot}` and the firmware files enumerated in the manifest. |
+| `/Library/LaunchDaemons/local.nullarc.pr1-trial.plist` | New root-owned job, RunAtLoad enabled and KeepAlive disabled. |
+| `/Library/LaunchDaemons/local.nullarc.pr1-trial.timer.plist` | New root-owned independent timer job, started on demand and KeepAlive disabled. |
+| `/private/var/db/nullarc-pr1-trial/` | New root-only state and logs. Contains rollback, verification, request, consumed attempt, timer/session/return records, lock files, run/timer logs and firmware staging log. Retain it with the trial evidence. |
+| `/Library/GPUBundles/nvmtl-allow.txt` | Back up bytes and ownership/mode. The trial allows built-in probes and adds only `!WindowServer` after panel checks. Restore the original file or absence. |
+| `phxfb-boot` in NVRAM | Arm once from the verified GPU-off boot. PhxAMDFB consumes it at attach. Launcher forces a sync and confirms absence before GPU access and reboot. |
+| launchd system domain | Persistently disable and then boot out `local.phxboot`, `local.phxguard`, and `local.phxwake`. The fork's wake helper can write NVRAM. Record the original disabled and loaded states, then enable and bootstrap the two new jobs. Disable and boot out both trial jobs for rollback. Restore the old jobs' recorded states. |
+
+Preserve `/Users/Shared/gpu/phxboot-daily`, `phxboot-off` and
+`phxboot-daily-block`, and the original daemon plists and scripts. Refuse
+stale launch tokens, guard arming and running launchers or shutdown. Inventory
+any site-specific recorder or helper that can arm the GPU before installing.
+Isolate an applicable writer and record its original state as part of gate 1.
+
+The boot-critical backup and install are the Mac operator's separate gate 1
+procedure. Record the active `EFI/OCT-SLEEP` path, changed kexts and
+`config.plist` if needed, `/Library/Extensions/PhxAccel.kext`,
+`/Library/KernelCollections/AuxiliaryKernelExtensions.kc`, both actual
+Metal plugin/runtime targets under
+`/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/`,
+their `/Library/GPUBundles` links, and all changed paths from the approved
+install. Verify identities, rollback contents, modes and link targets before
+installing. Save only the approved inventory in the root-only verification
+file referenced by the manifest. The launcher checks its digest and presence.
+It does not copy or validate the contents of the EFI backup.
+
+## Package and run sequence
+
+1. Build and inventory the accepted candidate. Locally run `stage.py` from
+   this checkout with the existing staging directory as its argument. It
+   reads upstream `bringup5.sh` at the pinned SHA and substitutes the absolute
+   package/firmware/log paths. The trial executes the `full.sh` steps with
+   checks between them and an owned four-minute timer.
+2. Complete `manifest.example.json` as `manifest.json`. Supply the actual
+   loaded and rollback kext UUIDs, absolute resolved targets and SHA-256 for
+   the fixed Command Line Tools Python interpreter, plists, package files,
+   plugin and libraries. Include any additional non-system runtime files
+   selected by the executable or ICD manifest. Check load commands and
+   runtime paths with `otool -L` and the resolved link targets. Validate both
+   staged plists with `plutil -lint`. Stage the package and plists under
+   root ownership, with root-only write access, after gate 1.
+3. From GPU-off with NVRAM absent, run the root helper's `install` action.
+   It captures original launchd and Metal state before changing them.
+   Re-run the same action after an interrupted installation. After an
+   unarmed restart, run `verify-off` and keep its output. Confirm the
+   launchd isolation and both trial labels, absence of a request,
+   preserved daily markers and boot UUID.
+4. From that same GPU-off boot use `arm SECONDS` once. Choose an upper limit
+   that fits the approved session. Allow time for startup in addition to
+   7,200 seconds if the trial should count towards the two-hour target.
+   Restart separately. The trial records current boot UUID, checked
+   scan-out/VRAM ranges, GART acknowledgement, WindowServer process and
+   increasing panel frames. Count from the recorded first acceleration.
+   Keep the Mac on AC with the lid open and avoid heavy work in the first
+   five minutes.
+5. After controlled return or an interrupted run, verify GPU-off and absent
+   arming. Use `deactivate` to disable and unload both trial jobs before
+   restoring the old EFI, kernel collection and Metal set using the verified
+   backup. Boot the restored set GPU-off, verify loaded identities and run
+   `restore` to recover the allow-list and original launchd states. This
+   action is retryable after interruption. Keep both new job plists and the
+   manifest available through restore. Archive the trial state and remove
+   only the new files after verification.
+
+The profile depends on current-boot structured log entries with readable
+console geometry and boot UUID. A missing or redacted address closes the
+trial before initialization. The profile checks b34 hang counters, GART
+acknowledgement, GPU failures, WindowServer exits/crash reports and frame
+progress. b34 does not offer the fork's C6 policy, hardware watchdog,
+kernel text integrity checks, or DMA/quarantine/VM/TLB safety counters.
+A completed trial supplies no evidence about those checks. The clock and
+fallback are software only. Use the verified GPU-off recovery path or
+physical recovery for a hard hang.

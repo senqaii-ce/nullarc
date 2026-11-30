@@ -1,0 +1,105 @@
+{
+  "candidate_sha": "2e7df0db0a8cbd678f756ab7f86050d14f24a425",
+  "loaded_uuids": {
+    "org.drip.PhxBringup": "REPLACE_WITH_VERIFIED_VALUE",
+    "com.luuumi.PhxAccel": "REPLACE_WITH_VERIFIED_VALUE"
+  },
+  "rollback_uuids": {
+    "org.drip.PhxBringup": "REPLACE_WITH_VERIFIED_VALUE",
+    "com.luuumi.PhxAccel": "REPLACE_WITH_VERIFIED_VALUE"
+  },
+  "verified_backup": {
+    "path": "/private/var/root/nullarc-rollback/PR1-BOOT-UUID/verified-inventory.json",
+    "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+  },
+  "files": {
+    "/Library/GPUBundles/NVMTLDriver.bundle/Contents/Info.plist": {
+      "target": "/Library/GPUBundles/NVMTLDriver.bundle/Contents/Info.plist",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver": {
+      "target": "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/GPUBundles/nvmtl/libvulkan.dylib": {
+      "target": "/Library/GPUBundles/nvmtl/libvulkan.dylib",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/GPUBundles/nvmtl/libvulkan_radeon.dylib": {
+      "target": "/Library/GPUBundles/nvmtl/libvulkan_radeon.dylib",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/GPUBundles/nvmtl/radeon_icd.json": {
+      "target": "/Library/GPUBundles/nvmtl/radeon_icd.json",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/Developer/CommandLineTools/usr/bin/python3": {
+      "target": "/Library/Developer/CommandLineTools/usr/bin/python3",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/NullarcTrial/trial.py": {
+      "target": "/Library/NullarcTrial/trial.py",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/NullarcTrial/layout.py": {
+      "target": "/Library/NullarcTrial/layout.py",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/NullarcTrial/bringup5.sh": {
+      "target": "/Library/NullarcTrial/bringup5.sh",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/NullarcTrial/phxctl/phxctl": {
+      "target": "/Library/NullarcTrial/phxctl/phxctl",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/NullarcTrial/phxctl/mesboot": {
+      "target": "/Library/NullarcTrial/phxctl/mesboot",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/NullarcTrial/fw/psp_13_0_4_toc.bin": {
+      "target": "/Library/NullarcTrial/fw/psp_13_0_4_toc.bin",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/NullarcTrial/fw/gc_11_0_1_pfp.bin": {
+      "target": "/Library/NullarcTrial/fw/gc_11_0_1_pfp.bin",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/NullarcTrial/fw/gc_11_0_1_me.bin": {
+      "target": "/Library/NullarcTrial/fw/gc_11_0_1_me.bin",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/NullarcTrial/fw/gc_11_0_1_mec.bin": {
+      "target": "/Library/NullarcTrial/fw/gc_11_0_1_mec.bin",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/NullarcTrial/fw/sdma_6_0_1.bin": {
+      "target": "/Library/NullarcTrial/fw/sdma_6_0_1.bin",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/NullarcTrial/fw/gc_11_0_1_mes_2.bin": {
+      "target": "/Library/NullarcTrial/fw/gc_11_0_1_mes_2.bin",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/NullarcTrial/fw/gc_11_0_1_mes1.bin": {
+      "target": "/Library/NullarcTrial/fw/gc_11_0_1_mes1.bin",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/NullarcTrial/fw/gc_11_0_1_imu.bin": {
+      "target": "/Library/NullarcTrial/fw/gc_11_0_1_imu.bin",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/NullarcTrial/fw/gc_11_0_1_rlc.bin": {
+      "target": "/Library/NullarcTrial/fw/gc_11_0_1_rlc.bin",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/LaunchDaemons/local.nullarc.pr1-trial.plist": {
+      "target": "/Library/LaunchDaemons/local.nullarc.pr1-trial.plist",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    },
+    "/Library/LaunchDaemons/local.nullarc.pr1-trial.timer.plist": {
+      "target": "/Library/LaunchDaemons/local.nullarc.pr1-trial.timer.plist",
+      "sha256": "REPLACE_WITH_VERIFIED_VALUE"
+    }
+  }
+}
