@@ -7,32 +7,29 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import shutil
 import signal
 import stat
-import subprocess
 import sys
 import tempfile
-import uuid
 
 import backup_pr1 as backup
+import revert_pr1 as recovery
 
-BOOT = "ADA99E49-4CE1-447C-B65A-B6A3F3F66F4C"
 CANDIDATE = "2e7df0db0a8cbd678f756ab7f86050d14f24a425"
 LAUNCHER = "5271e85d394e0ba11fe11d1bfaa789e22c243b59"
-BACKUP_SHA = "bebc45495f41029d2507935baddbbd9c1c6a58c688471a45972928268be773da"
-BACKUP = backup.ROLLBACK / ("PR1-" + BOOT[:8])
-WORK = backup.ROLLBACK / (".install-PR1-" + BOOT[:8])
+BACKUP = Path("/") / recovery.BACKUP_PATH
+WORK = backup.ROLLBACK / (".install-PR1-" + recovery.BACKUP_BOOT[:8])
 BASE = Path("/Library/NullarcTrial")
 STATE = Path("/private/var/db/nullarc-pr1-trial")
-PYTHON = Path("/Library/Developer/CommandLineTools/usr/bin/python3")
+PYTHON = recovery.CLT_ENTRY
 ACCEL = Path("/Library/Extensions/PhxAccel.kext")
 KC = Path("/Library/KernelCollections/AuxiliaryKernelExtensions.kc")
 METAL = Path(backup.PLUGIN_HOME) / "NVMTLDriver.bundle"
 DRIVER = Path("Contents/MacOS/NVMTLDriver")
 ALLOW = Path("/Library/GPUBundles/nvmtl-allow.txt")
-DATA = Path("/System/Volumes/Data")
-OFFLINE_VOLUMES = Path("/Volumes")
+DATA = recovery.LIVE_DATA
 EFI = Path("EFI/OCT-SLEEP")
 BRINGUP = EFI / "Kexts/PhxBringup.kext"
 KEXTS = {"org.drip.PhxBringup": (BRINGUP, "PhxBringup", "93DC2ED8"),
@@ -87,7 +84,8 @@ FW = tuple("fw/" + name + ".bin" for name in (
 TOOLS = ("phxctl/phxctl", "phxctl/mesboot")
 PACKAGE = tuple(name for name in PINNED if not name.endswith(".plist")) + TOOLS + FW
 ASSETS = {*PINNED, *BUILD_PINS}
-ACTIONS = ("install", "verify-arm", "cancel-arm", "revert", "restore", "offline-revert")
+ACTIONS = ("install", "verify-arm", "cancel-arm", "revert", "restore")
+UNCERTAIN_ARM = ("arming", "arm-uncertain", "arm-canceling")
 LIMIT = 7680
 SHA256 = re.compile(r"[a-f0-9]{64}")
 SHA1 = re.compile(r"[a-f0-9]{40}")
@@ -179,7 +177,7 @@ def receipt(path, expected):
     require(set(data) == {"candidate_sha", "launcher_sha", "files", "metal_dependencies", "python_sha256"}
             and data["candidate_sha"] == CANDIDATE and data["launcher_sha"] == LAUNCHER,
             "wrong candidate or launcher")
-    require(SHA256.fullmatch(data["python_sha256"]), "missing approved Python digest")
+    require(data["python_sha256"] == recovery.CLT_SHA, "Python receipt differs from approved digest")
     files = data["files"]
     require(ASSETS == files.keys(), "candidate asset list differs from approved build")
     for name, item in files.items():
@@ -216,11 +214,7 @@ def stage_assets(source, destination, files):
             parent.chmod(0o755)
 
 
-class Host(backup.Host):
-    def current_boot(self):
-        output = self.command(backup.SYSCTL, "-n", "kern.bootsessionuuid").stdout.decode().strip()
-        return backup.validate_boot(output)
-
+class Host(recovery.Host):
     def ac(self):
         output = self.command("/usr/bin/pmset", "-g", "batt").stdout.splitlines()
         require(output and output[0] == b"Now drawing from 'AC Power'", "AC power is not confirmed")
@@ -229,6 +223,12 @@ class Host(backup.Host):
         result = self.command(backup.NV, "phxfb-boot", check=False)
         return (result.returncode != 0 and b"phxfb-boot" in result.stderr
                 and b"data was not found" in result.stderr)
+
+    def require_gpu_off(self, expected):
+        require(self.current_boot() == expected, "boot UUID changed")
+        for name, present in (("PhxAMDFB", False), ("NMXAccel", False), ("IONDRVFramebuffer", True)):
+            result = self.command(backup.IOREG, "-r", "-c", name, "-d", "1")
+            require(bool(result.stdout.strip()) == present, "GPU-off state was not confirmed")
 
     def cancel_arm(self):
         self.command(backup.NV, "-d", "phxfb-boot", check=False)
@@ -240,34 +240,11 @@ class Host(backup.Host):
         require(output == b"System Integrity Protection status: disabled.",
                 "current system protection does not allow this installation")
 
-    def data_identity(self, path):
-        info = self.disk_info(path)
-        ref = info.get("APFSContainerReference", "")
-        require(info.get("MountPoint") == str(path) and info.get("Internal") is True
-                and info.get("FilesystemType") == "apfs" and re.fullmatch(r"disk[0-9]+", ref),
-                "approved internal APFS data volume was not identified")
-        containers = self.disk_plist("apfs", "list", "-plist", ref)["Containers"]
-        require(len(containers) == 1 and containers[0]["ContainerReference"] == ref,
-                "ambiguous APFS container")
-        stores = containers[0]["PhysicalStores"]
-        require(len(stores) == 1, "ambiguous APFS physical store")
-        store = stores[0]
-        store_info = self.disk_info(store["DeviceIdentifier"])
-        whole = store_info.get("ParentWholeDisk", "")
-        require(re.fullmatch(r"disk[0-9]+", whole) and store["DeviceIdentifier"] == whole + "s2"
-                and store_info.get("DeviceIdentifier") == store["DeviceIdentifier"]
-                and store_info.get("DiskUUID") == store["DiskUUID"]
-                and store_info.get("Content") == "Apple_APFS"
-                and store_info.get("APFSContainerReference") == ref and store_info.get("Internal") is True,
-                "internal APFS store identity mismatch")
-        uuid_fields = {"data_uuid": info["DiskUUID"], "volume_group": info["APFSVolumeGroupID"],
-                       "store_uuid": store["DiskUUID"]}
-        return whole + "s1", {key: backup.validate_boot(value) for key, value in uuid_fields.items()}
-
     def esp_info(self, device, identity):
-        require(re.fullmatch(r"disk[0-9]+s1", device), "invalid EFI partition identifier")
+        match = re.fullmatch(r"(disk[0-9]+)s[0-9]+", device)
+        require(match, "invalid EFI partition identifier")
         info = self.disk_info(device)
-        require(info.get("DeviceIdentifier") == device and info.get("ParentWholeDisk") == device[:-2]
+        require(info.get("DeviceIdentifier") == device and info.get("ParentWholeDisk") == match[1]
                 and info.get("DeviceNode") == "/dev/" + device and info.get("Content") == "EFI"
                 and info.get("Internal") is True and backup.validate_boot(info["DiskUUID"]) == identity,
                 "EFI partition identity mismatch")
@@ -344,12 +321,6 @@ class Host(backup.Host):
         if self.job(name)["disabled"] != saved["disabled"]:
             self.command(backup.LAUNCHCTL, "disable" if saved["disabled"] else "enable", domain)
         require(self.job(name) == saved, "launchd rollback state differs")
-
-    def uuid(self, path):
-        lines = self.command("/usr/bin/dwarfdump", "--uuid", path).stdout.decode().splitlines()
-        matches = [row.split()[1].upper() for row in lines if re.match(r"^UUID:\s+\S+\s+\(x86_64\)\s", row)]
-        require(len(matches) == 1 and IDENT.fullmatch(matches[0]), "binary UUID is absent or ambiguous")
-        return matches[0]
 
     def loaded_kexts(self, expected):
         lines = self.command("/usr/bin/kmutil", "showloaded").stdout.decode().splitlines()
@@ -445,6 +416,7 @@ class Installer:
         self.old = {}
         self.disk = None
         self.boot = None
+        self.disk_identity = None
 
     def at(self, path):
         return self.root / str(path).lstrip("/")
@@ -484,22 +456,43 @@ class Installer:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             yield
 
-    def check_backup(self):
-        raw = read_file(self.saved / backup.INVENTORY)
-        require(digest(raw) == BACKUP_SHA, "backup inventory digest differs")
-        self.old = json.loads(raw)
-        require(self.old["verified"] is True and self.old["esp_detached"] is True
-                and self.old["boot_uuid"] == BOOT and self.old["esp"] == "disk0s1",
-                "backup verification or boot identity differs")
-        backup.validate_boot(self.old["esp_disk_uuid"])
-        # Rehash the saved trees that are needed to verify or restore this transaction.
-        names = (ACCEL, KC, METAL, Path(backup.PLUGIN_HOME) / "nvmtl", ALLOW,
-                 *map(Path, backup.LINKS + backup.PLISTS + backup.SCRIPTS))
-        for name in names:
-            item = self.old["files"][str(name)]
-            require(matches(self.saved / "rootfs" / str(name).lstrip("/"), item), "backup file differs from inventory")
-        require(matches(self.saved / EFI, self.old["files"][str(EFI)]), "EFI backup differs from inventory")
-        self.report["inventory"] = BACKUP_SHA
+    def online_identity(self, volume):
+        mount = DATA if self.root == Path("/") else self.root
+        origin = self.host.disk_info("/")
+        require(volume["mount"] == mount and origin.get("MountPoint") == "/"
+                and origin.get("Internal") is True
+                and recovery.identifier(origin["APFSVolumeGroupID"]) == volume["group_uuid"],
+                "selected Data UUID does not belong to the running system")
+        return {key: volume[key] for key in ("uuid", "group_uuid", "store_uuid", "esp_uuid")}
+
+    def bind_target(self, plan):
+        volume = plan["volume"]
+        self.disk_identity = self.online_identity(volume)
+        self.old = plan["inventory"]
+        self.saved = plan["saved"]
+        self.disk = (volume["esp_device"], volume["esp_uuid"])
+        self.report["inventory"] = recovery.BACKUP_SHA
+
+    def archive_untouched_preparation(self):
+        if not present(self.work):
+            return
+        self.private(self.work)
+        if present(self.journal):
+            previous = json.loads(read_file(self.journal))
+            require(previous["candidate"] == CANDIDATE and previous["inventory"] == recovery.BACKUP_SHA
+                    and previous["disk"] == self.disk_identity and not previous["touched"]
+                    and previous["phase"] in ("preparing", "rolled-back", "restored"),
+                    "existing journal records an installation or unresolved change")
+        else:
+            require(all(child == self.point and child.is_dir() and not child.is_symlink()
+                        and not any(child.iterdir()) for child in self.work.iterdir()),
+                    "existing work directory has no verifiable journal")
+        require(self.host.esp_state(*self.disk, self.point) is None,
+                "EFI must be detached before retrying preparation")
+        archive = Path(tempfile.mkdtemp(prefix=self.work.name + ".aborted-", dir=self.work.parent))
+        os.rename(self.work, archive / "attempt")
+        backup.sync_dir(archive)
+        backup.sync_dir(self.work.parent)
 
     def old_entry(self, name):
         if name == BRINGUP:
@@ -531,21 +524,6 @@ class Installer:
                         "daily or recorder marker differs")
         require(all(self.old["daily_markers"][name] for name in backup.DAILY_MARKERS[:2]),
                 "daily off or block marker is absent")
-
-    def establish_disk(self, offline=None):
-        volume = self.at(DATA) if offline is None else offline
-        device, identity = self.host.data_identity(volume)
-        identity["esp_uuid"] = self.old["esp_disk_uuid"]
-        self.host.esp_info(device, identity["esp_uuid"])
-        if self.data:
-            require(self.data["disk"] == identity, "selected disk is not the verified internal disk")
-        else:
-            boot_info = self.host.disk_info("/")
-            require(offline is None and boot_info.get("MountPoint") == "/" and boot_info.get("Internal") is True
-                    and backup.validate_boot(boot_info["APFSVolumeGroupID"]) == identity["volume_group"],
-                    "internal data volume is not from the approved boot disk")
-        self.disk = (device, identity["esp_uuid"])
-        return identity
 
     @contextmanager
     def esp(self, readonly, allow_existing=False):
@@ -579,7 +557,7 @@ class Installer:
     def load(self):
         self.private(self.work)
         self.data = json.loads(read_file(self.journal))
-        require(self.data["candidate"] == CANDIDATE and self.data["inventory"] == BACKUP_SHA,
+        require(self.data["candidate"] == CANDIDATE and self.data["inventory"] == recovery.BACKUP_SHA,
                 "installation journal does not match this package")
         if self.data.get("manifest"):
             self.report["manifest"] = self.data["manifest"]
@@ -588,10 +566,10 @@ class Installer:
         result = {}
         for label, (name, executable, initial) in KEXTS.items():
             source = self.saved / name if not name.is_absolute() else self.saved / "rootfs" / str(name).lstrip("/")
-            ident = self.host.uuid(source / "Contents/MacOS" / executable)
+            ident = self.host.binary_uuid(source / "Contents/MacOS" / executable)
             require(ident.startswith(initial), "rollback bundle UUID differs")
             result[label] = ident
-        require(self.host.uuid(self.saved / "rootfs" / str(METAL / DRIVER).lstrip("/")).startswith("2CA863F6"),
+        require(self.host.binary_uuid(self.saved / "rootfs" / str(METAL / DRIVER).lstrip("/")).startswith("2CA863F6"),
                 "rollback Metal UUID differs")
         return result
 
@@ -603,7 +581,7 @@ class Installer:
                 "kext identity differs")
         if signature:
             self.host.verify_signature(path)
-        return self.host.uuid(path / "Contents/MacOS" / exe)
+        return self.host.binary_uuid(path / "Contents/MacOS" / exe)
 
     def build_private(self, candidate, approved):
         stage = self.work / "candidate"
@@ -614,11 +592,7 @@ class Installer:
         require(ids == CANDIDATE_IDS, "staged kext UUID differs from the approved build")
         for path in PLISTS:
             self.host.lint(stage / path.name)
-        interpreter = self.at(PYTHON).resolve(strict=True)
-        self.trusted_parent(interpreter)
-        info = interpreter.stat()
-        require(info.st_uid == self.owner[0] and not info.st_mode & 0o022
-                and backup.hash_file(interpreter) == approved["python_sha256"], "Python runtime digest differs")
+        self.host.verify_clt()
         require(self.host.dependencies(stage / "NVMTLDriver") == sorted(approved["metal_dependencies"]),
                 "staged Metal dependencies differ")
         metal = self.work / METAL.name
@@ -628,7 +602,7 @@ class Installer:
         atomic(binary, read_file(stage / "NVMTLDriver"), 0o755)
         self.host.sign(metal)
         self.host.verify_signature(metal)
-        ident = self.host.uuid(binary)
+        ident = self.host.binary_uuid(binary)
         require(ident == METAL_ID and self.host.dependencies(binary) == sorted(approved["metal_dependencies"]),
                 "signed Metal identity or dependencies differ")
         self.verify_metal_delta(metal)
@@ -698,7 +672,7 @@ class Installer:
         self.replace("state", self.at(STATE), state)
         binary = self.at(METAL / DRIVER)
         self.host.verify_signature(self.at(METAL))
-        require(self.host.uuid(binary) == metal_id and backup.hash_file(binary) == metal_sha
+        require(self.host.binary_uuid(binary) == metal_id and backup.hash_file(binary) == metal_sha
                 and self.host.dependencies(binary) == sorted(approved["metal_dependencies"]),
                 "published Metal signature or binary differs")
         self.verify_metal_delta(self.at(METAL))
@@ -724,7 +698,7 @@ class Installer:
             files[str(name)] = {"target": "/" + str(real.relative_to(self.root)), "sha256": backup.hash_file(real)}
         manifest = {"candidate_sha": CANDIDATE, "launcher_sha": LAUNCHER, "loaded_uuids": ids,
                     "rollback_uuids": old_ids, "metal_uuid": metal_id, "rollback_metal_uuid": self.data["old_metal"],
-                    "verified_backup": {"path": str(BACKUP / backup.INVENTORY), "sha256": BACKUP_SHA},
+                    "verified_backup": {"path": str(BACKUP / backup.INVENTORY), "sha256": recovery.BACKUP_SHA},
                     "files": files, "candidate_kc_sha256": backup.hash_file(self.at(KC))}
         path = self.at(BASE / "manifest.json")
         write_json(path, manifest)
@@ -733,11 +707,9 @@ class Installer:
 
     def install(self, candidate, approved):
         with self.step("preflight"):
-            require(not present(self.work), "installation journal already exists")
-            self.host.boot(BOOT)
+            self.host.boot(self.boot)
             self.host.ac()
             self.host.protections()
-            identity = self.establish_disk()
             self.fixed_live()
             old_ids = self.old_binary_uuids()
             self.host.loaded_kexts(old_ids)
@@ -758,10 +730,12 @@ class Installer:
                 Path("/private/var/db/phxboot.pending"), Path("/private/var/db/phxguard.armed"))),
                 "legacy GPU request already exists")
         with self.step("stage"):
+            self.archive_untouched_preparation()
             self.work.mkdir(mode=0o700)
             self.point.mkdir(mode=0o700)
-            self.data = {"candidate": CANDIDATE, "inventory": BACKUP_SHA, "disk": identity,
-                         "install_boot": BOOT, "old_ids": old_ids, "old_metal": self.host.uuid(self.at(METAL / DRIVER)),
+            self.data = {"candidate": CANDIDATE, "inventory": recovery.BACKUP_SHA, "disk": self.disk_identity,
+                         "install_boot": self.boot, "old_ids": old_ids,
+                         "old_metal": self.host.binary_uuid(self.at(METAL / DRIVER)),
                          "recorder": recorder, "trial_jobs": trial_jobs, "touched": []}
             self.save("preparing")
             stage, ids, metal_id, metal_sha = self.build_private(candidate, approved)
@@ -770,8 +744,9 @@ class Installer:
                 with self.step("efi-preflight"):
                     require(matches(self.point / EFI, self.old["files"][str(EFI)]), "active EFI baseline differs")
                     self.host.lint(self.point / EFI / "config.plist")
+                    esp_before = backup.tree_inventory(self.point)
         with self.step("preflight"):
-            self.host.boot(BOOT)
+            self.host.boot(self.boot)
             self.host.ac()
             self.check_markers()
         self.save("installing")
@@ -799,6 +774,7 @@ class Installer:
             with self.step("efi"):
                 with self.esp(False):
                     with self.step("efi"):
+                        require(backup.tree_inventory(self.point) == esp_before, "EFI changed before approved write")
                         config = self.point / EFI / "config.plist"
                         require(matches(config, {".": self.old["files"][str(EFI)]["config.plist"]}),
                                 "EFI config changed")
@@ -809,8 +785,9 @@ class Installer:
                         require(matches(config, {".": self.old["files"][str(EFI)]["config.plist"]}),
                                 "EFI config changed")
                         self.host.lint(config)
+                        self.verify_esp_scope(esp_before)
             with self.step("verify-install"):
-                self.host.boot(BOOT)
+                self.host.boot(self.boot)
                 self.check_markers()
                 self.host.recorder_isolated(recorder["watchdog_state"])
                 self.save("installed")
@@ -823,6 +800,17 @@ class Installer:
                 self.save("recovery-required")
             raise
 
+    def verify_esp_scope(self, before):
+        _, retired = self.sides(BRINGUP)
+        permitted = (str(BRINGUP), str(retired))
+
+        def outside_install(entries):
+            return {name: values for name, values in entries.items()
+                    if not any(name == subtree or name.startswith(subtree + "/") for subtree in permitted)}
+
+        require(outside_install(backup.tree_inventory(self.point)) == outside_install(before),
+                "EFI changed outside the approved PhxBringup scope")
+
     def trusted_trial(self, action, *args):
         path = self.at(BASE / "manifest.json")
         require(plain(path) and backup.hash_file(path) == self.data["manifest"], "installed manifest differs")
@@ -832,7 +820,7 @@ class Installer:
 
     def arm(self):
         with self.step("verify-off"):
-            require(self.data["phase"] == "installed" and self.boot != BOOT,
+            require(self.data["phase"] == "installed" and self.boot != self.data["install_boot"],
                     "arm is unavailable in this installation phase")
             self.host.boot(self.boot)
             self.host.ac()
@@ -858,9 +846,9 @@ class Installer:
 
     def cancel(self):
         with self.step("cancel-arm"):
-            require(self.data["phase"] in ("arming", "arm-uncertain", "armed", "arm-canceling")
-                    and self.data["arm_boot"] == self.boot
+            require(self.data["phase"] in (*UNCERTAIN_ARM, "armed")
                     and not present(self.at(STATE / "attempt.json")), "arm cannot be canceled in this phase")
+            self.host.require_gpu_off(self.boot)
             self.private(self.at(STATE))
             self.save("arm-canceling")
             self.at(STATE / "request.json").unlink(missing_ok=True)
@@ -906,7 +894,7 @@ class Installer:
         require(self.host.kc_contents(self.at(KC))[ACCEL_ID] == self.data["old_ids"][ACCEL_ID],
                 "restored kernel collection does not match old PhxAccel")
         self.host.verify_signature(self.at(METAL))
-        require(self.host.uuid(self.at(METAL / DRIVER)) == self.data["old_metal"], "restored Metal UUID differs")
+        require(self.host.binary_uuid(self.at(METAL / DRIVER)) == self.data["old_metal"], "restored Metal UUID differs")
 
     def restore_recorder(self):
         saved = self.data["recorder"]
@@ -938,7 +926,9 @@ class Installer:
         with self.step("rollback"):
             allowed = ("preparing", "installing", "installed", "armed", "arm-canceled", "recovery-required",
                        "reverting", "rolled-back")
-            require(self.data["phase"] in allowed, "rollback is unavailable in this installation phase")
+            phase = self.data["phase"]
+            require(phase in allowed or (phase in UNCERTAIN_ARM and self.boot != self.data["arm_boot"]),
+                    "rollback is unavailable in this installation phase")
             if self.data["phase"] == "rolled-back":
                 self.report["state"] = "eski dosyalar doğrulandı, servisler bekliyor"
                 return
@@ -946,6 +936,10 @@ class Installer:
             self.save("reverting")
             if "trial" in self.data["touched"] and present(self.at(STATE / "rollback.json")):
                 self.trusted_trial("deactivate")
+            for key, name in (("kc", KC), ("accel", ACCEL), ("metal", METAL)):
+                self.restore_target(key, self.at(name), name)
+            self.verify_old()
+            self.report["rollback"] = "eski Data dosyaları doğrulandı"
             if "bringup" in self.data["touched"]:
                 with self.esp(False, allow_existing=True):
                     config = self.point / EFI / "config.plist"
@@ -954,15 +948,17 @@ class Installer:
                     self.restore_target("bringup", self.point / BRINGUP, BRINGUP)
                     self.host.lint(config)
                     self.host.lint(self.point / BRINGUP / "Contents/Info.plist")
-                    require(self.host.uuid(self.point / BRINGUP / "Contents/MacOS/PhxBringup")
+                    require(self.host.binary_uuid(self.point / BRINGUP / "Contents/MacOS/PhxBringup")
                             == self.data["old_ids"]["org.drip.PhxBringup"], "restored EFI UUID differs")
             else:
                 device, identity = self.disk
-                self.host.detach_internal(device, identity, self.point)
-                self.report["esp"] = "ayrıldı"
-            for key, name in (("kc", KC), ("accel", ACCEL), ("metal", METAL)):
-                self.restore_target(key, self.at(name), name)
-            self.verify_old()
+                self.report["esp"] = "ayrıldığı doğrulanmadı"
+                entry = self.host.esp_state(device, identity, self.point)
+                if entry is None or entry[0] == str(self.point):
+                    self.host.detach_internal(device, identity, self.point)
+                    self.report["esp"] = "ayrıldı"
+                else:
+                    self.report["esp"] = "başka noktada bağlı"
             self.data["rollback_boot"] = self.boot
             self.save("rolled-back")
             self.report["rollback"] = "eski dosyalar doğrulandı"
@@ -986,37 +982,37 @@ class Installer:
             self.report["rollback"] = "eski dosyalar ve servisler doğrulandı"
             self.report["state"] = "eski kurulum geri yüklendi, GPU kapalı"
 
-    def offline_preflight(self):
-        require(self.root.parent == OFFLINE_VOLUMES
-                and self.host.ismount(self.root), "offline target is not a separately mounted data volume")
-        self.establish_disk(offline=self.root)
-        # The selected recovery boot and operator entry point require a separate confirmed procedure.
-        raise backup.BackupError("offline recovery boot is not approved")
-
-    def execute(self, action, candidate=None, expected=None):
+    def execute(self, action, candidate, expected, target_uuid, install_boot):
         try:
             with self.step("preflight"):
                 require(action in ACTIONS, "unknown installation action")
+                target_uuid = recovery.identifier(target_uuid)
+                install_boot = recovery.identifier(install_boot)
                 self.boot = self.host.current_boot()
                 if action == "install":
-                    require(self.boot == BOOT, "unapproved installation boot")
-                with self.lock(check_backup_path=action != "cancel-arm"):
-                    if action == "cancel-arm":
+                    require(self.boot == install_boot and self.boot != recovery.BACKUP_BOOT,
+                            "unapproved post-rehearsal installation boot")
+                if action == "cancel-arm":
+                    # A damaged backup must not prevent clearing an arm on the verified live Data volume.
+                    with self.lock(check_backup_path=False):
                         self.load()
+                        identity = self.online_identity(self.host.resolve_data(target_uuid))
+                        require(self.data["disk"] == identity and self.data["install_boot"] == install_boot,
+                                "installation journal and selected system differ")
                         self.cancel()
                         return self.report
-                    self.check_backup()
+                with recovery.Recovery(self.host, self.owner).validated_target(target_uuid, exclusive=True) as plan:
+                    self.bind_target(plan)
                     if action == "install":
                         with self.step("candidate"):
                             approved = receipt(candidate / "receipt.json", expected)
                         self.install(candidate, approved)
                     else:
                         self.load()
-                        if action == "offline-revert":
-                            self.offline_preflight()
-                        self.establish_disk()
+                        require(self.data["disk"] == self.disk_identity and self.data["install_boot"] == install_boot,
+                                "installation journal and selected system differ")
                         if action == "revert":
-                            self.revert(same_boot=self.boot == BOOT)
+                            self.revert(same_boot=self.boot == self.data["install_boot"])
                         elif action == "restore":
                             self.restore()
                         else:
@@ -1024,10 +1020,13 @@ class Installer:
         except Exception as error:
             failure(self.report, "preflight", error)
             self.report["state"] = "başarısız"
-            if self.data.get("phase") in ("arming", "arm-uncertain", "arm-canceling"):
+            if self.data.get("phase") in UNCERTAIN_ARM:
                 self.report["rollback"] = "arm durumunu iptal eylemiyle doğrulayın"
             elif self.data.get("phase") in ("installing", "reverting", "recovery-required", "restoring"):
-                self.report["rollback"] = "kurtarma gerekli"
+                if self.report["rollback"] == "eski Data dosyaları doğrulandı":
+                    self.report["rollback"] += ", EFI kurtarma gerekli"
+                else:
+                    self.report["rollback"] = "kurtarma gerekli"
         return self.report
 
 
@@ -1043,17 +1042,23 @@ def screen(result):
     ))
 
 
-def seal_button(receipt_path, helper_commit, destination):
+def seal_button(receipt_path, helper_commit, target_uuid, install_boot, destination):
     """Render the reviewed template using the separately approved candidate receipt."""
     require(SHA1.fullmatch(helper_commit), "missing reviewed helper commit")
+    target_uuid, install_boot = recovery.identifier(target_uuid), recovery.identifier(install_boot)
+    require(install_boot != recovery.BACKUP_BOOT, "fresh post-rehearsal boot UUID required")
     root = Path(__file__).resolve().parent
     receipt_sha = digest(read_file(receipt_path, 65536))
     receipt(receipt_path, receipt_sha)
     replacements = {
         "__HELPER_COMMIT_SHA__": helper_commit,
+        "__TARGET_DATA_UUID__": target_uuid,
+        "__INSTALL_BOOT_UUID__": install_boot,
+        "__PINNED_CLT_LAUNCH__": shlex.quote(recovery.clt_launch()),
         "__CANDIDATE_RECEIPT_SHA256__": receipt_sha,
         "__INSTALL_SHA256__": digest((root / "install_pr1.py").read_bytes().rstrip(b"\n")),
         "__BACKUP_CODE_SHA256__": digest((root / "backup_pr1.py").read_bytes().rstrip(b"\n")),
+        "__RECOVERY_CODE_SHA256__": digest((root / "revert_pr1.py").read_bytes().rstrip(b"\n")),
     }
     text = (root / "Kur-PR1.command").read_text()
     for placeholder, value in replacements.items():
@@ -1066,12 +1071,14 @@ def seal_button(receipt_path, helper_commit, destination):
 
 
 def main():
-    if len(sys.argv) == 5 and sys.argv[1] == "seal-button":
-        receipt_sha, button_sha = seal_button(Path(sys.argv[2]).resolve(strict=True), sys.argv[3], Path(sys.argv[4]))
+    if len(sys.argv) == 7 and sys.argv[1] == "seal-button":
+        receipt_path, helper, target_uuid, install_boot, destination = sys.argv[2:]
+        receipt_sha, button_sha = seal_button(Path(receipt_path).resolve(strict=True), helper, target_uuid,
+                                              install_boot, Path(destination))
         print("Receipt SHA-256", receipt_sha)
         print("Button SHA-256", button_sha)
         root = Path(__file__).resolve().parent
-        for filename in ("install_pr1.py", "backup_pr1.py"):
+        for filename in ("install_pr1.py", "backup_pr1.py", "revert_pr1.py"):
             print(filename, "SHA-256", digest((root / filename).read_bytes().rstrip(b"\n")))
         return
 
@@ -1082,13 +1089,14 @@ def main():
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, interrupt)
     os.umask(0o077)
-    if sys.platform != "darwin" or os.geteuid() != 0 or len(sys.argv) != 5:
+    if sys.platform != "darwin" or os.geteuid() != 0 or len(sys.argv) != 6:
         result = {"state": "başlatılmadı", "inventory": EMPTY, "manifest": EMPTY, "rollback": EMPTY,
                   "esp": EMPTY, "error_step": "approval", "error": "local macOS administrator approval required"}
     else:
-        action, source, expected, offline = sys.argv[1:]
-        root = Path(offline) if action == "offline-revert" else Path("/")
-        result = Installer(Host(), root).execute(action, Path(source), expected)
+        action, source, expected, target_uuid, install_boot = sys.argv[1:]
+        host = Host()
+        host.verify_clt()
+        result = Installer(host).execute(action, Path(source), expected, target_uuid, install_boot)
     print(screen(result), flush=True)
 
 

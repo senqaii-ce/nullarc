@@ -23,7 +23,8 @@ ve sahip kapı 3 kapsamında yürütür.
    Düğmenin yazdırdığı SHA-256 ile `revert_pr1.py` ve `backup_pr1.py`
    özetlerini hazırlanan pakette ve Mac'te karşılaştır. Düğmeyi ve bu iki
    Python dosyasını aynı kullanıcı klasörüne yerleştir. Paket şablonu
-   mühürlenmeden yetkili eylem açılmaz.
+   mühürlenmeden yetkili eylem açılmaz. Düğme sabitlenen Command Line Tools
+   Python ikilisini ve paket sürümünü başlamadan önce denetler.
 3. Boot kaynağına ait kanıt gözlemleri kesinleşirse, aynı incelemeli aracı
    aşağıda belirtilen küçük kanıt kaydıyla mühürle. Yalnız gözlenen,
    **bu açılışa bağlı** yolları ekle. Eksik alanlar sonuçta belirsiz görünür.
@@ -86,7 +87,7 @@ Araç kaydı paket özetiyle ve çalışan UUID'lerle karşılaştırır. Doğru
 kayıt yoksa düğme yine hedefi kontrol eder ve kaynağın belirsiz olduğunu
 raporlar. Başka bir açılışa ait kayıt reddedilir.
 
-İlerideki yazma eylemi `Recovery.validated_target` yordamını kullanır.
+Kurulum ve çevrimiçi geri alma `Recovery.validated_target` yordamını kullanır.
 Ortak yordam, birim UUID'si ve fiziksel depo/EFI ilişkisini doğrulayıp
 yedek envanterini yeniden okuduktan sonra hedefleri verir. Bu prova
 sürümünde yetkili düğmenin tek eylemi doğrulamadır.

@@ -18,9 +18,10 @@ import install_pr1 as app
 
 NEXT = "BBBBBBBB-4444-5555-6666-777777777777"
 OLD_BOOT = "CCCCCCCC-4444-5555-6666-777777777777"
+INSTALL_BOOT = "AAAAAAAA-4444-5555-6666-777777777777"
 ESP = "11111111-2222-3333-4444-555555555555"
-DISK = {"data_uuid": "22222222-2222-3333-4444-555555555555",
-        "volume_group": "33333333-2222-3333-4444-555555555555",
+DISK = {"uuid": "22222222-2222-3333-4444-555555555555",
+        "group_uuid": "33333333-2222-3333-4444-555555555555",
         "store_uuid": "44444444-2222-3333-4444-555555555555"}
 OLD_IDS = {name: prefix + "-4444-5555-6666-777777777777" for name, (_, _, prefix) in app.KEXTS.items()}
 OLD_METAL = "2CA863F6-4444-5555-6666-777777777777"
@@ -37,11 +38,12 @@ class FakeHost(app.Host):
     def __init__(self, root, efi):
         self.root = root
         self.efi = efi
-        self.boot_uuid = app.BOOT
+        self.boot_uuid = INSTALL_BOOT
         self.armed = False
+        self.gpu_active = False
         self.ac_power = True
         self.mount = None
-        self.data_uuids = {}
+        self.selected_mount = root
         self.loaded = dict(OLD_IDS)
         self.jobs = {name: {"loaded": name == app.backup.KARAKUTU, "disabled": False}
                      for name in (*app.TRIAL_JOBS, app.backup.KARAKUTU)}
@@ -71,7 +73,11 @@ class FakeHost(app.Host):
         return self.boot_uuid
 
     def boot(self, expected):
-        app.require(self.boot_uuid == expected and not self.armed, "GPU-off test was not confirmed")
+        self.require_gpu_off(expected)
+        app.require(not self.armed, "NVRAM arming absence was not confirmed")
+
+    def require_gpu_off(self, expected):
+        app.require(self.boot_uuid == expected and not self.gpu_active, "GPU-off test was not confirmed")
 
     def ac(self):
         app.require(self.ac_power, "AC power is not confirmed")
@@ -79,12 +85,16 @@ class FakeHost(app.Host):
     def protections(self):
         pass
 
+    def verify_clt(self):
+        self.maybe_fail("clt")
+
     def disk_info(self, path):
         assert path == "/"
-        return {"Internal": True, "MountPoint": "/", "APFSVolumeGroupID": DISK["volume_group"]}
+        return {"Internal": True, "MountPoint": "/", "APFSVolumeGroupID": DISK["group_uuid"]}
 
-    def data_identity(self, path):
-        return "disk7s1", dict(self.data_uuids.get(path, DISK))
+    def resolve_data(self, data_uuid):
+        app.require(data_uuid == DISK["uuid"], "approved Data UUID was absent or ambiguous")
+        return dict(DISK, esp_uuid=ESP, esp_device="disk7s1", mount=self.selected_mount)
 
     def esp_info(self, device, identity):
         app.require(device == "disk7s1" and identity == ESP, "EFI partition identity mismatch")
@@ -103,7 +113,7 @@ class FakeHost(app.Host):
     def mount_internal(self, device, identity, point, readonly):
         self.esp_info(device, identity)
         assert self.mount is None
-        shutil.copytree(self.efi / "EFI", point / "EFI", symlinks=True)
+        shutil.copytree(self.efi, point, symlinks=True, dirs_exist_ok=True)
         self.mount = (point, readonly)
         self.events.append("mount-ro" if readonly else "mount-rw")
 
@@ -114,9 +124,10 @@ class FakeHost(app.Host):
         require(self.ismount(point), "wrong mount")
         if not self.mount[1]:
             self.maybe_fail("detach")
-            shutil.rmtree(self.efi / "EFI")
-            shutil.copytree(point / "EFI", self.efi / "EFI", symlinks=True)
-        shutil.rmtree(point / "EFI")
+            shutil.rmtree(self.efi)
+            shutil.copytree(point, self.efi, symlinks=True)
+        for item in point.iterdir():
+            app.remove(item)
         self.mount = None
         self.events.append("detach")
 
@@ -137,7 +148,7 @@ class FakeHost(app.Host):
     def restore_job(self, name, saved):
         self.jobs[name] = dict(saved)
 
-    def uuid(self, path):
+    def binary_uuid(self, path):
         return path.read_text().split()[0]
 
     def loaded_kexts(self, expected):
@@ -150,7 +161,7 @@ class FakeHost(app.Host):
         self.events.append("kc")
         self.maybe_fail("kc")
         values = self.kc_contents(self.at(app.KC))
-        values[app.ACCEL_ID] = self.uuid(self.at(app.ACCEL / "Contents/MacOS/PhxAccel"))
+        values[app.ACCEL_ID] = self.binary_uuid(self.at(app.ACCEL / "Contents/MacOS/PhxAccel"))
         path.write_text(json.dumps(values))
 
     def lint(self, path):
@@ -290,12 +301,12 @@ class InstallTest(unittest.TestCase):
         self.host.copy(self.efi / app.EFI, saved / app.EFI)
         files[str(app.EFI)] = app.backup.tree_inventory(self.efi / app.EFI, include_flags=True)
         self.inventory = saved / app.backup.INVENTORY
-        record = {"verified": True, "esp_detached": True, "boot_uuid": app.BOOT, "esp": "disk0s1",
+        record = {"verified": True, "esp_detached": True, "boot_uuid": app.recovery.BACKUP_BOOT, "esp": "disk0s1",
                   "esp_disk_uuid": ESP, "files": files,
                   "karakutu": dict(self.host.recorder(), markers=dict.fromkeys(app.backup.KARAKUTU_MARKERS, True)),
                   "daily_markers": dict(zip(app.backup.DAILY_MARKERS, (True, True, False)))}
         self.put(self.inventory, json.dumps(record).encode(), 0o600)
-        self.stack.enter_context(patch.object(app, "BACKUP_SHA", app.digest(self.inventory.read_bytes())))
+        self.stack.enter_context(patch.object(app.recovery, "BACKUP_SHA", app.digest(self.inventory.read_bytes())))
 
     def populate_candidate(self):
         for name, (path, exe, _) in app.KEXTS.items():
@@ -312,6 +323,7 @@ class InstallTest(unittest.TestCase):
                         "files": {name: {"sha256": app.digest((self.source / name).read_bytes()),
                                          "size": (self.source / name).stat().st_size}
                                   for name in app.ASSETS}}
+        self.stack.enter_context(patch.object(app.recovery, "CLT_SHA", self.receipt["python_sha256"]))
         self.stack.enter_context(patch.object(app, "METAL_DEPS", tuple(DEPS)))
         for name in ("PINNED", "BUILD_PINS"):
             self.stack.enter_context(patch.object(app, name, {
@@ -320,16 +332,16 @@ class InstallTest(unittest.TestCase):
         self.seal = app.digest(self.receipt_path.read_bytes())
 
     def execute(self, action="install"):
-        return self.installer().execute(action, self.source, self.seal)
+        return self.installer().execute(action, self.source, self.seal, DISK["uuid"], INSTALL_BOOT)
 
     def assert_ok(self, report):
         self.assertNotIn("error", report, report)
 
     def assert_old_set(self):
-        self.assertEqual(self.host.uuid(self.at(app.ACCEL / "Contents/MacOS/PhxAccel")), OLD_IDS[app.ACCEL_ID])
+        self.assertEqual(self.host.binary_uuid(self.at(app.ACCEL / "Contents/MacOS/PhxAccel")), OLD_IDS[app.ACCEL_ID])
         self.assertEqual(self.host.kc_contents(self.at(app.KC))[app.ACCEL_ID], OLD_IDS[app.ACCEL_ID])
-        self.assertEqual(self.host.uuid(self.at(app.METAL / app.DRIVER)), OLD_METAL)
-        self.assertEqual(self.host.uuid(self.efi / app.BRINGUP / "Contents/MacOS/PhxBringup"),
+        self.assertEqual(self.host.binary_uuid(self.at(app.METAL / app.DRIVER)), OLD_METAL)
+        self.assertEqual(self.host.binary_uuid(self.efi / app.BRINGUP / "Contents/MacOS/PhxBringup"),
                          OLD_IDS["org.drip.PhxBringup"])
         self.assertEqual((self.efi / "EFI/OC/unrelated").read_bytes(), b"unchanged")
         self.assertIsNone(self.host.mount)
@@ -342,7 +354,7 @@ class InstallTest(unittest.TestCase):
             with self.subTest(case=case):
                 self.inventory.write_bytes(b"tampered" if case == "inventory" else original_inventory)
                 original_kc.write_bytes(b"tampered" if case == "backup" else original_kc_bytes)
-                self.host.boot_uuid = NEXT if case == "boot" else app.BOOT
+                self.host.boot_uuid = NEXT if case == "boot" else INSTALL_BOOT
                 self.assertIn("error", self.execute())
                 self.assertFalse(self.at(app.WORK).exists())
                 self.assertFalse(self.at(app.BASE).exists())
@@ -387,7 +399,7 @@ class InstallTest(unittest.TestCase):
         manifest = json.loads((self.at(app.BASE / "manifest.json")).read_text())
         self.assertEqual(manifest["loaded_uuids"], app.CANDIDATE_IDS)
         self.assertEqual(manifest["rollback_uuids"], OLD_IDS)
-        self.assertEqual(manifest["verified_backup"]["sha256"], app.BACKUP_SHA)
+        self.assertEqual(manifest["verified_backup"]["sha256"], app.recovery.BACKUP_SHA)
         self.assertEqual(manifest["files"][str(app.RUNTIME[1])]["sha256"],
                          app.digest(self.at(app.METAL / app.DRIVER).read_bytes()))
         self.assertIn(str(Path(app.backup.PLUGIN_HOME) / "nvmtl/nvrm610.conf"), manifest["files"])
@@ -424,6 +436,98 @@ class InstallTest(unittest.TestCase):
         self.assertFalse(self.at(app.STATE / "request.json").exists())
         self.assertIn("error", self.execute("verify-arm"))
         self.assertEqual(self.host.arm_count, 1)
+
+    def test_uncertain_arm_can_be_canceled_after_an_unexpected_gpu_off_boot(self):
+        self.assert_ok(self.execute())
+        self.host.boot_uuid, self.host.loaded = NEXT, dict(app.CANDIDATE_IDS)
+        self.host.bad_readback = True
+        self.assertEqual(self.execute("verify-arm")["error_step"], "arm")
+        self.host.boot_uuid = OLD_BOOT
+        self.host.gpu_active = True
+        self.assertIn("error", self.execute("cancel-arm"))
+        self.assertTrue(self.host.armed)
+        self.host.gpu_active = False
+        self.assert_ok(self.execute("cancel-arm"))
+        self.assertFalse(self.host.armed)
+        self.assertFalse(self.at(app.STATE / "request.json").exists())
+        self.assertIn("error", self.execute("verify-arm"))
+        self.assertEqual(self.host.arm_count, 1)
+
+    def test_uncertain_arm_can_revert_after_reboot_and_attempt_consumption(self):
+        self.assert_ok(self.execute())
+        self.host.boot_uuid, self.host.loaded = NEXT, dict(app.CANDIDATE_IDS)
+        self.host.bad_readback = True
+        self.assertEqual(self.execute("verify-arm")["error_step"], "arm")
+        self.host.boot_uuid, self.host.armed = OLD_BOOT, False
+        os.rename(self.at(app.STATE / "request.json"), self.at(app.STATE / "attempt.json"))
+        self.assertIn("error", self.execute("cancel-arm"))
+        self.assert_ok(self.execute("revert"))
+        self.assert_old_set()
+        self.assertEqual(self.host.arm_count, 1)
+
+    def test_foreign_efi_mount_after_service_isolation_does_not_block_data_rollback(self):
+        foreign = self.directory / "externally mounted EFI"
+        outside = (foreign, False)
+        run_trial = self.host.run_trial
+
+        def mount_elsewhere(action, *args):
+            run_trial(action, *args)
+            if action == "install":
+                self.host.mount = outside
+
+        with patch.object(self.host, "run_trial", side_effect=mount_elsewhere):
+            result = self.execute()
+        self.assertEqual(result["error_step"], "mount")
+        self.assertEqual(result["esp"], "başka noktada bağlı")
+        self.assertIn("eski dosyalar", result["rollback"])
+        self.assertEqual(self.host.mount, outside)
+        self.assertFalse(self.at(app.BASE).exists())
+        self.assertEqual(self.at(app.ALLOW).read_bytes(), OLD_ALLOW)
+        self.host.mount = None
+        self.assert_old_set()
+
+    def test_stage_failure_can_retry_after_untouched_journal_is_archived(self):
+        self.host.faults["clt"] = app.backup.BackupError("Command Line Tools Python digest or mode differs")
+        first = self.execute()
+        self.assertEqual(first["error_step"], "stage")
+        self.assertEqual(self.host.events, [])
+        self.assert_old_set()
+        self.assert_ok(self.execute())
+        archive, = self.at(app.WORK).parent.glob(app.WORK.name + ".aborted-*")
+        previous = json.loads((archive / "attempt/journal.json").read_text())
+        self.assertEqual(previous["phase"], "preparing")
+        self.assertEqual(previous["touched"], [])
+
+    def test_efi_preflight_failure_can_retry_after_live_mismatch_is_resolved(self):
+        file = self.efi / app.EFI / "config.plist"
+        baseline = file.read_bytes()
+        file.write_bytes(plistlib.dumps({"unexpected": True}))
+        first = self.execute()
+        self.assertEqual(first["error_step"], "efi-preflight")
+        self.assertNotIn("recorder", self.host.events)
+        self.assertIsNone(self.host.mount)
+        file.write_bytes(baseline)
+        self.assert_ok(self.execute())
+        archive, = self.at(app.WORK).parent.glob(app.WORK.name + ".aborted-*")
+        self.assertTrue((archive / "attempt/journal.json").is_file())
+
+    def test_efi_verification_detects_changes_outside_candidate_kext(self):
+        copy = self.host.copy_fat
+
+        def outside_scope(source, destination):
+            copy(source, destination)
+            mount, _ = self.host.mount
+            (mount / "EFI/OC/unrelated").write_bytes(b"changed outside approved path")
+            (mount / ".fseventsd").mkdir()
+
+        with patch.object(self.host, "copy_fat", side_effect=outside_scope):
+            result = self.execute()
+        self.assertEqual(result["error"], "EFI changed outside the approved PhxBringup scope")
+        self.assertEqual(result["esp"], "ayrıldı")
+        self.assertEqual((self.efi / "EFI/OC/unrelated").read_bytes(), b"changed outside approved path")
+        self.assertTrue((self.efi / ".fseventsd").is_dir())
+        self.assertFalse(self.host.armed)
+        self.assertFalse(self.at(app.BASE).exists())
 
     def test_kc_efi_services_and_detach_failures_restore_old_set(self):
         for fault, step in (("kc", "kernel"), ("efi", "efi"), ("services", "services"), ("detach", "detach")):
@@ -491,22 +595,14 @@ class InstallTest(unittest.TestCase):
             command.return_value.stdout = f"/dev/disk7s1 on {point} (msdos, local, read-only, nobrowse)\n".encode()
             self.assertEqual(host.esp_state("disk7s1", ESP, point), (str(point), True))
 
-    def test_offline_disk_identity_rejects_a_second_volume_on_same_store(self):
-        self.assert_ok(self.execute())
-        volumes = self.directory / "Volumes"
-        current, other = volumes / "current-tahoe", volumes / "another-tahoe"
-        for root in (current, other):
-            rollback = root / str(app.BACKUP.parent).lstrip("/")
-            rollback.parent.mkdir(parents=True)
-            shutil.copytree(self.at(app.BACKUP.parent), rollback, symlinks=True)
-        self.host.data_uuids[other] = dict(DISK, data_uuid=NEXT)
-        before = list(self.host.events)
-        with patch.object(app, "OFFLINE_VOLUMES", volumes), patch.object(self.host, "ismount", return_value=True):
-            wrong = app.Installer(self.host, other, self.owner).execute("offline-revert")
-            self.assertEqual(wrong["error"], "selected disk is not the verified internal disk")
-            pending = app.Installer(self.host, current, self.owner).execute("offline-revert")
-            self.assertEqual(pending["error"], "offline recovery boot is not approved")
-        self.assertEqual(self.host.events, before)
+    def test_installer_refuses_a_verified_backup_on_another_mounted_data_volume(self):
+        other = self.directory / "other-tahoe"
+        rollback = other / str(app.BACKUP.parent).lstrip("/")
+        rollback.parent.mkdir(parents=True)
+        shutil.copytree(self.at(app.BACKUP.parent), rollback, symlinks=True)
+        self.host.selected_mount = other
+        self.assertEqual(self.execute()["error"], "selected Data UUID does not belong to the running system")
+        self.assertEqual(self.host.events, [])
 
     def test_exclusive_operator_lock_refuses_parallel_double_click(self):
         with self.box.lock():
@@ -514,24 +610,27 @@ class InstallTest(unittest.TestCase):
         self.assertFalse(self.at(app.WORK).exists())
         self.assertEqual(self.host.arm_count, 0)
 
-    def desktop(self, status):
+    def desktop(self, status, crash=False):
         home = self.directory / "home"
         desktop = home / "Desktop"
         self.put_dir(desktop)
         filename = desktop / "Kur-PR1.command"
         if not filename.exists():
-            app.seal_button(self.receipt_path, "a" * 40, filename)
-        for name in ("backup_pr1.py", "install_pr1.py"):
+            app.seal_button(self.receipt_path, "a" * 40, DISK["uuid"], INSTALL_BOOT, filename)
+        for name in ("backup_pr1.py", "install_pr1.py", "revert_pr1.py"):
             self.put(desktop / name, (TOOLS / name).read_bytes())
         fake = self.directory / "osascript"
-        self.put(fake, ("#!/bin/bash\n/bin/cat <<'RESULT'\n" + status + "\nRESULT\n").encode(), 0o755)
+        fake_body = "#!/bin/bash\n/bin/cat <<'RESULT'\n" + status + "\nRESULT\n"
+        self.put(fake, (fake_body + ("exit 1\n" if crash else "")).encode(), 0o755)
         fake_hash = self.directory / "shasum"
         self.put(fake_hash, (f"#!{sys.executable}\nimport hashlib, sys\n"
                              "print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), ' -')\n").encode(), 0o755)
         script = filename.read_text().replace("/usr/bin/osascript", str(fake)).replace("/usr/bin/shasum", str(fake_hash))
         filename.write_text(script)
         completed = subprocess.run(["bash", filename], env={**os.environ, "HOME": str(home)},
-                                   capture_output=True, text=True, check=True)
+                                   capture_output=True, text=True, check=not crash)
+        if crash:
+            self.assertNotEqual(completed.returncode, 0)
         result = desktop / "Kur-PR1-sonuc.txt"
         self.assertEqual(result.stat().st_uid, os.getuid())
         self.assertEqual(stat.S_IMODE(result.stat().st_mode), 0o600)
@@ -559,6 +658,24 @@ class InstallTest(unittest.TestCase):
         text = self.desktop(app.screen(success))
         self.assertIn("kuruldu, GPU kapalı", text)
         self.assertIn(success["manifest"], text)
+
+    def test_desktop_reports_crashed_privileged_helper_as_uncertain(self):
+        result = self.desktop(HIDDEN, crash=True)
+        self.assertIn("Durum: belirsiz", result)
+        self.assertIn("Operatör journal.json dosyasını kontrol etmeli.", result)
+        self.assertNotIn("başlatılmadı", result)
+
+    def test_seal_binds_clt_receipt_and_distinguishes_install_and_backup_boots(self):
+        destination = self.directory / "Kur-PR1.command"
+        with self.assertRaisesRegex(app.backup.BackupError, "fresh post-rehearsal"):
+            app.seal_button(self.receipt_path, "a" * 40, DISK["uuid"], app.recovery.BACKUP_BOOT, destination)
+        app.seal_button(self.receipt_path, "a" * 40, DISK["uuid"], INSTALL_BOOT, destination)
+        template = destination.read_text()
+        for expected in (str(app.recovery.CLT_REAL), app.recovery.CLT_SHA, app.recovery.CLT_PKG,
+                         app.recovery.CLT_VERSION, INSTALL_BOOT, DISK["uuid"]):
+            self.assertIn(expected, template)
+        self.assertNotIn("__PINNED_CLT_LAUNCH__", template)
+        subprocess.run(["bash", "-n", destination], check=True)
 
     def test_candidate_receipt_rejects_out_of_scope_asset_even_with_matching_digest(self):
         self.receipt["files"]["../untrusted"] = {"size": 3, "sha256": "a" * 64}

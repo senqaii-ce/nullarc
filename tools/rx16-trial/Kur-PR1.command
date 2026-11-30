@@ -4,9 +4,13 @@ set -u
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 readonly CANDIDATE='2e7df0db0a8cbd678f756ab7f86050d14f24a425'
 readonly HELPER_COMMIT='__HELPER_COMMIT_SHA__'
+readonly TARGET_DATA_UUID='__TARGET_DATA_UUID__'
+readonly INSTALL_BOOT_UUID='__INSTALL_BOOT_UUID__'
 readonly RECEIPT_SHA256='__CANDIDATE_RECEIPT_SHA256__'
 readonly INSTALL_SHA256='__INSTALL_SHA256__'
 readonly BACKUP_CODE_SHA256='__BACKUP_CODE_SHA256__'
+readonly RECOVERY_CODE_SHA256='__RECOVERY_CODE_SHA256__'
+readonly CLT_LAUNCH=__PINNED_CLT_LAUNCH__
 
 publish() {
     local stamp helper result
@@ -46,7 +50,9 @@ verified_text() {
     printf '%s' "$value"
 }
 
-if ! [[ $HELPER_COMMIT =~ ^[0-9a-f]{40}$ && $RECEIPT_SHA256 =~ ^[0-9a-f]{64}$ ]]; then
+if ! [[ $HELPER_COMMIT =~ ^[0-9a-f]{40}$ && $RECEIPT_SHA256 =~ ^[0-9a-f]{64}$ &&
+        $TARGET_DATA_UUID =~ ^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$ &&
+        $INSTALL_BOOT_UUID =~ ^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$ ]]; then
     early_result 'başlatılmadı' packaging 'İncelenmiş paket mührü eksik.'
     exit 1
 fi
@@ -55,14 +61,23 @@ if ! base=$(CDPATH= cd -P -- "$(/usr/bin/dirname -- "$0")" 2>/dev/null && /bin/p
     exit 1
 fi
 if ! install_code=$(verified_text "$base/install_pr1.py" "$INSTALL_SHA256") ||
-   ! backup_code=$(verified_text "$base/backup_pr1.py" "$BACKUP_CODE_SHA256"); then
+   ! backup_code=$(verified_text "$base/backup_pr1.py" "$BACKUP_CODE_SHA256") ||
+   ! recovery_code=$(verified_text "$base/revert_pr1.py" "$RECOVERY_CODE_SHA256"); then
     early_result 'başlatılmadı' packaging 'Yardımcı dosya özeti eşleşmedi.'
     exit 1
 fi
 
 # Pass the already verified Python source through authorization as data.
-readonly bootstrap='import sys, types; support=types.ModuleType("backup_pr1"); sys.modules["backup_pr1"]=support; exec(compile(sys.argv[1],"backup_pr1.py","exec"),support.__dict__); code=sys.argv[2]; sys.argv=["install_pr1.py",*sys.argv[3:]]; exec(compile(code,"install_pr1.py","exec"),{"__name__":"__main__"})'
-if ! result=$(/usr/bin/osascript - "$bootstrap" "$backup_code" "$install_code" "$base/candidate" "$RECEIPT_SHA256" 2>/dev/null <<'APPLESCRIPT'
+readonly bootstrap='import sys, types
+for name, source in zip(("backup_pr1", "revert_pr1"), sys.argv[1:3]):
+    module = types.ModuleType(name)
+    sys.modules[name] = module
+    exec(compile(source, name + ".py", "exec"), module.__dict__)
+code = sys.argv[3]
+sys.argv = ["install_pr1.py", *sys.argv[4:]]
+exec(compile(code, "install_pr1.py", "exec"), {"__name__": "__main__"})'
+if ! result=$(/usr/bin/osascript - "$CLT_LAUNCH" "$bootstrap" "$backup_code" "$recovery_code" "$install_code" \
+    "$base/candidate" "$RECEIPT_SHA256" "$TARGET_DATA_UUID" "$INSTALL_BOOT_UUID" 2>/dev/null <<'APPLESCRIPT'
 on run argv
     set choices to {"PR 1'i kur", "GPU-kapalı açılışı doğrula ve tek denemeyi hazırla", "Deneme isteğini iptal et", "Eski sürücü dosyalarını geri al", "Eski servisleri geri yükle"}
     set actions to {"install", "verify-arm", "cancel-arm", "revert", "restore"}
@@ -71,8 +86,8 @@ on run argv
     repeat with n from 1 to count choices
         if item 1 of selected is item n of choices then set actionName to item n of actions
     end repeat
-    set shellCommand to "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /Library/Developer/CommandLineTools/usr/bin/python3 -I -S -X utf8 -c"
-    repeat with arg in {item 1 of argv, item 2 of argv, item 3 of argv, actionName, item 4 of argv, item 5 of argv, ""}
+    set shellCommand to item 1 of argv
+    repeat with arg in {item 2 of argv, item 3 of argv, item 4 of argv, item 5 of argv, actionName, item 6 of argv, item 7 of argv, item 8 of argv, item 9 of argv}
         set shellCommand to shellCommand & " " & quoted form of (contents of arg)
     end repeat
     try
@@ -83,13 +98,13 @@ on run argv
 end run
 APPLESCRIPT
 ); then
-    early_result 'başlatılmadı' approval 'Yerel onay veya yardımcı başlatma başarısız.'
+    early_result 'belirsiz' helper 'Operatör journal.json dosyasını kontrol etmeli.'
     exit 1
 fi
 if [ "$result" = 'APPROVAL_CANCELED' ]; then
     early_result 'iptal edildi' approval 'Yerel onay iptal edildi.'
 elif [ -z "$result" ]; then
-    early_result 'başarısız' approval 'Yardımcı sonucu alınamadı.'
+    early_result 'belirsiz' helper 'Operatör journal.json dosyasını kontrol etmeli.'
     exit 1
 else
     publish "$result"

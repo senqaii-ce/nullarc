@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import stat
 import sys
 
@@ -16,6 +17,11 @@ BACKUP_BOOT = "ADA99E49-4CE1-447C-B65A-B6A3F3F66F4C"
 BACKUP_SHA = "bebc45495f41029d2507935baddbbd9c1c6a58c688471a45972928268be773da"
 BACKUP_PATH = str(backup.ROLLBACK / ("PR1-" + BACKUP_BOOT[:8])).lstrip("/")
 LIVE_DATA = Path("/System/Volumes/Data")
+CLT_ENTRY = Path("/Library/Developer/CommandLineTools/usr/bin/python3")
+CLT_REAL = Path("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9")
+CLT_SHA = "bdea59019a38eb6600cc9e71e984a97fedadc406448431281e7657030f54987e"
+CLT_PKG = "com.apple.pkg.CLTools_Executables"
+CLT_VERSION = "26.6.0.0.1781586589"
 VOLUMES = Path("/Volumes")
 KC = "Library/KernelCollections/AuxiliaryKernelExtensions.kc"
 ACCEL = "Library/Extensions/PhxAccel.kext"
@@ -59,6 +65,13 @@ def identifier(value):
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def clt_launch():
+    python = str(CLT_REAL)
+    return (f'test "$(/usr/bin/shasum -a 256 {python} | /usr/bin/cut -d \' \' -f 1)" = {CLT_SHA} && '
+            f'/usr/sbin/pkgutil --pkg-info {CLT_PKG} | /usr/bin/grep -Fqx {shlex.quote("version: " + CLT_VERSION)} && '
+            f'exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin {python} -I -S -B -X utf8 -c')
 
 
 def input_file(path, limit):
@@ -124,6 +137,17 @@ def read_provenance(raw, approved_sha, running):
 
 
 class Host(backup.Host):
+    def verify_clt(self):
+        resolved = CLT_ENTRY.resolve(strict=True)
+        require(resolved == CLT_REAL, "Command Line Tools Python target differs")
+        info = resolved.lstat()
+        require(stat.S_ISREG(info.st_mode) and (info.st_uid, info.st_gid) == (0, 0)
+                and stat.S_IMODE(info.st_mode) == 0o755 and backup.hash_file(resolved) == CLT_SHA,
+                "Command Line Tools Python digest or mode differs")
+        receipt = self.command("/usr/sbin/pkgutil", "--pkg-info", CLT_PKG).stdout.decode().splitlines()
+        require("package-id: " + CLT_PKG in receipt and "version: " + CLT_VERSION in receipt,
+                "Command Line Tools receipt differs")
+
     def current_boot(self):
         return identifier(self.command(backup.SYSCTL, "-n", "kern.bootsessionuuid").stdout.decode().strip())
 
@@ -420,6 +444,7 @@ def seal_button(data_uuid, helper_sha, destination, evidence=None):
     if evidence is not None:
         require(raw and isinstance(json.loads(raw), dict), "invalid review evidence")
     replacements = {"__TARGET_DATA_UUID__": data_uuid, "__HELPER_COMMIT_SHA__": helper_sha,
+                    "__PINNED_CLT_LAUNCH__": shlex.quote(clt_launch()),
                     "__PROVENANCE_SHA256__": sha256(raw) if raw else "",
                     "__REVERT_SHA256__": sha256((root / "revert_pr1.py").read_bytes().rstrip(b"\n")),
                     "__BACKUP_CODE_SHA256__": sha256((root / "backup_pr1.py").read_bytes().rstrip(b"\n"))}
@@ -440,7 +465,9 @@ def main():
         return
     if sys.platform != "darwin" or os.geteuid() != 0 or len(sys.argv) != 4:
         sys.exit(1)
-    print(screen(Recovery(Host()).verify_only(sys.argv[1], sys.argv[2].encode(), sys.argv[3])), flush=True)
+    host = Host()
+    host.verify_clt()
+    print(screen(Recovery(host).verify_only(sys.argv[1], sys.argv[2].encode(), sys.argv[3])), flush=True)
 
 
 if __name__ == "__main__":

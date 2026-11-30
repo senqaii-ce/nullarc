@@ -9,11 +9,12 @@ ister. Yeniden başlatmalar operatörün ayrı işlemleridir.
 ## Adayı hazırla
 
 1. Bu dalın incelenmiş commit’ini ve Mac Operatörü’nün 2e7df0d + 5271e85
-   hazırlık kayıtlarını kullan. Düğme şablonu, `install_pr1.py` ve
-   `backup_pr1.py` aynı checkout’tan gelmeli. Üretim mührü için tam
-   `UUIDS`, `SHA256SUMS`, `LINKAGE` ve gerçek Command Line Tools Python
-   ikilisinin SHA-256 özeti gerekir. Kayıtlar eksikse düğme sahibi için
-   hazır değildir.
+   hazırlık kayıtlarını kullan. Düğme şablonu, `install_pr1.py`,
+   `revert_pr1.py` ve `backup_pr1.py` aynı checkout’tan gelmeli. Düğme
+   gerçek Command Line Tools Python 3.9 ikilisini
+   `bdea59019a38eb6600cc9e71e984a97fedadc406448431281e7657030f54987e`
+   özeti ve `com.apple.pkg.CLTools_Executables` paketinin
+   `26.6.0.0.1781586589` sürümüyle doğrular.
 2. Sahibin çalıştıracağı klasörde `candidate/` hazırla. Tam aday kextleri
    `candidate/{PhxBringup,PhxAccel}.kext` altında tut. `NVMTLDriver.new`
    dosyasını `candidate/NVMTLDriver` adıyla koy. MOS-5 stage çıktısından
@@ -28,15 +29,20 @@ ister. Yeniden başlatmalar operatörün ayrı işlemleridir.
    `{"sha256": "<64 hex>", "size": <bayt>}` girdisine bağlar. Özetleri
    incelenmiş hazırlık kayıtlarından al ve paket baytlarıyla karşılaştır.
    `receipt.json` kendi `files` listesine girmez.
-4. İncelenmiş checkout'ta şu komutu yetkisiz çalıştır. Üretilen düğmenin
-   ve yüklerin özetini operatör Mac'te yeniden karşılaştırır.
+4. [Salt okunur kurtarma provasındaki](RECOVERY-PR1.md) iki yeniden başlatmayı
+   tamamla. Kaynaklar bağımsız doğrulandıktan ve sahip kurulumu onayladıktan
+   sonra güncel Tahoe Data UUID'sini ve dönüşteki yeni canlı açılış UUID'sini
+   kaydet. `ADA99E49` yalnız yedek açılışını tanımlar. İncelenmiş
+   checkout'ta aşağıdaki komutu yetkisiz çalıştır. Üretilen düğmenin ve üç
+   Python yükünün özetlerini Mac'te tekrar karşılaştır.
 
    ```sh
    python3 tools/rx16-trial/install_pr1.py seal-button \
-       /tam/yol/candidate/receipt.json <incelenmiş-yardımcı-tam-commit> /tam/yol/Kur-PR1.command
+       "$STAGING/candidate/receipt.json" "$REVIEWED_HELPER_SHA" \
+       "$TARGET_DATA_UUID" "$CURRENT_TAHOE_BOOT_UUID" "$STAGING/Kur-PR1.command"
    ```
 
-   Üretilen `Kur-PR1.command`, `install_pr1.py`, `backup_pr1.py` ve
+   Üretilen `Kur-PR1.command`, `install_pr1.py`, `revert_pr1.py`, `backup_pr1.py` ve
    `candidate/` aynı kullanıcı klasöründe olmalı. Sahip `Kur-PR1.command`
    dosyasını açar. Paket mührü eksikse düğme yönetici işlemi başlatmadan durur.
 
@@ -46,7 +52,7 @@ ister. Yeniden başlatmalar operatörün ayrı işlemleridir.
 | --- | --- |
 | Başlangıç | Kabul edilen mevcut Tahoe açılışında GPU kapalı ve NVRAM arması yok. Düğmede **PR 1'i kur** seç. Yedek, eski canlı dosyalar, günlük işaretler, priz ve dahili disk kimliği yeniden doğrulanır. |
 | 1. yeniden başlatma | **Kuruldu, GPU kapalı** ve **EFI ayrıldı** sonucuyla armasız yeniden başlat. **GPU-kapalı açılışı doğrula ve tek denemeyi hazırla** eylemini aynı doğrulama oturumunda bir kez kullan. |
-| 2. yeniden başlatma | Arm readback başarıyla doğrulandıysa ayrı olarak yeniden başlat. Arm belirsizse yeniden başlatma ve ikinci arm yapma. Aynı açılışta **Deneme isteğini iptal et** ile isteği ve NVRAM armasını temizle ve yokluğu doğrula. |
+| 2. yeniden başlatma | Arma başarıyla okunup doğrulandıysa ayrı olarak yeniden başlat. Belirsizse yeniden başlatma ve ikinci arm yapma. Beklenmedik yeniden başlatma olmuşsa az sonra açıklanan iptal veya geri alma yolunu kullan. |
 | 3. yeniden başlatma | Deneme bitince MOS-5'in GPU-kapalı dönüşünü bekle. İlk kanıtlı hızlandırmadan itibaren 7.200 saniye hedeflenir. Başlangıç payıyla birlikte üst sınır 7.680 saniyedir. İlk beş dakika ağır iş yapma. |
 | 4. yeniden başlatma | GPU kapalı ve NVRAM arması yokken **Eski sürücü dosyalarını geri al** seç. EFI ayrılması, eski PhxBringup, PhxAccel/eş çekirdek koleksiyonu ve Metal doğrulandıktan sonra armasız yeniden başlat. Eski UUID önekleri 93DC2ED8 / D2158575 / 2CA863F6. Sonra **Eski servisleri geri yükle** seç. |
 
@@ -55,6 +61,8 @@ ister. Yeniden başlatmalar operatörün ayrı işlemleridir.
 ve nihai manifest özeti, aşama, hata kategorisi ve EFI/geri alma durumu
 yer alır. Nihai manifest, imzalı Metal'in gerçek hedefi, UUID'si ve özeti
 hazır kopyayla karşılaştırıldıktan sonra yayımlanır.
+Yetkili yardımcı bir sonuç vermeden durursa masaüstü kaydı **belirsiz**
+der. İşleme devam etmeden önce operatör kök `journal.json` kaydını kontrol eder.
 
 ## Diskteki değişiklikler ve yarım kurulum
 
@@ -67,7 +75,9 @@ hazır kopyayla karşılaştırıldıktan sonra yayımlanır.
   dahili EFI'deki `EFI/OCT-SLEEP/Kexts/PhxBringup.kext` değiştirilir.
   Geçişte aynı klasörde `.<hedef>.nullarc-pr1-{new,old}` kullanılır.
   `config.plist` lint ve özet için okunur. `EFI/OC`, `EFI/BOOT` ve
-  `EFI/limine` kapsam dışındadır.
+  `EFI/limine` dahil bölümün tamamı yazma öncesi salt okunur envantere
+  karşı kontrol edilir. Yalnız aday ve ayrılmış eski PhxBringup ağaçları bu
+  son karşılaştırmadan çıkarılır.
 - MOS-5, `/Library/NullarcTrial/`, iki deneme plist'i,
   `/private/var/db/nullarc-pr1-trial/`, `nvmtl-allow.txt` ve üç eski
   servisin durumunu yönetir. Karakutu ayrı kaydedilip durdurulur.
@@ -75,16 +85,27 @@ hazır kopyayla karşılaştırıldıktan sonra yayımlanır.
   Yeni paket, deneme kanıtı çalışma alanındaki `trial-evidence/`
   dizinine alındıktan sonra kaldırılır.
 - Kurulum hata verirse aynı açılışta günlükte kayıtlı hedefler geri alınır.
+  Data hedefleri, EFI kontrolünden önce geri alınır. Yabancı EFI bağlantısı
+  olduğu yerde kalır ve sonuçta gösterilir.
   Eski kext ve eş çekirdek koleksiyonu doğrulanmadıysa, EFI ayrılmadıysa
   veya **kurtarma gerekli** yazıyorsa yeniden başlatma. Operatör
   `journal.json` ile durumu doğrular ve uygun olduğunda aynı açılışta
   **Eski sürücü dosyalarını geri al** eylemini kullanır. Sert donmada
   fiziksel işlem kapı 3 onayı gerektirir.
+- Özel hazırlık veya salt okunur EFI önkontrolü düşerse ve hiçbir etkin
+  hedefe dokunulmadıysa, nedeni giderdikten ve EFI ayrıldıktan sonra
+  **PR 1'i kur** eylemini yeniden çalıştır. Önceki çalışma alanı
+  `.install-PR1-ADA99E49.aborted-*` dizinine arşivlenir.
+- Belirsiz arm sonrası **Deneme isteğini iptal et** yalnız doğrulanmış
+  GPU-kapalı açılışta ve tüketilmiş deneme kaydı yokken isteği ve NVRAM
+  armasını temizler. Beklenmedik yeni açılış da bu koşullarda geçerlidir.
+  İstek tüketildiyse GPU-kapalı ve arması olmayan yeni açılışta
+  **Eski sürücü dosyalarını geri al** eylemi kullanılır.
 
 ## Alternatif Tahoe kurtarma açılışı
 
-Yer tutucu. Canlı açılış kuralı, kurtarma ortamına giriş ve root yedeğine
-erişim doğrulandıktan sonra Teknik Lider'in yönergesi buraya eklenecek.
-Çevrimdışı seçimde dahili Tahoe Data birim UUID'si, APFS grup/depo UUID'leri
-ve eş EFI UUID'si kurulum günlüğüyle eşleşmelidir. Çevrimdışı yazma eylemi
-bu doğrulama kararı gelene kadar kapalıdır.
+[Kurtarma provası](RECOVERY-PR1.md) parantezli OpenCore Tahoe girdisini
+doğrular. Ortak ya da kaynağı belirsiz EFI, Data grubu veya çekirdek
+koleksiyonu kurulumu bekletir. Kurulum ve geri alma, provanın ortak
+`Recovery.validated_target` yordamını kullanır. Çevrimdışı yazma yolu
+gerçek kurtarma ortamı ve erişim onaylandıktan sonra ayrıca açılabilir.
