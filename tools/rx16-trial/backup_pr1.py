@@ -1,4 +1,5 @@
 """Backup-only PR 1 payload. System commands are fixed; only the boot UUID is input."""
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -35,9 +36,15 @@ DAILY_MARKERS = tuple("/Users/Shared/gpu/" + name
                       for name in ("phxboot-off", "phxboot-daily-block", "phxboot-daily"))
 PLUGIN_HOME = "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU"
 LINKS = ("/Library/GPUBundles/NVMTLDriver.bundle", "/Library/GPUBundles/nvmtl")
-REQUIRED = ("/Library/Extensions/PhxAccel.kext", "/Library/KernelCollections/AuxiliaryKernelExtensions.kc",
-            PLUGIN_HOME + "/NVMTLDriver.bundle", PLUGIN_HOME + "/nvmtl",
-            *LINKS, "/Library/GPUBundles/nvmtl-allow.txt", *PLISTS, *SCRIPTS, "/Users/Shared/gpu")
+REQUIRED = {
+    "/Library/Extensions/PhxAccel.kext": "PhxAccel",
+    "/Library/KernelCollections/AuxiliaryKernelExtensions.kc": "AuxKC",
+    PLUGIN_HOME + "/NVMTLDriver.bundle": "Metal",
+    PLUGIN_HOME + "/nvmtl": "Metal",
+    **dict.fromkeys((*LINKS, "/Library/GPUBundles/nvmtl-allow.txt"), "GPUBundles"),
+    **dict.fromkeys((*PLISTS, *SCRIPTS), "LaunchDaemons"),
+    "/Users/Shared/gpu": "SharedGpu",
+}
 RESTORE_ORDER = [
     "Verify GPU-off and absence of NVRAM arming; deactivate the trial jobs.",
     "Restore the active EFI/OCT-SLEEP and its matching PhxAccel.kext and Aux KC.",
@@ -61,6 +68,26 @@ class UncleanESP(BackupError):
 def require(condition, reason):
     if not condition:
         raise BackupError(reason)
+
+
+
+def record_failure(record, step, error):
+    if "error" not in record:
+        record["error_step"] = step
+        # BackupError messages in this tool are fixed. Other exceptions can
+        # contain source paths, command output or file contents.
+        record["error"] = str(error) if isinstance(error, BackupError) else type(error).__name__
+        if isinstance(error, UncleanESP):
+            record["esp_clean"] = False
+
+
+@contextmanager
+def backup_step(record, step):
+    try:
+        yield
+    except Exception as error:
+        record_failure(record, step, error)
+        raise
 
 
 def validate_boot(value):
@@ -119,7 +146,7 @@ def fingerprint(info):
             info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def tree_inventory(path):
+def tree_inventory(path, *, include_flags=False):
     """Hash opaque file bytes and walk directories without following symlinks."""
     result = {}
 
@@ -127,6 +154,8 @@ def tree_inventory(path):
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         require(device is None or info.st_dev == device, "unexpected mounted subtree")
         entry = {"uid": info.st_uid, "gid": info.st_gid, "mode": f"{stat.S_IMODE(info.st_mode):04o}"}
+        if include_flags:
+            entry["st_flags"] = getattr(info, "st_flags", 0)
         result[relative] = entry
         if stat.S_ISLNK(info.st_mode):
             entry.update(kind="link", target=os.readlink(name, dir_fd=parent))
@@ -166,7 +195,8 @@ def tree_inventory(path):
 class Host:
     def command(self, *args, timeout=30, check=True):
         result = subprocess.run(tuple(map(str, args)), capture_output=True, timeout=timeout, env=ENV)
-        require(not check or result.returncode == 0, f"{Path(args[0]).name} returned {result.returncode}")
+        if check and result.returncode:
+            raise BackupError("copy command failed" if args[0] == "/bin/cp" else "system command failed")
         return result
 
     def disk_plist(self, *args):
@@ -179,7 +209,7 @@ class Host:
         require(validate_boot(output) == expected, "boot UUID changed or does not match")
         for name, present in (("PhxAMDFB", False), ("NMXAccel", False), ("IONDRVFramebuffer", True)):
             output = self.command(IOREG, "-r", "-c", name, "-d", "1").stdout
-            require(bool(output.strip()) == present, f"GPU-off state was not confirmed ({name})")
+            require(bool(output.strip()) == present, "GPU-off state was not confirmed")
         result = self.command(NV, "phxfb-boot", check=False)
         require(result.returncode != 0 and b"'phxfb-boot'" in result.stderr
                 and b"data was not found" in result.stderr, "NVRAM arming absence was not confirmed")
@@ -286,8 +316,8 @@ class Host:
                 "loaded": job.returncode == 0, "running": running, "watchdog_state": int(watchdog)}
 
     def copy(self, source, destination):
-        # -P preserves links, -x avoids traversing other filesystems, -p retains ACLs and xattrs.
-        self.command("/bin/cp", "-RpPx", source, destination, timeout=1800)
+        # Retain link and metadata handling while keeping source file flags off the backup.
+        self.command("/bin/cp", "-RpPxN", source, destination, timeout=1800)
 
     def sync(self):
         os.sync()
@@ -299,6 +329,7 @@ class Backup:
         self.root = root
         self.owner = owner
         self.rollback = self.source(str(ROLLBACK))
+        self.record = {"verified": False, "esp_detached": None}
 
     def source(self, path):
         return self.root / path.lstrip("/")
@@ -318,113 +349,148 @@ class Backup:
         self.rollback.mkdir(mode=0o700, exist_ok=True)
         self.private_dir(self.rollback)
 
-    def copy_verified(self, source, destination, kind):
-        before = tree_inventory(source)
-        require(before["."]["kind"] == kind, "unexpected source file type")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        self.host.copy(source, destination)
-        require(tree_inventory(destination) == before, "source and backup differ")
-        require(tree_inventory(source) == before, "source changed while copied")
+    def copy_verified(self, source, destination, kind, label):
+        with backup_step(self.record, f"copy:{label}"):
+            before = tree_inventory(source, include_flags=True)
+            require(before["."]["kind"] == kind, "unexpected source file type")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            self.host.copy(source, destination)
+        with backup_step(self.record, f"compare:{label}"):
+            comparable = {
+                path: {key: value for key, value in entry.items() if key != "st_flags"}
+                for path, entry in before.items()
+            }
+            require(tree_inventory(destination) == comparable, "source and backup differ")
+            require(tree_inventory(source) == comparable, "source changed while copied")
+            if label == "EFI":
+                require(before.get("config.plist", {}).get("kind") == "file", "active EFI config missing")
         return before
 
-    def copy_sources(self, directory, record):
+    def copy_sources(self, directory):
+        record = self.record
         recorder = record["karakutu"]
         markers = {}
         for name in (*REQUIRED, *KARAKUTU_MARKERS):
-            source = self.source(name)
-            if name in KARAKUTU_MARKERS:
-                markers[name] = source.exists() or source.is_symlink()
-                if not markers[name]:
-                    continue
-            if name in LINKS:
-                kind = "link"
-                expected = PLUGIN_HOME + "/" + Path(name).name
-                require(source.is_symlink() and source.resolve(strict=True) == self.source(expected),
-                        "Metal link does not resolve to the approved target")
-            elif name.endswith((".kext", ".bundle", "/nvmtl", "/gpu")):
-                kind = "directory"
-            else:
-                kind = "file"
-            entries = self.copy_verified(source, directory / "rootfs" / name.lstrip("/"), kind)
-            record["files"][name] = entries
-        recorder["markers"] = markers
-        recorder["plist_sha256"] = record["files"][PLISTS[JOBS.index(KARAKUTU)]]["."]["sha256"]
-        recorder["script_sha256"] = record["files"][SCRIPTS[0]]["."]["sha256"]
-        record["daily_markers"] = {name: self.source(name).exists() for name in DAILY_MARKERS}
+            label = REQUIRED.get(name, "LaunchDaemons")
+            with backup_step(record, f"copy:{label}"):
+                source = self.source(name)
+                if name in KARAKUTU_MARKERS:
+                    markers[name] = source.exists() or source.is_symlink()
+                    if not markers[name]:
+                        continue
+                if name in LINKS:
+                    kind = "link"
+                    expected = PLUGIN_HOME + "/" + Path(name).name
+                    require(source.is_symlink() and source.resolve(strict=True) == self.source(expected),
+                            "Metal link does not resolve to the approved target")
+                elif name.endswith((".kext", ".bundle", "/nvmtl", "/gpu")):
+                    kind = "directory"
+                else:
+                    kind = "file"
+            destination = directory / "rootfs" / name.lstrip("/")
+            record["files"][name] = self.copy_verified(source, destination, kind, label)
+        with backup_step(record, "inventory"):
+            recorder["markers"] = markers
+            recorder["plist_sha256"] = record["files"][PLISTS[JOBS.index(KARAKUTU)]]["."]["sha256"]
+            recorder["script_sha256"] = record["files"][SCRIPTS[0]]["."]["sha256"]
+            record["daily_markers"] = {name: self.source(name).exists() for name in DAILY_MARKERS}
 
     def collect(self, expected):
-        self.host.boot(expected)
-        self.backup_root()
-        lock = self.rollback / ".backup.lock"
-        fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        self.record = record = {"verified": False, "esp_detached": None, "boot_uuid": expected,
+                                "esp": ESP, "files": {}, "restore_order": RESTORE_ORDER}
+        with backup_step(record, "boot"):
+            self.host.boot(expected)
+        with backup_step(record, "prepare"):
+            self.backup_root()
+            lock = self.rollback / ".backup.lock"
+            fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with backup_step(record, "prepare"):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return self.collect_locked(expected)
         finally:
             os.close(fd)
 
     def collect_locked(self, expected):
+        record = self.record
         name = f"PR1-{expected[:8]}"
         final = self.rollback / name
-        require(not final.exists() and not final.is_symlink(), "backup for this boot already exists")
-        working = Path(tempfile.mkdtemp(prefix=f".{name}.pending-", dir=self.rollback))
-        self.private_dir(working)
-        record = {"verified": False, "esp_detached": None, "boot_uuid": expected,
-                  "esp": ESP, "files": {}, "restore_order": RESTORE_ORDER}
-        write_inventory(working, record)
-        point = working / ".esp"
-        point.mkdir(mode=0o700)
+        with backup_step(record, "prepare"):
+            require(not final.exists() and not final.is_symlink(), "backup for this boot already exists")
+            working = Path(tempfile.mkdtemp(prefix=f".{name}.pending-", dir=self.rollback))
+            self.private_dir(working)
         try:
-            identity = self.host.esp_identity()
-            record["esp_disk_uuid"] = identity
-            record["karakutu"] = self.host.recorder()
-            record["esp_detached"] = False
-            record["esp_detached"] = self.host.esp_mount_state(identity, point) is None
-            require(record["esp_detached"], "EFI partition already mounted")
-            self.host.check_esp_clean()
-            # Recheck both sources before attempting the mount. Only clean up
-            # the private mountpoint after this process has attempted to mount.
-            record["esp_detached"] = False
-            require(self.host.esp_mount_state(identity, point) is None, "EFI partition appeared while checking")
+            with backup_step(record, "prepare"):
+                write_inventory(working, record)
+                point = working / ".esp"
+                point.mkdir(mode=0o700)
+            with backup_step(record, "identify"):
+                identity = self.host.esp_identity()
+                record["esp_disk_uuid"] = identity
+            with backup_step(record, "recorder"):
+                record["karakutu"] = self.host.recorder()
+            with backup_step(record, "mount"):
+                record["esp_detached"] = False
+                record["esp_detached"] = self.host.esp_mount_state(identity, point) is None
+                require(record["esp_detached"], "EFI partition already mounted")
+            with backup_step(record, "fsck"):
+                self.host.check_esp_clean()
+            # Recheck immediately before mounting. Cleanup applies only after
+            # our own mount attempt, never to an already-mounted partition.
+            with backup_step(record, "mount"):
+                record["esp_detached"] = False
+                require(self.host.esp_mount_state(identity, point) is None, "EFI partition appeared while checking")
             try:
-                self.host.mount_esp(point, identity)
+                with backup_step(record, "mount"):
+                    self.host.mount_esp(point, identity)
                 source = point / "EFI/OCT-SLEEP"
                 dest = working / "EFI/OCT-SLEEP"
-                entries = self.copy_verified(source, dest, "directory")
-                require(entries.get("config.plist", {}).get("kind") == "file", "active EFI config missing")
-                record["files"]["EFI/OCT-SLEEP"] = entries
-                self.copy_sources(working, record)
+                record["files"]["EFI/OCT-SLEEP"] = self.copy_verified(source, dest, "directory", "EFI")
+                self.copy_sources(working)
             finally:
-                record["esp_detached"] = False
-                record["esp_detached"] = self.host.detach_esp(point, identity)
-            require(record["esp_detached"], "EFI detach could not be verified")
-            point.rmdir()
-            self.host.boot(expected)
-            self.host.sync()
+                with backup_step(record, "detach"):
+                    record["esp_detached"] = False
+                    record["esp_detached"] = self.host.detach_esp(point, identity)
+                    require(record["esp_detached"], "EFI detach could not be verified")
+            with backup_step(record, "detach"):
+                point.rmdir()
+            with backup_step(record, "boot"):
+                self.host.boot(expected)
+            with backup_step(record, "sync"):
+                self.host.sync()
+            with backup_step(record, "rename"):
+                os.rename(working, final)
+                working = final
+                sync_dir(self.rollback)
+            with backup_step(record, "inventory"):
+                complete = dict(record, verified=True)
+                write_inventory(final, complete)
+                return complete, hash_file(final / INVENTORY)
         except Exception as error:
-            if isinstance(error, UncleanESP):
-                record["esp_clean"] = False
-            # Record only an error category. No command output or file contents.
-            record["error"] = str(error) if isinstance(error, BackupError) else type(error).__name__
-            write_inventory(working, record)
+            record_failure(record, "inventory", error)
+            try:
+                write_inventory(working, record)
+            except OSError:
+                # A disk error can prevent even the failure record from being saved.
+                # The same sanitized failure is still returned to the desktop.
+                pass
             return record, None
-        os.rename(working, final)
-        sync_dir(self.rollback)
-        record["verified"] = True
-        write_inventory(final, record)
-        return record, hash_file(final / INVENTORY)
 
 
 def screen(record, digest):
     if record["verified"] and digest:
         return f"Yedek doğrulandı. EFI bölümü ayrıldı.\nSHA-256: {digest}"
     if record.get("esp_clean") is False:
-        return "Yedek alınmadı: EFI bölümü temiz kapatılmamış. Batuhan’a bildirin."
-    if record["esp_detached"] is True:
-        return "Yedek doğrulanamadı. EFI bölümü ayrıldı."
-    if record["esp_detached"] is None:
-        return "Yedek doğrulanamadı. EFI bölümü bağlanmadı."
-    return "Yedek doğrulanamadı. EFI bölümünün ayrıldığını doğrulayamadık. Batuhan’a bildirin."
+        status = "Yedek alınmadı: EFI bölümü temiz kapatılmamış. Batuhan’a bildirin."
+    elif record["esp_detached"] is True:
+        status = "Yedek doğrulanamadı. EFI bölümü ayrıldı."
+    elif record["esp_detached"] is None:
+        status = "Yedek doğrulanamadı. EFI bölümü bağlanmadı."
+    else:
+        status = "Yedek doğrulanamadı. EFI bölümünün ayrıldığını doğrulayamadık. Batuhan’a bildirin."
+    if "error" in record:
+        return f"{status}\nAdım: {record['error_step']}\nHata kategorisi: {record['error']}"
+    return status
 
 
 def main():
@@ -435,14 +501,18 @@ def main():
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, interrupt)
     os.umask(0o077)
-    record = {"verified": False, "esp_detached": None}
+    backup = Backup(Host())
     digest = None
     try:
-        require(sys.platform == "darwin" and os.geteuid() == 0 and len(sys.argv) == 2,
-                "local macOS administrator approval required")
-        record, digest = Backup(Host()).collect(validate_boot(sys.argv[1]))
-    except (BackupError, OSError, ValueError, KeyError, subprocess.SubprocessError):
-        pass
+        with backup_step(backup.record, "approval"):
+            require(sys.platform == "darwin" and os.geteuid() == 0 and len(sys.argv) == 2,
+                    "local macOS administrator approval required")
+        with backup_step(backup.record, "boot"):
+            expected = validate_boot(sys.argv[1])
+        record, digest = backup.collect(expected)
+    except Exception as error:
+        record = backup.record
+        record_failure(record, "prepare", error)
     # Return status through text so AppleScript does not discard normal failure details.
     print(screen(record, digest), flush=True)
 

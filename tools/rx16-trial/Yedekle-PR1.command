@@ -3,7 +3,7 @@
 set -eu
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 readonly BOOT_UUID='ADA99E49-4CE1-447C-B65A-B6A3F3F66F4C'
-readonly PAYLOAD_SHA256='39d3f948b400ee912182eca845d9648202a09a905d27991c09cd84ea1ec15e5d'
+readonly PAYLOAD_SHA256='f45ae814d7d66ab532cc09196fff3714a8a942d11cc285d8e906ce5a6567cce3'
 
 publish_result() {
     printf '%s\n' "$1"
@@ -24,14 +24,26 @@ publish_result() {
     fi
 }
 
-base=$(CDPATH= cd -P -- "$(/usr/bin/dirname -- "$0")" && /bin/pwd -P)
-if ! payload=$(/bin/cat "$base/backup_pr1.py" 2>/dev/null); then
-    publish_result 'Yedek başlatılmadı. Yardımcı dosya bulunamadı.'
+publish_failure() {
+    local failure
+    printf -v failure '%s\nAdım: %s\nHata kategorisi: %s' "$1" "$2" "$3"
+    publish_result "$failure"
+}
+
+if ! base=$(CDPATH= cd -P -- "$(/usr/bin/dirname -- "$0")" 2>/dev/null && /bin/pwd -P); then
+    publish_failure 'Yedek başlatılmadı.' launcher 'Başlatıcı klasörü okunamadı.'
     exit 1
 fi
-hash=$(printf '%s' "$payload" | /usr/bin/shasum -a 256)
+if ! payload=$(/bin/cat "$base/backup_pr1.py" 2>/dev/null); then
+    publish_failure 'Yedek başlatılmadı. Yardımcı dosya bulunamadı.' payload 'Yardımcı dosya okunamadı.'
+    exit 1
+fi
+if ! hash=$(printf '%s' "$payload" | /usr/bin/shasum -a 256 2>/dev/null); then
+    publish_failure 'Yedek başlatılmadı.' payload 'Yardımcı dosyanın özeti hesaplanamadı.'
+    exit 1
+fi
 if [ "${hash%% *}" != "$PAYLOAD_SHA256" ]; then
-    publish_result 'Yedek başlatılmadı. Yardımcı dosyanın özeti eşleşmedi.'
+    publish_failure 'Yedek başlatılmadı. Yardımcı dosyanın özeti eşleşmedi.' payload 'Yardımcı dosyanın özeti eşleşmedi.'
     exit 1
 fi
 
@@ -44,7 +56,7 @@ on run argv
 end run
 APPLESCRIPT
 ); then
-    publish_result 'Yedek sonucu doğrulanamadı. Onay tamamlanmadıysa yedek başlamadı. Batuhan’a bildirin.'
+    publish_failure 'Yedek sonucu doğrulanamadı. Batuhan’a bildirin.' approval 'Yerel onay ya da yardımcı başlatma başarısız.'
     exit 1
 fi
 publish_result "$result"

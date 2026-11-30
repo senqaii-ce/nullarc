@@ -97,7 +97,10 @@ local administrator dialog. The administrator password is entered only there.
 
 The launcher displays the result and saves it as
 `~/Desktop/Yedekle-PR1-sonuc.txt` under the owner's account. The result file
-contains the status, the inventory SHA-256 when verified, and the UTC time.
+contains the status and UTC time. It includes the inventory SHA-256 on
+success. On failure it records the step and a fixed error category, using
+only source labels such as `copy:Metal` or `compare:SharedGpu`. File paths,
+contents, exception details and command output stay out of the result.
 
 The inventory is published at
 `/private/var/root/nullarc-rollback/PR1-<bootuuid8>/verified-inventory.json`
@@ -119,8 +122,10 @@ intervals. It also verifies the private path is a mount point after mounting
 and is no longer one before declaring detach. Before reading files it
 requires read-only status in the kernel table and `statvfs`. It retains permissions,
 ownership, access control lists and extended attributes through macOS
-`cp -p`. The comparison checks names, types, SHA-256, owners, modes and link
-targets. It hashes EFI configuration and kext plists as opaque bytes.
+`cp -pN`. The `-N` option suppresses copying file flags. The inventory
+records the source `st_flags`; verification compares names, types, SHA-256,
+owners, modes and link targets. It hashes EFI configuration and kext
+plists as opaque bytes.
 
 Keep failed `.pending-*` directories in the root-only (0700) backup area.
 They can contain copies of sensitive EFI and kext property lists. An active

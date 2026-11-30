@@ -120,7 +120,12 @@ class FakeHost(app.Host):
                     self.private_mount_after_unmount = self.mountpoint
                 self.mountpoint = None
         elif program == "/bin/cp":
-            result = super().command(*args, check=check, timeout=timeout)
+            if terms[0] != "-RpPxN":
+                raise AssertionError("the copy must suppress source file flags")
+            # GNU cp has no file-flags option. Exercise the copy on both hosts
+            # while asserting the exact production argv on either host.
+            options = terms[0] if sys.platform == "darwin" else "-RpPx"
+            result = super().command(program, options, *terms[1:], check=check, timeout=timeout)
             if self.corrupt and args[-2].endswith("/OCT-SLEEP"):
                 copied = Path(args[-1])
                 if self.corrupt == "bytes":
@@ -220,6 +225,35 @@ class BackupTest(unittest.TestCase):
         self.assertTrue(all(not any(name in call[2].split("/") for name in ("OC", "BOOT", "limine"))
                             for call in copy_calls))
 
+    def test_restricted_source_is_verified_without_preserving_file_flags(self):
+        source_name = "/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
+        source = self.root / source_name.lstrip("/")
+        source_info = source.stat()
+        real_stat = os.stat
+        restricted = 0x00080000
+
+        class RestrictedStat:
+            st_flags = restricted
+
+            def __getattr__(self, name):
+                return getattr(source_info, name)
+
+        def stat_with_flags(*args, **kwargs):
+            info = real_stat(*args, **kwargs)
+            if (info.st_dev, info.st_ino) == (source_info.st_dev, source_info.st_ino):
+                return RestrictedStat()
+            return info
+
+        with patch.object(app.os, "stat", side_effect=stat_with_flags):
+            record, digest = self.backup.collect(BOOT)
+        self.assertTrue(record["verified"])
+        self.assertIsNotNone(digest)
+        self.assertEqual(record["files"][source_name]["."]["st_flags"], restricted)
+        destination = self.backup.rollback / f"PR1-{BOOT[:8]}" / "rootfs" / source_name.lstrip("/")
+        self.assertEqual(app.tree_inventory(destination, include_flags=True)["."]["st_flags"], 0)
+        copy, = [args for args in self.host.commands if args[0] == "/bin/cp" and args[2] == str(source)]
+        self.assertEqual(copy[1], "-RpPxN")
+
     def test_wrong_boot_or_active_gpu_never_mounts(self):
         for boot, panel, armed in (("11111111-1111-1111-1111-111111111111", False, False),
                                    (BOOT, True, False), (BOOT, False, True)):
@@ -233,7 +267,7 @@ class BackupTest(unittest.TestCase):
     def test_wrong_physical_store_refuses_mount(self):
         self.host.physical_store = "disk1s2"
         record = self.failure(detached=None)
-        self.assertEqual(app.screen(record, None), "Yedek doğrulanamadı. EFI bölümü bağlanmadı.")
+        self.assertEqual(app.screen(record, None).splitlines()[0], "Yedek doğrulanamadı. EFI bölümü bağlanmadı.")
         self.assertFalse(any(call[0] in (app.MOUNT, app.FSCK_MSDOS) for call in self.host.commands))
 
     def test_already_mounted_esp_is_neither_copied_nor_unmounted(self):
@@ -288,7 +322,7 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(disk_actions, [("/sbin/fsck_msdos", "-q", "/dev/disk0s1")])
         self.assertFalse(any(call[:2] in ((app.DISKUTIL, "mount"), (app.DISKUTIL, "unmount"))
                              or call[0] == "/bin/cp" for call in self.host.commands))
-        self.assertEqual(app.screen(record, None),
+        self.assertEqual(app.screen(record, None).splitlines()[0],
                          "Yedek alınmadı: EFI bölümü temiz kapatılmamış. Batuhan’a bildirin.")
 
     def test_clean_esp_mounts_directly_after_quick_check(self):
@@ -324,7 +358,7 @@ class BackupTest(unittest.TestCase):
             with self.subTest(corruption=corruption):
                 self.host.corrupt = corruption
                 record = self.failure()
-                self.assertEqual(app.screen(record, None), "Yedek doğrulanamadı. EFI bölümü ayrıldı.")
+                self.assertEqual(app.screen(record, None).splitlines()[0], "Yedek doğrulanamadı. EFI bölümü ayrıldı.")
                 for attempt in self.backup.rollback.glob(f".PR1-{BOOT[:8]}.pending-*"):
                     shutil.rmtree(attempt)
 
@@ -396,10 +430,10 @@ class BackupTest(unittest.TestCase):
         self.assertTrue(os.access(launcher, os.X_OK))
         subprocess.run(["bash", "-n", launcher], check=True)
 
-    def test_desktop_result_records_status_digest_and_timestamp_without_elevation(self):
+    def desktop_launcher(self, status):
         home = self.root / "home"
         desktop = home / "Desktop"
-        desktop.mkdir(parents=True)
+        desktop.mkdir(parents=True, exist_ok=True)
         launcher = desktop / "Yedekle-PR1.command"
         fake_osascript = self.root / "fake-osascript"
         fake_shasum = self.root / "fake-shasum"
@@ -411,24 +445,114 @@ class BackupTest(unittest.TestCase):
         script = (TOOLS / launcher.name).read_text()
         launcher.write_text(script.replace("/usr/bin/osascript", str(fake_osascript))
                             .replace("/usr/bin/shasum", str(fake_shasum)))
-        digest = "a" * 64
-        status = f"Yedek doğrulandı. EFI bölümü ayrıldı.\nSHA-256: {digest}"
         fake_osascript.write_text(f"#!/bin/bash\n/bin/cat <<'RESULT'\n{status}\nRESULT\n")
         fake_osascript.chmod(0o755)
-        result = subprocess.run(["bash", launcher], env={**os.environ, "HOME": str(home)},
-                                capture_output=True, text=True, check=True)
-        target = desktop / "Yedekle-PR1-sonuc.txt"
+        return launcher, {**os.environ, "HOME": str(home)}
+
+    def test_desktop_result_records_status_digest_and_timestamp_without_elevation(self):
+        digest = "a" * 64
+        status = f"Yedek doğrulandı. EFI bölümü ayrıldı.\nSHA-256: {digest}"
+        launcher, env = self.desktop_launcher(status)
+        result = subprocess.run(["bash", launcher], env=env, capture_output=True, text=True, check=True)
+        target = launcher.parent / "Yedekle-PR1-sonuc.txt"
         self.assertIn(status, result.stdout)
         self.assertRegex(target.read_text(), "^" + re.escape(status) + r"\nTarih \(UTC\): [0-9TZ:-]{20}\n$")
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
         self.assertEqual(target.stat().st_uid, os.getuid())
 
-        payload.unlink()
-        failure = subprocess.run(["bash", launcher], env={**os.environ, "HOME": str(home)},
-                                 capture_output=True, text=True, check=False)
+        (launcher.parent / "backup_pr1.py").unlink()
+        failure = subprocess.run(["bash", launcher], env=env, capture_output=True, text=True, check=False)
         self.assertNotEqual(failure.returncode, 0)
         self.assertIn("Yardımcı dosya bulunamadı", target.read_text())
+        self.assertIn("Adım: payload", target.read_text())
+        self.assertIn("Hata kategorisi: Yardımcı dosya okunamadı.", target.read_text())
         self.assertNotIn(digest, target.read_text())
+
+        launcher, env = self.desktop_launcher(status)
+        (self.root / "fake-osascript").write_text(f"#!/bin/bash\nprintf '%s\\n' {SECRET} >&2\nexit 1\n")
+        failure = subprocess.run(["bash", launcher], env=env, capture_output=True, text=True, check=False)
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertIn("Adım: approval", target.read_text())
+        self.assertIn("Hata kategorisi: Yerel onay ya da yardımcı başlatma başarısız.", target.read_text())
+        self.assertNotIn(SECRET, target.read_text())
+        self.assertNotIn(SECRET, failure.stdout + failure.stderr)
+
+    def assert_desktop_failure(self, record, step, category):
+        self.assertFalse(record["verified"])
+        self.assertEqual(record["error_step"], step)
+        self.assertEqual(record["error"], category)
+        for inventory in self.backup.rollback.glob("*/" + app.INVENTORY):
+            private = json.loads(inventory.read_text())
+            self.assertFalse(private["verified"])
+            self.assertEqual(private["error_step"], step)
+            self.assertEqual(private["error"], category)
+        status = app.screen(record, None)
+        launcher, env = self.desktop_launcher(status)
+        result = subprocess.run(["bash", launcher], env=env, capture_output=True, text=True, check=True)
+        text = (launcher.parent / "Yedekle-PR1-sonuc.txt").read_text()
+        self.assertIn(f"Adım: {step}\nHata kategorisi: {category}", text)
+        self.assertIn(status, result.stdout)
+        self.assertNotIn(SECRET, text)
+        self.assertNotIn(str(self.root), text)
+        self.assertNotIn("SHA-256:", text)
+
+    def test_failure_phases_report_safe_step_and_category_on_desktop(self):
+        for step in ("prepare", "identify", "recorder", "fsck", "mount", "detach", "boot", "sync", "rename", "inventory"):
+            with self.subTest(step=step), tempfile.TemporaryDirectory(dir=self.root) as attempt:
+                self.host = FakeHost(self.root)
+                self.backup = app.Backup(self.host, self.root, (os.getuid(), os.getgid()))
+                self.backup.rollback = Path(attempt) / "rollback"
+                error = TypeError(SECRET)
+                methods = {
+                    "prepare": (self.backup, "backup_root"),
+                    "identify": (self.host, "esp_identity"),
+                    "recorder": (self.host, "recorder"),
+                    "fsck": (self.host, "check_esp_clean"),
+                    "mount": (self.host, "mount_esp"),
+                    "detach": (self.host, "detach_esp"),
+                    "boot": (self.host, "boot"),
+                    "sync": (self.host, "sync"),
+                    "rename": (app.os, "rename"),
+                    "inventory": (app, "hash_file"),
+                }
+                owner, name = methods[step]
+                fault = [None, error] if step == "boot" else error
+                with patch.object(owner, name, side_effect=fault):
+                    if step == "prepare":
+                        with self.assertRaises(TypeError):
+                            self.backup.collect(BOOT)
+                        record = self.backup.record
+                    else:
+                        record, digest = self.backup.collect(BOOT)
+                        self.assertIsNone(digest)
+                self.assert_desktop_failure(record, step, "TypeError")
+
+    def test_source_failures_report_fixed_labels_on_desktop(self):
+        labels = {"EFI": self.efi.name}
+        for source, label in app.REQUIRED.items():
+            labels.setdefault(label, Path(source).name)
+        labels["GPUBundles"] = "nvmtl-allow.txt"
+        for label, leaf in labels.items():
+            for phase in ("copy", "compare"):
+                with self.subTest(label=label, phase=phase), tempfile.TemporaryDirectory(dir=self.root) as attempt:
+                    self.host = FakeHost(self.root)
+                    self.backup = app.Backup(self.host, self.root, (os.getuid(), os.getgid()))
+                    self.backup.rollback = Path(attempt) / "rollback"
+                    copy = self.host.copy
+
+                    def fault(source, destination):
+                        if source.name == leaf and phase == "copy":
+                            raise app.BackupError("copy command failed")
+                        copy(source, destination)
+                        if source.name == leaf and phase == "compare":
+                            destination.chmod((destination.stat().st_mode & 0o777) ^ 0o010)
+
+                    with patch.object(self.host, "copy", side_effect=fault):
+                        record, digest = self.backup.collect(BOOT)
+                    self.assertTrue(record["esp_detached"])
+                    self.assertIsNone(digest)
+                    category = "copy command failed" if phase == "copy" else "source and backup differ"
+                    self.assert_desktop_failure(record, f"{phase}:{label}", category)
 
 
 if __name__ == "__main__":
