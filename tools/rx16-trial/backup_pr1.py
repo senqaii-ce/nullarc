@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -24,6 +25,7 @@ SYSCTL = "/usr/sbin/sysctl"
 NV = "/usr/sbin/nvram"
 IOREG = "/usr/sbin/ioreg"
 LAUNCHCTL = "/bin/launchctl"
+XATTR = "/usr/bin/xattr"
 ESP, STORE, WHOLE = "disk0s1", "disk0s2", "disk0"
 KARAKUTU = "com.rx16.karakutu"
 JOBS = ("local.phxboot", "local.phxguard", "local.phxwake", KARAKUTU,
@@ -51,10 +53,18 @@ RESTORE_ORDER = [
     "Restore the original Metal bundle, runtime, GPUBundles links, scripts and saved markers.",
     "Verify the rollback kext UUIDs on a GPU-off boot before restoring launchd and the Metal allow-list.",
     "Restore the recorder's recorded loaded and disabled state on the old set; verify its running state.",
+    "After verifying the restored files, reapply their recorded source flags with chflags where supported and permitted.",
 ]
 ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/private/var/root", "LC_ALL": "C"}
 INVENTORY = "verified-inventory.json"
 MOUNT_REFRESH_RETRIES = 5
+# Darwin's BSD file flags from <sys/stat.h>. The numeric mask retains unknown bits.
+FILE_FLAGS = {
+    0x00000001: "nodump", 0x00000002: "uchg", 0x00000004: "uappnd", 0x00000008: "opaque",
+    0x00000020: "compressed", 0x00000040: "tracked", 0x00000080: "datavault", 0x00008000: "hidden",
+    0x00010000: "arch", 0x00020000: "schg", 0x00040000: "sappnd", 0x00080000: "restricted",
+    0x00100000: "sunlnk", 0x00800000: "firmlink", 0x40000000: "dataless",
+}
 
 
 class BackupError(RuntimeError):
@@ -155,7 +165,9 @@ def tree_inventory(path, *, include_flags=False):
         require(device is None or info.st_dev == device, "unexpected mounted subtree")
         entry = {"uid": info.st_uid, "gid": info.st_gid, "mode": f"{stat.S_IMODE(info.st_mode):04o}"}
         if include_flags:
-            entry["st_flags"] = getattr(info, "st_flags", 0)
+            flags = getattr(info, "st_flags", 0)
+            entry["st_flags"] = flags
+            entry["st_flag_names"] = [name for mask, name in FILE_FLAGS.items() if flags & mask]
         result[relative] = entry
         if stat.S_ISLNK(info.st_mode):
             entry.update(kind="link", target=os.readlink(name, dir_fd=parent))
@@ -316,8 +328,29 @@ class Host:
                 "loaded": job.returncode == 0, "running": running, "watchdog_state": int(watchdog)}
 
     def copy(self, source, destination):
-        # Retain link and metadata handling while keeping source file flags off the backup.
-        self.command("/bin/cp", "-RpPxN", source, destination, timeout=1800)
+        require(not os.path.lexists(destination), "backup copy destination already exists")
+        result = self.command("/bin/cp", "-RpPxN", source, destination, timeout=1800, check=False)
+        if result.returncode == 0:
+            return True
+        # The destination is new and inside the private pending backup. Recopy
+        # only this source without xattrs. Keep -p so ACL errors still fail.
+        try:
+            mode = destination.lstat().st_mode
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISDIR(mode):
+                shutil.rmtree(destination)
+            else:
+                destination.unlink()
+        self.command("/bin/cp", "-RpPxNX", source, destination, timeout=1800)
+        return False
+
+    def xattr_count(self, path):
+        # -s lists the names on the link itself. The default operation lists names only.
+        result = self.command(XATTR, "-s", path, check=False)
+        require(result.returncode == 0, "extended attribute names could not be counted")
+        return result.stdout.count(b"\n")
 
     def sync(self):
         os.sync()
@@ -354,10 +387,14 @@ class Backup:
             before = tree_inventory(source, include_flags=True)
             require(before["."]["kind"] == kind, "unexpected source file type")
             destination.parent.mkdir(parents=True, exist_ok=True)
-            self.host.copy(source, destination)
+            if not self.host.copy(source, destination):
+                count = sum(self.host.xattr_count(source / path) for path in before)
+                fallback = self.record["xattr_fallbacks"].setdefault(
+                    label, {"xattrs_preserved": False, "source_xattr_count": 0})
+                fallback["source_xattr_count"] += count
         with backup_step(self.record, f"compare:{label}"):
             comparable = {
-                path: {key: value for key, value in entry.items() if key != "st_flags"}
+                path: {key: value for key, value in entry.items() if key not in ("st_flags", "st_flag_names")}
                 for path, entry in before.items()
             }
             require(tree_inventory(destination) == comparable, "source and backup differ")
@@ -397,7 +434,7 @@ class Backup:
 
     def collect(self, expected):
         self.record = record = {"verified": False, "esp_detached": None, "boot_uuid": expected,
-                                "esp": ESP, "files": {}, "restore_order": RESTORE_ORDER}
+                                "esp": ESP, "files": {}, "restore_order": RESTORE_ORDER, "xattr_fallbacks": {}}
         with backup_step(record, "boot"):
             self.host.boot(expected)
         with backup_step(record, "prepare"):
@@ -479,8 +516,8 @@ class Backup:
 
 def screen(record, digest):
     if record["verified"] and digest:
-        return f"Yedek doğrulandı. EFI bölümü ayrıldı.\nSHA-256: {digest}"
-    if record.get("esp_clean") is False:
+        status = f"Yedek doğrulandı. EFI bölümü ayrıldı.\nSHA-256: {digest}"
+    elif record.get("esp_clean") is False:
         status = "Yedek alınmadı: EFI bölümü temiz kapatılmamış. Batuhan’a bildirin."
     elif record["esp_detached"] is True:
         status = "Yedek doğrulanamadı. EFI bölümü ayrıldı."
@@ -489,7 +526,9 @@ def screen(record, digest):
     else:
         status = "Yedek doğrulanamadı. EFI bölümünün ayrıldığını doğrulayamadık. Batuhan’a bildirin."
     if "error" in record:
-        return f"{status}\nAdım: {record['error_step']}\nHata kategorisi: {record['error']}"
+        status += f"\nAdım: {record['error_step']}\nHata kategorisi: {record['error']}"
+    if labels := sorted(record.get("xattr_fallbacks", {})):
+        status += "\nxattr taşınamayan kaynaklar: " + ", ".join(labels)
     return status
 
 

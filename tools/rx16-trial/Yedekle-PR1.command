@@ -3,7 +3,7 @@
 set -eu
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 readonly BOOT_UUID='ADA99E49-4CE1-447C-B65A-B6A3F3F66F4C'
-readonly PAYLOAD_SHA256='f45ae814d7d66ab532cc09196fff3714a8a942d11cc285d8e906ce5a6567cce3'
+readonly PAYLOAD_SHA256='d67b67d3ce98a04cfc48be2096a9d1866fe6f0d711089c91579380507caa3984'
 
 publish_result() {
     printf '%s\n' "$1"

@@ -122,10 +122,19 @@ intervals. It also verifies the private path is a mount point after mounting
 and is no longer one before declaring detach. Before reading files it
 requires read-only status in the kernel table and `statvfs`. It retains permissions,
 ownership, access control lists and extended attributes through macOS
-`cp -pN`. The `-N` option suppresses copying file flags. The inventory
-records the source `st_flags`; verification compares names, types, SHA-256,
-owners, modes and link targets. It hashes EFI configuration and kext
-plists as opaque bytes.
+`cp -pN`. The `-N` option suppresses copying file flags. If a copy fails,
+the helper removes that source's partial destination and retries it once
+with `-X`, which skips extended attributes. Both attempts require access
+control lists to copy successfully. The private inventory records the
+fallback by source label and the number of source attribute names. The
+Desktop result lists the affected labels.
+
+The inventory records the source `st_flags` mask and known names, including
+`restricted` on the kernel collection and Metal paths where present. After
+verifying the restored files, use `chflags` to reapply the recorded source
+flags where the filesystem and system policy permit it. Verification compares
+names, types, SHA-256, owners, modes and link targets. It hashes EFI
+configuration and kext plists as opaque bytes.
 
 Keep failed `.pending-*` directories in the root-only (0700) backup area.
 They can contain copies of sensitive EFI and kext property lists. An active

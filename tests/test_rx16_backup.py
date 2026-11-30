@@ -43,6 +43,8 @@ class FakeHost(app.Host):
         self.mount_error = False
         self.fsck_status = 0
         self.corrupt = None
+        self.copy_failures = {}
+        self.xattr_names = {}
 
     def command(self, *args, check=True, timeout=30):
         args = tuple(map(str, args))
@@ -119,13 +121,34 @@ class FakeHost(app.Host):
                 if self.keep_private_mount:
                     self.private_mount_after_unmount = self.mountpoint
                 self.mountpoint = None
+        elif program == app.XATTR:
+            if len(terms) != 2 or terms[0] != "-s":
+                raise AssertionError("only link-safe attribute name listing is allowed")
+            output = self.xattr_names.get(terms[1], b"")
         elif program == "/bin/cp":
-            if terms[0] != "-RpPxN":
+            if terms[0] not in ("-RpPxN", "-RpPxNX"):
                 raise AssertionError("the copy must suppress source file flags")
+            destination = Path(terms[2])
+            if os.path.lexists(destination):
+                raise AssertionError("cp destination must be fresh, including on retry")
+            diagnostic = self.copy_failures.get((terms[1], terms[0]))
+            if diagnostic is not None:
+                if Path(terms[1]).is_dir() and not Path(terms[1]).is_symlink():
+                    destination.mkdir()
+                    (destination / "partial").touch()
+                elif Path(terms[1]).is_symlink():
+                    destination.symlink_to(os.readlink(terms[1]))
+                else:
+                    destination.write_text("partial")
+                if check:
+                    raise app.BackupError("copy command failed")
+                return subprocess.CompletedProcess(args, 1, b"", diagnostic)
             # GNU cp has no file-flags option. Exercise the copy on both hosts
             # while asserting the exact production argv on either host.
-            options = terms[0] if sys.platform == "darwin" else "-RpPx"
-            result = super().command(program, options, *terms[1:], check=check, timeout=timeout)
+            options = [terms[0]] if sys.platform == "darwin" else ["-RpPx"]
+            if sys.platform != "darwin" and terms[0].endswith("X"):
+                options.append("--no-preserve=xattr")
+            result = super().command(program, *options, *terms[1:], check=check, timeout=timeout)
             if self.corrupt and args[-2].endswith("/OCT-SLEEP"):
                 copied = Path(args[-1])
                 if self.corrupt == "bytes":
@@ -214,7 +237,8 @@ class BackupTest(unittest.TestCase):
                          (True, False, True))
         self.assertIn("script_sha256", record["karakutu"])
         self.assertIn("plist_sha256", record["karakutu"])
-        self.assertEqual(len(record["restore_order"]), 5)
+        self.assertEqual(len(record["restore_order"]), 6)
+        self.assertIn("chflags", record["restore_order"][-1])
         config = record["files"]["EFI/OCT-SLEEP"]["config.plist"]
         self.assertEqual(config["sha256"], hashlib.sha256(SECRET.encode()).hexdigest())
         self.assertEqual(digest, hashlib.sha256((target / app.INVENTORY).read_bytes()).hexdigest())
@@ -230,10 +254,10 @@ class BackupTest(unittest.TestCase):
         source = self.root / source_name.lstrip("/")
         source_info = source.stat()
         real_stat = os.stat
-        restricted = 0x00080000
+        flags = 0x00080000 | 0x00020000 | 0x00008000 | 0x00001000 | 0x00000002
 
         class RestrictedStat:
-            st_flags = restricted
+            st_flags = flags
 
             def __getattr__(self, name):
                 return getattr(source_info, name)
@@ -248,11 +272,62 @@ class BackupTest(unittest.TestCase):
             record, digest = self.backup.collect(BOOT)
         self.assertTrue(record["verified"])
         self.assertIsNotNone(digest)
-        self.assertEqual(record["files"][source_name]["."]["st_flags"], restricted)
+        entry = record["files"][source_name]["."]
+        self.assertEqual(entry["st_flags"], flags)
+        self.assertEqual(entry["st_flag_names"], ["uchg", "hidden", "schg", "restricted"])
         destination = self.backup.rollback / f"PR1-{BOOT[:8]}" / "rootfs" / source_name.lstrip("/")
         self.assertEqual(app.tree_inventory(destination, include_flags=True)["."]["st_flags"], 0)
         copy, = [args for args in self.host.commands if args[0] == "/bin/cp" and args[2] == str(source)]
         self.assertEqual(copy[1], "-RpPxN")
+
+    def test_xattr_failure_recopies_only_affected_source_and_reports_count(self):
+        source = self.root / app.PLUGIN_HOME.lstrip("/") / "NVMTLDriver.bundle"
+        self.host.copy_failures[(str(source), "-RpPxN")] = b"could not copy extended attributes " + SECRET.encode()
+        self.host.xattr_names[str(source)] = b"com.example.private-directory-attribute\n"
+        self.host.xattr_names[str(source / "opaque")] = b"com.example.private-file-attribute\ncom.example.second\n"
+        record, digest = self.backup.collect(BOOT)
+        self.assertTrue(record["verified"])
+        self.assertTrue(record["esp_detached"])
+        self.assertIsNotNone(digest)
+        self.assertEqual(record["xattr_fallbacks"], {"Metal": {"xattrs_preserved": False, "source_xattr_count": 3}})
+        pending, = [args[3] for args in self.host.commands if args[:3] == ("/bin/cp", "-RpPxN", str(source))]
+        self.assertEqual([args for args in self.host.commands if args[:2] == ("/bin/cp", "-RpPxNX")],
+                         [("/bin/cp", "-RpPxNX", str(source), pending)])
+        self.assertEqual([args for args in self.host.commands if args[0] == app.XATTR],
+                         [(app.XATTR, "-s", str(source)), (app.XATTR, "-s", str(source / "opaque"))])
+        target = self.backup.rollback / f"PR1-{BOOT[:8]}"
+        inventory = (target / app.INVENTORY).read_text()
+        self.assertEqual(json.loads(inventory)["xattr_fallbacks"], record["xattr_fallbacks"])
+        self.assertFalse((target / "rootfs" / app.PLUGIN_HOME.lstrip("/") / source.name / "partial").exists())
+        status = app.screen(record, digest)
+        launcher, env = self.desktop_launcher(status)
+        result = subprocess.run(["bash", launcher], env=env, capture_output=True, text=True, check=True)
+        desktop = (launcher.parent / "Yedekle-PR1-sonuc.txt").read_text()
+        self.assertIn("xattr taşınamayan kaynaklar: Metal", desktop)
+        self.assertIn(f"SHA-256: {digest}", desktop)
+        for output in (inventory, desktop, result.stdout):
+            self.assertNotIn("com.example.", output)
+            self.assertNotIn(SECRET, output)
+
+    def test_second_copy_failure_remains_unverified(self):
+        source = self.root / "Library/KernelCollections/AuxiliaryKernelExtensions.kc"
+        self.host.copy_failures[(str(source), "-RpPxN")] = b"could not copy extended attributes"
+        self.host.copy_failures[(str(source), "-RpPxNX")] = b"write failed " + SECRET.encode()
+        self.assert_failed_copy_after_retry(source)
+
+    def test_acl_failure_remains_unverified_even_on_retry(self):
+        source = self.root / "Library/KernelCollections/AuxiliaryKernelExtensions.kc"
+        for options in ("-RpPxN", "-RpPxNX"):
+            self.host.copy_failures[(str(source), options)] = b"could not copy ACL " + SECRET.encode()
+        self.assert_failed_copy_after_retry(source)
+
+    def assert_failed_copy_after_retry(self, source):
+        record = self.failure()
+        self.assert_desktop_failure(record, "copy:AuxKC", "copy command failed")
+        self.assertEqual(record["xattr_fallbacks"], {})
+        self.assertEqual([args[1] for args in self.host.commands if args[0] == "/bin/cp" and args[2] == str(source)],
+                         ["-RpPxN", "-RpPxNX"])
+        self.assertFalse(any(args[0] == app.XATTR for args in self.host.commands))
 
     def test_wrong_boot_or_active_gpu_never_mounts(self):
         for boot, panel, armed in (("11111111-1111-1111-1111-111111111111", False, False),
@@ -543,9 +618,10 @@ class BackupTest(unittest.TestCase):
                     def fault(source, destination):
                         if source.name == leaf and phase == "copy":
                             raise app.BackupError("copy command failed")
-                        copy(source, destination)
+                        preserved = copy(source, destination)
                         if source.name == leaf and phase == "compare":
                             destination.chmod((destination.stat().st_mode & 0o777) ^ 0o010)
+                        return preserved
 
                     with patch.object(self.host, "copy", side_effect=fault):
                         record, digest = self.backup.collect(BOOT)
