@@ -12,6 +12,13 @@ Görev başı maliyet API fiyatıyla ölçülmüş; abonelikte kullanım payın�
 | GPT-6.2 Sol | OpenAI | 57 | **$1.01** | **10.8 dk** | En iyi fiyat/performans |
 | Claude Sonnet 5.5 | Claude | 55 | $10.02 | 30.9 dk | Sol'dan zayıf, 10 kat pahalı: **kullanılmıyor** |
 
+## Düşünme seviyesi (effort)
+
+Endeks puanları en yüksek düşünme seviyesinde ölçülmüş ("Max"). Varsayılan ("default") daha düşüktür (Codex'te
+medium). Bu yüzden bütün ajanlar `xhigh` çalışır: Claude `--effort xhigh`, Codex `-c model_reasoning_effort=xhigh`.
+Bedeli: görev başına daha çok kullanım; abonelik limitleri (5 saatlik pencere ve haftalık sınır) daha çabuk dolar.
+Claude limiti sık dolarsa önce Batuhan'ı `--effort high`'a indir.
+
 ## Ekip
 
 | Ajan | Model | Neden |

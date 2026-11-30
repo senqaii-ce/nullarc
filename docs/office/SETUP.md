@@ -27,7 +27,7 @@ root'a ait betikler (`restart`, `check`). EFI ve kernel değişikliği bunun dı
 ## 3. Munder: yönetici Batuhan (Configuration)
 
 - Role: `Ofisi yönetir, akışı yürütür, sorunları kendisi çözer; sahibine yalnız üç kapı için sorar. Kurallar: ~/nullarc/docs/office/roles/orchestrator.md ve ~/nullarc/AGENTS.md`
-- Provider **Claude Code**, model **Opus 5.5**. Restart command: `claude --model claude-opus-5-5 --permission-mode bypassPermissions`
+- Provider **Claude Code**, model **Opus 5.5**. Restart command: `claude --model claude-opus-5-5 --effort xhigh --permission-mode bypassPermissions`
 - **Can start temps on its own**: kapalı · **Can add lasting agents on its own**: kapalı
 - Settings > Automations/Triggers: zamanlanmış görev yok; Context kuralları (clear/compact) açık.
 - **Restart Batuhan**.
@@ -36,11 +36,11 @@ root'a ait betikler (`restart`, `check`). EFI ve kernel değişikliği bunun dı
 
 | Ad | Avatar | Provider · Model | Command | Folder |
 |---|---|---|---|---|
-| Teknik Lider | Michael | Codex · GPT-6.2 Astra | `codex --model gpt-6.2-astra -a never -s workspace-write` | `~/nullarc-lead` |
-| PR Mühendisi | Jim | Codex · GPT-6.2 Sol | `codex --model gpt-6.2-sol -a never -s workspace-write` | `~/nullarc-pr` |
-| Gözden Geçiren | Oscar | Claude Code · Opus 5.5 | `claude --model claude-opus-5-5 --permission-mode bypassPermissions` | `~/nullarc-review` |
-| Mac Operatörü | Dwight | Codex · GPT-6.2 Sol | `codex --model gpt-6.2-sol --dangerously-bypass-approvals-and-sandbox` | `~/nullarc` |
-| Araştırmacı | Pam | Codex · GPT-6.2 Sol | `codex --model gpt-6.2-sol -a never -s workspace-write` | `~/nullarc-research` |
+| Teknik Lider | Michael | Codex · GPT-6.2 Astra | `codex --model gpt-6.2-astra -c model_reasoning_effort=xhigh -a never -s workspace-write` | `~/nullarc-lead` |
+| PR Mühendisi | Jim | Codex · GPT-6.2 Sol | `codex --model gpt-6.2-sol -c model_reasoning_effort=xhigh -a never -s workspace-write` | `~/nullarc-pr` |
+| Gözden Geçiren | Oscar | Claude Code · Opus 5.5 | `claude --model claude-opus-5-5 --effort xhigh --permission-mode bypassPermissions` | `~/nullarc-review` |
+| Mac Operatörü | Dwight | Codex · GPT-6.2 Sol | `codex --model gpt-6.2-sol -c model_reasoning_effort=xhigh --dangerously-bypass-approvals-and-sandbox` | `~/nullarc` |
+| Araştırmacı | Pam | Codex · GPT-6.2 Sol | `codex --model gpt-6.2-sol -c model_reasoning_effort=xhigh -a never -s workspace-write` | `~/nullarc-research` |
 
 Role alanları (Briefing > Role):
 - Teknik Lider: `Teknik kararlar: B-47 kök neden, sıradaki deneme, PR tasarımı. Talimatlar: ~/nullarc/docs/office/roles/tech-lead.md`
