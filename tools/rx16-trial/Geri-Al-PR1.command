@@ -7,6 +7,7 @@ readonly HELPER_COMMIT='__HELPER_COMMIT_SHA__'
 readonly PROVENANCE_SHA256='__PROVENANCE_SHA256__'
 readonly REVERT_SHA256='__REVERT_SHA256__'
 readonly BACKUP_CODE_SHA256='__BACKUP_CODE_SHA256__'
+readonly CLT_LAUNCH=__PINNED_CLT_LAUNCH__
 
 publish() {
     local stamp result
@@ -66,12 +67,12 @@ if [ -n "$PROVENANCE_SHA256" ]; then
 fi
 
 readonly bootstrap='import sys,types; support=types.ModuleType("backup_pr1"); sys.modules["backup_pr1"]=support; exec(compile(sys.argv[1],"backup_pr1.py","exec"),support.__dict__); code=sys.argv[2]; sys.argv=["revert_pr1.py",*sys.argv[3:]]; exec(compile(code,"revert_pr1.py","exec"),{"__name__":"__main__"})'
-if ! result=$(/usr/bin/osascript - "$bootstrap" "$backup_code" "$revert_code" "$TARGET_DATA_UUID" "$provenance" "$PROVENANCE_SHA256" 2>/dev/null <<'APPLESCRIPT'
+if ! result=$(/usr/bin/osascript - "$CLT_LAUNCH" "$bootstrap" "$backup_code" "$revert_code" "$TARGET_DATA_UUID" "$provenance" "$PROVENANCE_SHA256" 2>/dev/null <<'APPLESCRIPT'
 on run argv
     try
         display dialog "Çalışan Tahoe açılışını ve PR 1 yedeğinin geri alma hedeflerini doğrula." buttons {"İptal", "Yalnız doğrula"} default button "Yalnız doğrula" cancel button "İptal"
-        set shellCommand to "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B -X utf8 -c"
-        repeat with arg in argv
+        set shellCommand to item 1 of argv
+        repeat with arg in (items 2 thru -1 of argv)
             set shellCommand to shellCommand & " " & quoted form of (contents of arg)
         end repeat
         do shell script shellCommand with administrator privileges without altering line endings

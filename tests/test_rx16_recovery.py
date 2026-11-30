@@ -2,11 +2,13 @@
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -183,6 +185,69 @@ class RecoveryTest(unittest.TestCase):
         self.assertIn("another environment", self.probe(evidence)["error"])
         self.assertEqual(self.probe()["classification"], "kaynak belirsiz")
 
+    def test_final_boot_or_target_drift_discards_a_provisional_independent_result(self):
+        selected = dict(self.host.selected)
+        changed = dict(selected, group_uuid=RECOVERY_GROUP)
+        other_boot = "99999999-4444-5555-6666-777777777777"
+        for failure in ("boot", "target"):
+            with self.subTest(failure=failure), patch.object(self.host, "current_boot") as current, \
+                    patch.object(self.host, "resolve_data") as resolve:
+                current.return_value = other_boot if failure == "boot" else BOOT
+                resolve.side_effect = [selected, selected, changed if failure == "target" else selected]
+                result = self.probe(self.proof())
+                self.assertEqual(result["state"], "doğrulanamadı")
+                self.assertEqual(result["classification"], "belirsiz")
+                self.assertNotIn("relationships", result)
+                self.assertNotIn("evidence", result)
+                self.assertNotIn("Kurtarma bağımsızlığı: bağımsız", app.screen(result))
+
+    def test_same_esp_requires_observed_distinct_files_for_separation(self):
+        proof = self.proof()
+        self.assertEqual(self.probe(proof)["relationships"]["efi"], "ayrı")
+        self.host.efi = None
+        unmounted = self.probe(proof)
+        self.assertEqual(unmounted["relationships"]["efi"], "belirsiz")
+        self.assertEqual(unmounted["classification"], "kaynak belirsiz")
+        self.host.efi = self.efi
+        (self.efi / "EFI/ALT-TAHOE/config.plist").unlink()
+        self.assertEqual(self.probe(proof)["relationships"]["efi"], "belirsiz")
+        self.assertEqual(self.probe(self.proof(slot="OCT-SLEEP"))["relationships"]["efi"], "ortak")
+
+    def test_native_ioreg_queries_chosen_root_and_filters_gpu_arguments(self):
+        host = app.Host()
+        node = {"IORegistryEntryName": "chosen", "boot-args": b"-v phxdebug=1 phxfb=0 unrelated=" + HIDDEN.encode() + b"\0"}
+        with patch.object(host, "command") as run:
+            for archive in (node, [node]):
+                with self.subTest(shape=type(archive).__name__):
+                    run.return_value = subprocess.CompletedProcess([], 0, plistlib.dumps(archive), b"")
+                    self.assertEqual(host.gpu_boot_args(), "phxdebug=1 phxfb=0")
+                    run.assert_called_with(app.backup.IOREG, "-a", "-r", "-p", "IODeviceTree", "-n", "chosen",
+                                           "-d", "1", check=False)
+            for raw in (plistlib.dumps([node, node]), b"<?xml version='1.0'?><plist><dict>"):
+                run.return_value = subprocess.CompletedProcess([], 0, raw, b"")
+                self.assertEqual(host.gpu_boot_args(), "belirlenemedi")
+
+    def test_clt_requires_the_pinned_interpreter_path_digest_and_package(self):
+        host = app.Host()
+        real = self.root / "python3.9"
+        entry = self.root / "python3"
+        self.put(real, b"approved binary", 0o755)
+        entry.symlink_to(real)
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=0, st_gid=0)
+        receipt = f"package-id: {app.CLT_PKG}\nversion: {app.CLT_VERSION}\n".encode()
+        with patch.object(app, "CLT_REAL", real), patch.object(app, "CLT_ENTRY", entry), \
+                patch.object(app, "CLT_SHA", app.sha256(real.read_bytes())), patch.object(app.sys, "executable", str(real)), \
+                patch.object(Path, "lstat", return_value=info), patch.object(host, "command") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, receipt, b"")
+            host.verify_clt()
+            run.assert_called_once_with("/usr/sbin/pkgutil", "--pkg-info", app.CLT_PKG)
+            run.return_value.stdout = receipt.replace(app.CLT_VERSION.encode(), b"unapproved")
+            with self.assertRaisesRegex(app.backup.BackupError, "receipt differs"):
+                host.verify_clt()
+            real.write_bytes(b"changed")
+            with self.assertRaisesRegex(app.backup.BackupError, "digest or mode differs"):
+                host.verify_clt()
+
     def test_wrong_uuid_and_tampered_backup_do_not_open_a_restore_plan(self):
         with self.assertRaisesRegex(app.backup.BackupError, "approved Data UUID"):
             with self.case.validated_target(RECOVERY_DATA, exclusive=True):
@@ -250,6 +315,8 @@ class RecoveryTest(unittest.TestCase):
         evidence_path = desktop / "recovery-boot-evidence.json"
         self.put(evidence_path, self.proof() + b"\n")
         app.seal_button(DATA, "a" * 40, launcher, evidence_path)
+        for item in (str(app.CLT_REAL), app.CLT_SHA, app.CLT_PKG, app.CLT_VERSION):
+            self.assertIn(item, launcher.read_text())
         for name in ("revert_pr1.py", "backup_pr1.py"):
             self.put(desktop / name, (TOOLS / name).read_bytes())
         fake = self.root / "osascript"
