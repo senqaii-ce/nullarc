@@ -85,3 +85,28 @@ kernel text integrity checks, or DMA/quarantine/VM/TLB safety counters.
 A completed trial supplies no evidence about those checks. The clock and
 fallback are software only. Use the verified GPU-off recovery path or
 physical recovery for a hard hang.
+
+## Backup-only desktop helper
+
+For the current approved GPU-off boot, stage `Yedekle-PR1.command` (executable)
+and `backup_pr1.py` together on the owner's Desktop from the reviewed commit.
+The launcher pins that boot UUID and the helper's SHA-256. Reverify both files
+before staging. If the approved boot changes, update the launcher UUID and
+review that build before sending it. The checked payload is passed to Apple's
+local administrator dialog. The administrator password is entered only there.
+
+The inventory is published at
+`/private/var/root/nullarc-rollback/PR1-<bootuuid8>/verified-inventory.json`
+after the copies match, Disk Utility confirms detach and the helper rechecks
+the original GPU-off boot. Use its absolute path and the displayed SHA-256 in
+the trial manifest's `verified_backup` object. Verify `verified: true` and
+`esp_detached: true` in the private inventory. A failed attempt stays private
+under a `.PR1-<bootuuid8>.pending-*` directory with `verified: false`.
+If the display reports unverified detach, the operator must verify the EFI
+partition is unmounted before proceeding.
+
+The helper uses Disk Utility's read-only mount option and validates the
+mountpoint and read-only flag before opening files. It retains permissions,
+ownership, access control lists and extended attributes through macOS
+`cp -p`. The comparison checks names, types, SHA-256, owners, modes and link
+targets. It hashes EFI configuration and kext plists as opaque bytes.

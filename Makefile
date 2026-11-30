@@ -70,6 +70,7 @@ test: $(TESTS) test-panel-timing
 	python3 tests/test_phxctl_cli.py
 	python3 tests/test_bringup_failures.py
 	python3 tests/test_rx16_trial.py
+	python3 tests/test_rx16_backup.py
 	@echo "=== Running RDNA 3 Driver Unit Tests ==="
 	@for t in $(TESTS); do \
 		echo "Running $$t..."; \
