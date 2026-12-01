@@ -301,7 +301,9 @@ class RecoveryTest(unittest.TestCase):
         with patch.object(host, "data_volumes", return_value=[container]), \
                 patch.object(host, "disk_info", side_effect=info.__getitem__), \
                 patch.object(host, "disk_plist", return_value=disk_list), \
-                patch.object(app, "VOLUMES", self.root), patch.object(app.os.path, "ismount", return_value=True):
+                patch.object(app, "VOLUMES", self.root), patch.object(host, "command") as command:
+            command.return_value = subprocess.CompletedProcess(
+                [], 0, f"/dev/disk8s9 on {self.target} (apfs, local, journaled, nobrowse)\n".encode(), b"")
             expected = self.host.volume(self.target, DATA, GROUP)
             self.assertEqual(host.resolve_data(DATA), dict(expected, esp_device="disk4s1"))
             with self.assertRaisesRegex(app.backup.BackupError, "UUID was absent"):
@@ -311,6 +313,41 @@ class RecoveryTest(unittest.TestCase):
             info["disk8s9"]["VolumeUUID"] = RECOVERY_DATA
             with self.assertRaisesRegex(app.backup.BackupError, "not mounted at a verified path"):
                 host.resolve_data(DATA)
+
+    def test_live_data_mount_comes_from_the_mount_table_not_ismount(self):
+        host = app.Host()
+        live = str(app.LIVE_DATA)
+        data = {"DeviceIdentifier": "disk1s7", "APFSVolumeUUID": DATA, "Roles": ["Data"]}
+        container = {"ContainerReference": "disk1", "Volumes": [data],
+                     "PhysicalStores": [{"DeviceIdentifier": "disk0s2", "DiskUUID": STORE}]}
+        info = {"disk1s7": {"DeviceIdentifier": "disk1s7", "VolumeUUID": DATA, "APFSVolumeGroupID": DATA,
+                            "APFSContainerReference": "disk1", "Internal": True, "FilesystemType": "apfs",
+                            "MountPoint": live}}
+        esp = ("disk0s1", ESP, STORE)
+        system = "/dev/disk1s5s1 on / (apfs, sealed, local, read-only, journaled)\n"
+        good = f"/dev/disk1s7 on {live} (apfs, local, journaled, nobrowse, root data)\n"
+        tables = {
+            "mounted": (system + good, True),
+            "other device": (system + good.replace("disk1s7", "disk1s8"), False),
+            "other path": (system + good.replace(live, "/Volumes/Data"), False),
+            "other type": (system + good.replace("(apfs,", "(hfs,"), False),
+            "absent": (system, False),
+            "stacked": (system + good + f"/dev/disk5s1 on {live} (apfs, local, nobrowse)\n", False),
+            "twice": (system + good + good.replace(live, "/Volumes/Data"), False),
+        }
+        with patch.object(host, "data_volumes", return_value=[container]), \
+                patch.object(host, "disk_info", side_effect=info.__getitem__), \
+                patch.object(host, "esp_for_store", return_value=esp), \
+                patch.object(app.os.path, "ismount", return_value=False), patch.object(host, "command") as command:
+            for name, (table, ok) in tables.items():
+                with self.subTest(name):
+                    command.return_value = subprocess.CompletedProcess([], 0, table.encode(), b"")
+                    if ok:
+                        self.assertEqual(host.resolve_data(DATA)["mount"], app.LIVE_DATA)
+                    else:
+                        with self.assertRaisesRegex(app.backup.BackupError, "not mounted at a verified path"):
+                            host.resolve_data(DATA)
+                    command.assert_called_with(app.backup.MOUNT)
 
     def test_native_target_resolution_rejects_duplicate_and_conflicting_catalog_uuids(self):
         host = app.Host()
