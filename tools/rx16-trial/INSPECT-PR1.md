@@ -39,5 +39,9 @@ Recovery klasörleri, Tahoe klasörünün içeriği, görüntünün kendi sürü
 araçların (sh, zsh, cp, ditto, shasum, diskutil, kmutil, python) görüntüdeki
 durumu, uygulama listeleri, Utilities menüsü kanıtı ve Terminal'siz başlatma
 yolu. Bir aracın ya da uygulamanın görüntüde bulunması Recovery'de çalıştığını
-kanıtlamaz; sonuç bunu "doğrulanmadı" diye yazar. `Ayırma: BAŞARISIZ` görülürse
-operatör bağlı kalanları inceler.
+kanıtlamaz; sonuç bunu "doğrulanmadı" diye yazar. Görüntünün dışına çıkan
+bağlantılar izlenmez ("bağlantı, izlenmedi"). Görüntü yoksa durum `görüntü
+bulunamadı`, Terminal'siz yol `incelenemedi` olur. OpenCore seçicisinden
+Recovery'ye giden yol düğmece okunamaz; sonuç bunu `bilinmiyor` diye yazar.
+Recovery, doğrulanmış aygıtıyla ayrılır. `Ayırma: BAŞARISIZ` görülürse operatör
+bağlı kalanları inceler.

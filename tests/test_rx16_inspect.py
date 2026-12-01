@@ -37,7 +37,7 @@ class FakeMac(app.Host):
     def __init__(self, root):
         self.calls, self.table, self.images = [], list(SYSTEM_ROWS), {}
         self.recovery_tree, self.image_tree = root / "recovery-volume", root / "image-volume"
-        self.recovery_kind, self.stuck = "apfs", False
+        self.recovery_kind, self.stuck, self.elsewhere, self.unmount_lies = "apfs", False, None, False
         self.info = {"/": {"MountPoint": "/", "APFSVolumeGroupID": GROUP, "APFSContainerReference": "disk1"},
                      LIVE: {"MountPoint": LIVE, "VolumeUUID": GROUP, "DeviceIdentifier": "disk1s7",
                             "APFSContainerReference": "disk1"},
@@ -76,10 +76,14 @@ class FakeMac(app.Host):
         if args == (backup.MOUNT,):
             out = ("\n".join(self.table) + "\n").encode()
         elif args[:3] == (backup.DISKUTIL, "mount", "readOnly") and args[3] == "-mountPoint":
-            shutil.copytree(self.recovery_tree, args[4], symlinks=True, dirs_exist_ok=True)
-            self.table.append(f"/dev/{args[5]} on {args[4]} ({self.recovery_kind}, local, read-only, nobrowse)")
+            point = self.elsewhere or args[4]
+            shutil.copytree(self.recovery_tree, point, symlinks=True, dirs_exist_ok=True)
+            self.table.append(f"/dev/{args[5]} on {point} ({self.recovery_kind}, local, read-only, nobrowse)")
         elif args[:2] == (backup.DISKUTIL, "unmount"):
-            self.unmounted(args[-1])
+            rows = [row for row in self.table if row.split()[0] == args[-1]]
+            assert len(rows) == 1, "unmount must name a mounted device"
+            self.unmounted(rows[0].split(" on ", 1)[1].rsplit(" (", 1)[0])
+            code = int(self.unmount_lies)
         elif args[:2] == (app.HDIUTIL, "attach"):
             assert "-readonly" in args and "-nobrowse" in args
             point, image = args[args.index("-mountpoint") + 1], args[-1]
@@ -196,12 +200,13 @@ class InspectTest(unittest.TestCase):
                      "/Applications/Utilities/Disk Utility.app, /Applications/Utilities/Terminal.app",
                      "Terminal'siz başlatma yolu: kanıt yok", "Ayırma: tamam"):
             self.assertIn(line, text.splitlines())
+        self.assertIn(app.SELECTOR, text.splitlines())
         mounts = [call for call in self.mac.calls if call[0] in (backup.DISKUTIL, app.HDIUTIL)]
         self.assertEqual([call[:3] for call in mounts],
                          [(backup.DISKUTIL, "mount", "readOnly"), (app.HDIUTIL, "attach", "-readonly"),
                           (app.HDIUTIL, "info", "-plist"), (app.HDIUTIL, "detach", "disk7"),
                           (app.HDIUTIL, "info", "-plist"), (app.HDIUTIL, "info", "-plist"),
-                          (backup.DISKUTIL, "unmount", mounts[-1][2])])
+                          (backup.DISKUTIL, "unmount", "/dev/disk1s3")])
         self.assert_released()
 
     def test_a_script_capable_app_is_only_a_candidate(self):
@@ -209,6 +214,58 @@ class InspectTest(unittest.TestCase):
         _, text = self.run_inspection()
         self.assertIn("Terminal'siz başlatma yolu: aday var, Recovery'de çalıştığı doğrulanmadı: "
                       "Applications/Utilities/Script Editor.app", text)
+
+    def test_links_out_of_the_image_are_not_followed(self):
+        host_side = self.root / "running-tahoe"
+        for name in ("Applications/Script Editor.app", "usr/bin", "Installation/CDIS/x.app/Utilities.plist"):
+            (host_side / name).mkdir(parents=True)
+        put(host_side / "usr/bin/ditto", b"#!", 0o755)
+        image = self.mac.image_tree
+        shutil.rmtree(image / "usr")
+        shutil.rmtree(image / "System/Installation")
+        (image / "Applications").rename(image / "Applications.moved")
+        (image / "Applications").symlink_to(host_side / "Applications")
+        (image / "usr").symlink_to(host_side / "usr")
+        (image / "System/Installation").symlink_to(host_side / "Installation")
+        (image / "System/Applications").mkdir()
+        (image / "System/Applications/Utilities").symlink_to("../../Applications.moved/Utilities")
+        result, text = self.run_inspection()
+        self.assertEqual(result["state"], "incelendi", text)
+        lines = text.splitlines()
+        for line in ("Uygulamalar Applications: bağlantı, izlenmedi",
+                     "Uygulamalar Applications/Utilities: bağlantı, izlenmedi",
+                     "Uygulamalar System/Applications/Utilities: Disk Utility.app, Terminal.app",
+                     "Araç ditto: bağlantı, izlenmedi", "Araç sh: var",
+                     "Menü kanıtı System/Installation: bağlantı, izlenmedi",
+                     "Terminal'siz başlatma yolu: kanıt yok"):
+            self.assertIn(line, lines)
+        self.assert_released()
+
+    def test_candidates_are_found_beyond_the_screen_limit(self):
+        core = self.mac.image_tree / "System/Library/CoreServices"
+        for index in range(app.LIST_LIMIT + 6):
+            (core / f"A{index:03}.app").mkdir()
+        (core / "Finder.app").mkdir()
+        _, text = self.run_inspection()
+        self.assertIn("Terminal'siz başlatma yolu: aday var, Recovery'de çalıştığı doğrulanmadı: "
+                      "System/Library/CoreServices/Finder.app", text.splitlines())
+        apps = next(line for line in text.splitlines() if line.startswith("Uygulamalar System/Library/CoreServices"))
+        self.assertTrue(apps.endswith(", …"))
+
+    def test_recovery_is_released_by_its_device_wherever_it_mounted(self):
+        self.mac.elsewhere = self.root / "Volumes" / "Recovery"
+        self.mac.elsewhere.mkdir(parents=True)
+        result, text = self.run_inspection()
+        self.assertEqual(result["error"], "Recovery read-only mount could not be verified")
+        self.assertIn("Ayırma: tamam", text)
+        self.assert_released()
+        self.mac = FakeMac(self.root)
+        self.mac.unmount_lies = True
+        result, text = self.run_inspection()
+        self.assertEqual(result["state"], "incelendi", text)
+        self.assertEqual([call for call in self.mac.calls if call[:2] == (backup.DISKUTIL, "unmount")],
+                         [(backup.DISKUTIL, "unmount", "/dev/disk1s3")])
+        self.assert_released()
 
     def test_missing_tahoe_folder_stops_and_releases(self):
         shutil.rmtree(self.mac.recovery_tree / GROUP)
@@ -221,9 +278,10 @@ class InspectTest(unittest.TestCase):
     def test_missing_image_is_recorded_without_attaching(self):
         (self.mac.recovery_tree / GROUP / "BaseSystem.dmg").unlink()
         result, text = self.run_inspection()
-        self.assertEqual(result["state"], "incelendi")
+        self.assertEqual((result["state"], result["step"]), ("görüntü bulunamadı", "tamamlandı"))
         self.assertIn("Recovery görüntüsü: bulunamadı", text)
-        self.assertNotIn("Terminal'siz", text)
+        self.assertIn("Terminal'siz başlatma yolu: incelenemedi", text.splitlines())
+        self.assertIn(app.SELECTOR, text.splitlines())
         self.assertFalse(any(call[:2] == (app.HDIUTIL, "attach") for call in self.mac.calls))
         self.assert_released()
 

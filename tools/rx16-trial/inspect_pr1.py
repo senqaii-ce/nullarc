@@ -34,6 +34,16 @@ LIST_LIMIT = 64
 require = backup.require
 
 
+UNFOLLOWED = "bağlantı, izlenmedi"
+SELECTOR = "OCT'den Recovery'ye seçici yolu: bilinmiyor (düğme okuyamaz)"
+
+
+def inside(root, relative):
+    """The path with every symlink resolved, or None when it leaves root (an absolute or escaping link)."""
+    path = (root / relative).resolve()
+    return path if path == root or root in path.parents else None
+
+
 def version(path):
     data = plistlib.loads(recovery.input_file(path, 65536))
     require(isinstance(data, dict), "malformed SystemVersion.plist")
@@ -46,7 +56,10 @@ def names(path, suffix=""):
 
 
 def tool(root, relative):
-    path = root / relative
+    parent = inside(root, Path(relative).parent)
+    if parent is None:
+        return UNFOLLOWED
+    path = parent / Path(relative).name
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -61,7 +74,10 @@ def tool(root, relative):
 def menu_evidence(root):
     """Name the .app strings in any Utilities plist under System/Installation (bounded walk)."""
     found, seen = {}, 0
-    for directory, subdirs, files in os.walk(root / MENU_ROOT):
+    top = inside(root, MENU_ROOT)
+    if top is None:
+        return {MENU_ROOT: [UNFOLLOWED]}
+    for directory, subdirs, files in os.walk(top):
         seen += len(subdirs) + len(files)
         require(seen <= WALK_LIMIT, "Recovery menu scan exceeded its limit")
         for name in files:
@@ -84,6 +100,13 @@ def menu_evidence(root):
                         apps.add(item[-200:])
                 found[str(path.relative_to(root))] = sorted(apps)
     return found
+
+
+def tool_mode(path):
+    try:
+        return path.lstat().st_mode
+    except FileNotFoundError:
+        return 0
 
 
 class Host(recovery.Host):
@@ -177,8 +200,9 @@ class Inspection:
             folder = recovery_point / TAHOE_GROUP
             require(folder.is_dir() and not folder.is_symlink(), "Recovery has no folder for the Tahoe group")
             found["folder"] = names(folder)
-            if (folder / "SystemVersion.plist").is_file():
-                found["folder_version"] = version(folder / "SystemVersion.plist")
+            folder_version = folder / "SystemVersion.plist"
+            if folder_version.is_file() and not folder_version.is_symlink():
+                found["folder_version"] = version(folder_version)
             if not (image.is_file() and not image.is_symlink()):
                 found["image"] = "bulunamadı"
                 return
@@ -191,12 +215,20 @@ class Inspection:
                     and host.readonly(image_point), "image read-only mount could not be verified")
             result["step"] = "görüntü içeriği"
             found["image"] = IMAGE
-            found["image_version"] = version(image_point / VERSION)
+            version_path = inside(image_point, VERSION)
+            require(version_path, "image SystemVersion.plist leaves the image")
+            found["image_version"] = version(version_path)
             found["tools"] = {label: tool(image_point, path) for label, path in IMAGE_TOOLS.items()}
-            found["apps"] = {directory: names(image_point / directory, ".app")
-                             for directory in APP_DIRS if (image_point / directory).is_dir()}
-            found["launchers"] = sorted({f"{directory}/{name}" for directory, apps in found["apps"].items()
-                                         for name in apps if name in LAUNCHERS})
+            found["apps"], found["launchers"] = {}, []
+            for directory in APP_DIRS:
+                path = inside(image_point, directory)
+                if path is None:
+                    found["apps"][directory] = UNFOLLOWED
+                elif path.is_dir():
+                    found["apps"][directory] = names(path, ".app")
+                    # Looked up directly: the listing above is cut for the screen.
+                    found["launchers"].extend(f"{directory}/{name}" for name in LAUNCHERS
+                                              if stat.S_ISDIR(tool_mode(path / name)))
             found["menu"] = menu_evidence(image_point)
         finally:
             try:
@@ -220,9 +252,12 @@ class Inspection:
                 host.detach(disks[0], force)
         if host.attached(image) or host.mount_rows(point=image_point):
             clean = False
-        if host.mount_rows(point=recovery_point):
-            clean &= host.unmount(recovery_point) or host.unmount(recovery_point, force=True)
-        return clean and not host.mount_rows(node="/dev/" + device, point=recovery_point)
+        # By the verified device, wherever diskutil mounted it; the table is read again before force.
+        node = "/dev/" + device
+        for force in (False, True):
+            if host.mount_rows(node=node):
+                host.unmount(node, force)
+        return clean and not host.mount_rows(node=node, point=recovery_point)
 
     def run(self, preflight_only):
         result = {"state": "ön koşu geçmedi" if preflight_only else "incelenemedi", "step": "ön koşu",
@@ -235,7 +270,7 @@ class Inspection:
                 return result
             self.inspect(result)
             require(result["detached"], "own mounts could not be detached")
-            result["state"] = "incelendi"
+            result["state"] = "görüntü bulunamadı" if result["found"].get("image") == "bulunamadı" else "incelendi"
             result["step"] = "tamamlandı"
         except Exception as error:
             result["error"] = str(error) if isinstance(error, backup.BackupError) else type(error).__name__
@@ -256,10 +291,12 @@ def screen(result):
         lines.append("Klasör SystemVersion: " + found.get("folder_version", "yok"))
     if "image" in found:
         lines.append("Recovery görüntüsü: " + found["image"])
+        if found["image"] == "bulunamadı":
+            lines.append("Terminal'siz başlatma yolu: incelenemedi")
     if "image_version" in found:
         lines.append("Görüntü sürümü: " + found["image_version"])
         lines.extend(f"Araç {label}: {state}" for label, state in found["tools"].items())
-        lines.extend(f"Uygulamalar {directory}: " + (", ".join(apps) or "yok")
+        lines.extend(f"Uygulamalar {directory}: " + (apps if isinstance(apps, str) else ", ".join(apps) or "yok")
                      for directory, apps in found["apps"].items())
         lines.extend(f"Menü kanıtı {path}: " + (", ".join(apps) or "uygulama adı yok")
                      for path, apps in found["menu"].items())
@@ -268,6 +305,7 @@ def screen(result):
         lines.append("Terminal'siz başlatma yolu: " + (
             "aday var, Recovery'de çalıştığı doğrulanmadı: " + ", ".join(found["launchers"])
             if found["launchers"] else "kanıt yok"))
+    lines.append(SELECTOR)
     if "detached" in result:
         lines.append("Ayırma: " + ("tamam" if result["detached"] else "BAŞARISIZ, operatöre bildirin"))
     return "\n".join(lines)
@@ -278,7 +316,8 @@ def seal_button(helper_sha, destination):
     root = Path(__file__).resolve().parent
     replacements = {"__HELPER_COMMIT_SHA__": helper_sha,
                     "__PINNED_CLT_LAUNCH__": shlex.quote(recovery.clt_launch()),
-                    **{f"__{name.upper()}_SHA256__": recovery.sha256((root / f"{name}_pr1.py").read_bytes().rstrip(b"\n"))
+                    **{f"__{name.upper()}_SHA256__":
+                       recovery.sha256((root / f"{name}_pr1.py").read_bytes().rstrip(b"\n"))
                        for name in ("inspect", "revert", "backup")}}
     text = (root / "Kurtarma-Incele.command").read_text()
     for token, value in replacements.items():
