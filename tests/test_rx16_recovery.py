@@ -285,8 +285,8 @@ class RecoveryTest(unittest.TestCase):
 
     def test_native_target_resolution_uses_uuid_and_verified_sibling_efi(self):
         host = app.Host()
-        data = {"DeviceIdentifier": "disk8s9", "VolumeUUID": DATA, "Roles": ["Data"]}
-        other = {"DeviceIdentifier": "disk8s7", "VolumeUUID": RECOVERY_DATA, "Roles": ["Data"]}
+        data = {"DeviceIdentifier": "disk8s9", "APFSVolumeUUID": DATA, "Roles": ["Data"]}
+        other = {"DeviceIdentifier": "disk8s7", "APFSVolumeUUID": RECOVERY_DATA, "Roles": ["Data"]}
         container = {"ContainerReference": "disk8", "Volumes": [other, data],
                      "PhysicalStores": [{"DeviceIdentifier": "disk4s2", "DiskUUID": STORE}]}
         info = {"disk8s9": {"DeviceIdentifier": "disk8s9", "VolumeUUID": DATA, "APFSVolumeGroupID": GROUP,
@@ -306,6 +306,24 @@ class RecoveryTest(unittest.TestCase):
             self.assertEqual(host.resolve_data(DATA), dict(expected, esp_device="disk4s1"))
             with self.assertRaisesRegex(app.backup.BackupError, "UUID was absent"):
                 host.resolve_data(BOOT)
+            data["VolumeUUID"] = data.pop("APFSVolumeUUID")
+            self.assertEqual(host.resolve_data(DATA), dict(expected, esp_device="disk4s1"))
+            info["disk8s9"]["VolumeUUID"] = RECOVERY_DATA
+            with self.assertRaisesRegex(app.backup.BackupError, "not mounted at a verified path"):
+                host.resolve_data(DATA)
+
+    def test_native_target_resolution_rejects_duplicate_and_conflicting_catalog_uuids(self):
+        host = app.Host()
+        data = {"DeviceIdentifier": "disk8s9", "APFSVolumeUUID": DATA, "Roles": ["Data"]}
+        other = {"DeviceIdentifier": "disk8s7", "VolumeUUID": DATA, "Roles": ["Data"]}
+        container = {"Volumes": [data, other]}
+        with patch.object(host, "data_volumes", return_value=[container]), patch.object(host, "disk_info") as info:
+            with self.assertRaisesRegex(app.backup.BackupError, "UUID was absent or ambiguous"):
+                host.resolve_data(DATA)
+            container["Volumes"] = [dict(data, VolumeUUID=RECOVERY_DATA)]
+            with self.assertRaisesRegex(app.backup.BackupError, "UUID fields disagree"):
+                host.resolve_data(DATA)
+            info.assert_not_called()
 
     def test_sealed_desktop_receipt_is_atomic_private_and_cancellation_is_reported(self):
         home = self.root / "home"

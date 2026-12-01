@@ -176,10 +176,15 @@ class Host(backup.Host):
 
     def resolve_data(self, wanted_uuid):
         wanted_uuid = identifier(wanted_uuid)
+        # The APFS catalog uses APFSVolumeUUID. Disk Utility's per-volume info uses VolumeUUID.
+        uuid_keys = ("APFSVolumeUUID", "VolumeUUID")
         matches = [(container, volume) for container in self.data_volumes() for volume in container["Volumes"]
-                   if isinstance(volume.get("VolumeUUID"), str) and volume["VolumeUUID"].upper() == wanted_uuid]
+                   if any(isinstance(value, str) and value.upper() == wanted_uuid
+                          for value in (volume.get(key) for key in uuid_keys))]
         require(len(matches) == 1, "approved Data UUID was absent or ambiguous")
         container, volume = matches[0]
+        require(all(identifier(volume[key]) == wanted_uuid for key in uuid_keys if key in volume),
+                "APFS catalog UUID fields disagree")
         device = volume["DeviceIdentifier"]
         require(DEVICE.fullmatch(device) and "Data" in volume.get("Roles", ()), "approved UUID is not a Data volume")
         info = self.disk_info(device)

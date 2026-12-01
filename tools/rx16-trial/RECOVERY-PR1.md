@@ -91,7 +91,8 @@ Araç kaydı paket özetiyle ve çalışan UUID'lerle karşılaştırır. Doğru
 kayıt yoksa düğme yine hedefi kontrol eder ve kaynağın belirsiz olduğunu
 raporlar. Başka bir açılışa ait kayıt reddedilir.
 
-İlerideki yazma eylemi `Recovery.validated_target` yordamını kullanır.
+Kurulum ve çevrimiçi geri alma `Recovery.validated_target` yordamını kullanır.
 Ortak yordam, birim UUID'si ve fiziksel depo/EFI ilişkisini doğrulayıp
-yedek envanterini yeniden okuduktan sonra hedefleri verir. Bu prova
+yedek envanterini yeniden okuduktan sonra hedefleri verir. APFS listesinde
+`APFSVolumeUUID`, birim bilgisi sorgusunda `VolumeUUID` doğrulanır. Bu prova
 sürümünde yetkili düğmenin tek eylemi doğrulamadır.
