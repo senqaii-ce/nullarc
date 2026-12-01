@@ -193,7 +193,7 @@ class Host(backup.Host):
                 and info.get("FilesystemType") == "apfs" and identifier(info["VolumeUUID"]) == wanted_uuid
                 and info.get("APFSContainerReference") == container["ContainerReference"]
                 and (mount == LIVE_DATA or mount.parent == VOLUMES)
-                and path_field(mount) and os.path.ismount(mount) and not mount.is_symlink(),
+                and path_field(mount) and not mount.is_symlink() and self.mounted_at(device, mount, "apfs"),
                 "approved Data volume is not mounted at a verified path")
         stores = container["PhysicalStores"]
         require(len(stores) == 1 and DEVICE.fullmatch(stores[0]["DeviceIdentifier"]), "APFS physical store is ambiguous")
@@ -201,6 +201,14 @@ class Host(backup.Host):
         require(store_uuid == identifier(stores[0]["DiskUUID"]), "APFS physical store UUID differs")
         return {"uuid": wanted_uuid, "group_uuid": identifier(info["APFSVolumeGroupID"]),
                 "store_uuid": store_uuid, "esp_uuid": esp_uuid, "esp_device": esp, "mount": mount}
+
+    def mounted_at(self, device, point, fstype):
+        # os.path.ismount is False for /System/Volumes/Data: it shares st_dev with /System/Volumes.
+        node, target = "/dev/" + device, str(point)
+        rows = [row for row in os.fsdecode(self.command(backup.MOUNT).stdout).splitlines()
+                if row.split(None, 1)[:1] == [node] or f" on {target} (" in row]
+        match = re.fullmatch(re.escape(node) + r" on (/.+) \(([^()]*)\)", rows[0]) if len(rows) == 1 else None
+        return bool(match and match[1] == target and match[2].split(",")[0].strip() == fstype)
 
     def running(self):
         boot_uuid = self.current_boot()
