@@ -93,5 +93,6 @@ raporlar. Başka bir açılışa ait kayıt reddedilir.
 
 Kurulum ve çevrimiçi geri alma `Recovery.validated_target` yordamını kullanır.
 Ortak yordam, birim UUID'si ve fiziksel depo/EFI ilişkisini doğrulayıp
-yedek envanterini yeniden okuduktan sonra hedefleri verir. Bu prova
+yedek envanterini yeniden okuduktan sonra hedefleri verir. APFS listesinde
+`APFSVolumeUUID`, birim bilgisi sorgusunda `VolumeUUID` doğrulanır. Bu prova
 sürümünde yetkili düğmenin tek eylemi doğrulamadır.
